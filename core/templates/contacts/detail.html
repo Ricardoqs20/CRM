@@ -89,7 +89,7 @@
         <span class="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 mt-0.5">Revogado / Pendente</span>
         {% endif %}
         {% if contact.lgpd_origin %}
-        <p class="text-[11px] text-slate-400 mt-0.5">Origem: {{ contact.lgpd_origin }}{% if contact.lgpd_consent_at %} ({{ contact.lgpd_consent_at|date:"d/m/Y" }}){% endif %}</p>
+        <p class="text-[11px] text-slate-400 mt-0.5">Origem: {{ contact_origin_label|default:contact.lgpd_origin }}{% if contact.lgpd_consent_at %} ({{ contact.lgpd_consent_at|date:"d/m/Y" }}){% endif %}</p>
         {% endif %}
       </div>
     </div>

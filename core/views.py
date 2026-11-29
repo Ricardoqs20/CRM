@@ -209,6 +209,29 @@ class PropertyViewSet(viewsets.ModelViewSet):
         instance.delete()
 
 
+def _resolve_origin_choice(raw_value, default='manual'):
+    """Normaliza valores de origem aceitando choices de PropertyLead e aliases legados."""
+    val = str(raw_value or '').strip()
+    if not val:
+        return default
+    if val == 'cadastro_manual':
+        return 'manual'
+    valid_keys = dict(PropertyLead.ORIGIN_CHOICES)
+    if val in valid_keys:
+        return val
+    return default
+
+
+def _get_origin_label(raw_value):
+    """Retorna o rótulo amigável para códigos de origem de lead/contato."""
+    val = str(raw_value or '').strip()
+    if not val:
+        return ''
+    if val == 'cadastro_manual':
+        val = 'manual'
+    return dict(PropertyLead.ORIGIN_CHOICES).get(val, raw_value)
+
+
 # ==========================================
 # VIEWS DO FUNIL KANBAN & VISÃO 360° DO LEAD
 # ==========================================
@@ -260,6 +283,7 @@ def kanban_view(request):
         'current_agent': agent_id,
         'current_trans': transaction_type,
         'is_manager': user_is_mgr,
+        'origin_choices': PropertyLead.ORIGIN_CHOICES,
     }
 
     if request.headers.get('HX-Request'):
@@ -310,6 +334,7 @@ def lead_detail_drawer_view(request, pk):
         'all_properties': all_properties,
         'active_templates': active_templates,
         'is_manager': user_is_mgr,
+        'origin_choices': PropertyLead.ORIGIN_CHOICES,
     })
 
 
@@ -472,6 +497,53 @@ def lead_move_stage_view(request, pk):
 
 
 @login_required(login_url='crm_login')
+def lead_update_origin_view(request, pk):
+    """Atualiza a origem de um lead existente a partir da gaveta 360°."""
+    lead = get_object_or_404(PropertyLead, pk=pk)
+    if not can_access_lead(request.user, lead):
+        raise Http404("Lead não encontrado na sua carteira.")
+
+    if request.method not in ('POST', 'PATCH'):
+        return JsonResponse({'success': False, 'error': 'Método inválido.'}, status=405)
+
+    content_type = (request.content_type or '').lower()
+    raw_body = request.body.decode('utf-8', errors='ignore').strip() if request.body else ''
+    if 'application/json' in content_type or raw_body.startswith('{'):
+        try:
+            data = json.loads(raw_body) if raw_body else {}
+        except json.JSONDecodeError:
+            return JsonResponse({'success': False, 'error': 'Payload JSON inválido.'}, status=400)
+    else:
+        data = request.POST
+
+    raw_origin = str(data.get('origin') or '').strip()
+    valid_origins = dict(PropertyLead.ORIGIN_CHOICES)
+    if raw_origin == 'cadastro_manual':
+        raw_origin = 'manual'
+    if raw_origin not in valid_origins:
+        return JsonResponse({'success': False, 'error': 'Origem inválida.'}, status=400)
+
+    old_label = lead.get_origin_display()
+    lead.origin = raw_origin
+    lead.last_contact_at = timezone.now()
+    lead.save()
+
+    InteractionLog.objects.create(
+        lead=lead,
+        user=request.user,
+        action_type='note',
+        content=f"Origem do lead atualizada de '{old_label}' para '{lead.get_origin_display()}'.",
+    )
+
+    return JsonResponse({
+        'success': True,
+        'lead_id': lead.id,
+        'origin': lead.origin,
+        'origin_display': lead.get_origin_display(),
+    })
+
+
+@login_required(login_url='crm_login')
 def lead_quick_create_view(request):
     """Cadastro Rápido de Novo Lead no Funil (Etapa Inicial)"""
     if request.method == 'POST':
@@ -481,7 +553,7 @@ def lead_quick_create_view(request):
         transaction_type = request.POST.get('transaction_type', 'buy')
         property_type = request.POST.get('property_type', 'apartment')
         budget = parse_brl_decimal(request.POST.get('budget'))
-        origin = request.POST.get('origin', 'manual')
+        origin = _resolve_origin_choice(request.POST.get('origin'), default='manual')
 
         client, _ = Person.objects.get_or_create(
             phone=client_phone,
@@ -491,7 +563,7 @@ def lead_quick_create_view(request):
                 'assigned_agent': request.user,
                 'lgpd_consent': True,
                 'lgpd_consent_at': timezone.now(),
-                'lgpd_origin': 'kanban_rapido',
+                'lgpd_origin': origin,
             }
         )
 
@@ -1451,7 +1523,13 @@ def dashboard_view(request):
         origins_chart_data.append(item['total'])
 
     if not origins_chart_data:
-        origins_chart_labels = ['Instagram Ads', 'Portal ZAP', 'VivaReal', 'Indicação', 'Site']
+        origins_chart_labels = [
+            origin_choices['instagram_ads'],
+            origin_choices['portal_zap'],
+            origin_choices['portal_vivareal'],
+            origin_choices['referral'],
+            origin_choices['site'],
+        ]
         origins_chart_data = [12, 8, 6, 4, 3]
 
     month_names_pt = ['', 'Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez']
@@ -2021,7 +2099,7 @@ def contact_create_view(request):
         client_type = request.POST.get('client_type', 'buyer')
         notes = request.POST.get('notes', '').strip() or None
         agent_id = request.POST.get('assigned_agent') or None
-        lgpd_origin = request.POST.get('lgpd_origin', '').strip() or 'cadastro_manual'
+        lgpd_origin = (request.POST.get('lgpd_origin') or request.POST.get('origin') or '').strip() or 'manual'
 
         if 'lgpd_form_present' in request.POST:
             lgpd_consent = 'lgpd_consent' in request.POST
@@ -2060,6 +2138,9 @@ def contact_create_view(request):
         'form_title': 'Novo Contato',
         'form_action': 'contact_create',
         'is_manager': user_is_mgr,
+        'origin_choices': PropertyLead.ORIGIN_CHOICES,
+        'selected_origin': 'manual',
+        'origin_is_custom': False,
     })
 
 
@@ -2096,13 +2177,17 @@ def contact_edit_view(request, pk):
             if new_consent and not person.lgpd_consent_at:
                 person.lgpd_consent_at = timezone.now()
             person.lgpd_consent = new_consent
-            origin_val = request.POST.get('lgpd_origin', '').strip()
-            if origin_val:
-                person.lgpd_origin = origin_val
+
+        origin_val = (request.POST.get('lgpd_origin') or request.POST.get('origin') or '').strip()
+        if origin_val:
+            person.lgpd_origin = origin_val
 
         person.save()
         messages.success(request, f'Contato "{person.name}" atualizado.')
         return redirect('contact_list')
+
+    selected_origin = 'manual' if person.lgpd_origin == 'cadastro_manual' else (person.lgpd_origin or 'manual')
+    origin_is_custom = bool(selected_origin and selected_origin not in dict(PropertyLead.ORIGIN_CHOICES))
 
     return render(request, 'contacts/form.html', {
         'contact': person,
@@ -2111,6 +2196,9 @@ def contact_edit_view(request, pk):
         'form_title': f'Editar — {person.name}',
         'form_action': 'contact_edit',
         'is_manager': user_is_mgr,
+        'origin_choices': PropertyLead.ORIGIN_CHOICES,
+        'selected_origin': selected_origin,
+        'origin_is_custom': origin_is_custom,
     })
 
 
@@ -2138,6 +2226,7 @@ def contact_detail_view(request, pk):
         'leads': person.leads.select_related('stage', 'pipeline').all()[:20],
         'owned': person.owned_properties.all()[:20],
         'is_manager': is_user_manager(request.user),
+        'contact_origin_label': _get_origin_label(person.lgpd_origin),
     })
 
 

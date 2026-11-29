@@ -1284,6 +1284,152 @@ class DashboardOptionalRankingTests(TestCase):
         self.assertNotContains(res_agent, 'Exibir Ranking')
 
 
+class LeadAndContactOriginAlignmentTests(TestCase):
+    """Garante que todas as origens de PropertyLead.ORIGIN_CHOICES sejam consistentes entre Contato, Lead/Drawer e Dashboard"""
+
+    def setUp(self):
+        self.client = Client()
+        self.manager = User.objects.create_user(username='gestor_origem', password='123')
+        UserProfile.objects.create(user=self.manager, role='manager')
+
+        self.agent_a = User.objects.create_user(username='corretor_origem_a', password='123')
+        UserProfile.objects.create(user=self.agent_a, role='agent')
+
+        self.agent_b = User.objects.create_user(username='corretor_origem_b', password='123')
+        UserProfile.objects.create(user=self.agent_b, role='agent')
+
+        self.pipeline = Pipeline.objects.create(name='Funil Origem', is_default=True)
+        self.stage = Stage.objects.create(pipeline=self.pipeline, name='Novo Lead', order=1, stage_type='open')
+        self.person = Person.objects.create(
+            name='Titular Origem',
+            phone='98999998877',
+            assigned_agent=self.agent_a,
+            lgpd_origin='portal_chaves',
+        )
+        self.lead = PropertyLead.objects.create(
+            title='Lead Origem Teste',
+            client=self.person,
+            pipeline=self.pipeline,
+            stage=self.stage,
+            agent=self.agent_a,
+            origin='whatsapp',
+        )
+
+    def test_all_origin_choices_rendered_in_contact_kanban_and_drawer_forms(self):
+        self.client.force_login(self.agent_a)
+
+        urls = [
+            reverse('contact_create'),
+            reverse('contact_edit', kwargs={'pk': self.person.id}),
+            reverse('kanban'),
+            reverse('lead_detail_drawer', kwargs={'pk': self.lead.id}),
+        ]
+        for url in urls:
+            res = self.client.get(url)
+            self.assertEqual(res.status_code, 200, f'Falha ao carregar {url}')
+            html = res.content.decode('utf-8')
+            for val, label in PropertyLead.ORIGIN_CHOICES:
+                self.assertIn(f'value="{val}"', html, f'Option "{val}" ausente em {url}')
+                self.assertIn(label, html, f'Label "{label}" ausente em {url}')
+
+    def test_quick_create_lead_drawer_origin_update_and_contact_origin_persistence(self):
+        self.client.force_login(self.agent_a)
+
+        # 1. Cadastro rápido de lead com 'portal_chaves' persiste no Lead e no Person
+        res_quick = self.client.post(reverse('lead_quick_create'), {
+            'title': 'Cobertura Chaves na Mão',
+            'client_name': 'Cliente Chaves',
+            'client_phone': '98988887766',
+            'transaction_type': 'buy',
+            'property_type': 'penthouse',
+            'budget': '950000',
+            'origin': 'portal_chaves',
+        })
+        self.assertEqual(res_quick.status_code, 302)
+        quick_lead = PropertyLead.objects.get(title='Cobertura Chaves na Mão')
+        self.assertEqual(quick_lead.origin, 'portal_chaves')
+        self.assertEqual(quick_lead.client.lgpd_origin, 'portal_chaves')
+
+        # 2. Atualização de origem via gaveta do lead valida escolha e isolamento de carteira
+        res_invalid = self.client.post(
+            reverse('lead_update_origin', kwargs={'pk': self.lead.id}),
+            data=json.dumps({'origin': 'origem_inexistente'}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_invalid.status_code, 400)
+
+        res_ok = self.client.post(
+            reverse('lead_update_origin', kwargs={'pk': self.lead.id}),
+            data=json.dumps({'origin': 'walk_in'}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_ok.status_code, 200)
+        self.lead.refresh_from_db()
+        self.assertEqual(self.lead.origin, 'walk_in')
+        self.assertTrue(
+            InteractionLog.objects.filter(
+                lead=self.lead,
+                content__icontains='Balcão / Telefone',
+            ).exists()
+        )
+
+        # Corretor B não pode alterar origem de lead do Corretor A
+        self.client.force_login(self.agent_b)
+        res_other = self.client.post(
+            reverse('lead_update_origin', kwargs={'pk': self.lead.id}),
+            data=json.dumps({'origin': 'site'}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_other.status_code, 404)
+
+        # 3. Criação e edição de contato persistem lgpd_origin padronizada e exibem label no detalhe
+        self.client.force_login(self.agent_a)
+        res_contact_new = self.client.post(reverse('contact_create'), {
+            'name': 'Contato Balcão',
+            'phone': '98977776655',
+            'client_type': 'buyer',
+            'lgpd_form_present': '1',
+            'lgpd_consent': 'on',
+            'lgpd_origin': 'walk_in',
+        })
+        self.assertEqual(res_contact_new.status_code, 302)
+        created_person = Person.objects.get(name='Contato Balcão')
+        self.assertEqual(created_person.lgpd_origin, 'walk_in')
+
+        res_contact_detail = self.client.get(reverse('contact_detail', kwargs={'pk': created_person.id}))
+        self.assertContains(res_contact_detail, 'Balcão / Telefone')
+
+        res_contact_edit = self.client.post(
+            reverse('contact_edit', kwargs={'pk': created_person.id}),
+            {
+                'name': 'Contato Balcão',
+                'phone': '98977776655',
+                'client_type': 'buyer',
+                'lgpd_form_present': '1',
+                'lgpd_consent': 'on',
+                'lgpd_origin': 'portal_chaves',
+            },
+        )
+        self.assertEqual(res_contact_edit.status_code, 302)
+        created_person.refresh_from_db()
+        self.assertEqual(created_person.lgpd_origin, 'portal_chaves')
+
+    def test_dashboard_chart_uses_official_origin_labels(self):
+        self.client.force_login(self.agent_a)
+        res = self.client.get(reverse('dashboard'))
+        self.assertEqual(res.status_code, 200)
+        labels = json.loads(res.context['origins_chart_labels_json'])
+        self.assertIn('WhatsApp Direto', labels)
+
+        # Fallback quando o corretor não possui leads também usa rótulos oficiais de ORIGIN_CHOICES
+        self.client.force_login(self.agent_b)
+        res_empty = self.client.get(reverse('dashboard'))
+        self.assertEqual(res_empty.status_code, 200)
+        fallback_labels = json.loads(res_empty.context['origins_chart_labels_json'])
+        official_labels = set(dict(PropertyLead.ORIGIN_CHOICES).values())
+        self.assertTrue(set(fallback_labels).issubset(official_labels))
+
+
 
 
 

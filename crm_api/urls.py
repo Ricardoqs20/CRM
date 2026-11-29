@@ -6,7 +6,7 @@ from rest_framework.routers import DefaultRouter
 from core.views import (
     PersonViewSet, StageViewSet, PropertyLeadViewSet, PropertyViewSet,
     kanban_view, lead_detail_drawer_view, lead_add_note_view,
-    lead_move_stage_view, lead_quick_create_view, lead_toggle_property_link,
+    lead_move_stage_view, lead_update_origin_view, lead_quick_create_view, lead_toggle_property_link,
     lead_anonymize_lgpd_view,
     property_list_view, property_detail_view,
     property_create_view, property_edit_view, property_quick_create_view,
@@ -51,6 +51,7 @@ urlpatterns = [
     path('leads/<int:pk>/drawer/', lead_detail_drawer_view, name='lead_detail_drawer'),
     path('leads/<int:pk>/add_note/', lead_add_note_view, name='lead_add_note'),
     path('leads/<int:pk>/move_stage/', lead_move_stage_view, name='lead_move_stage'),
+    path('leads/<int:pk>/update_origin/', lead_update_origin_view, name='lead_update_origin'),
     path('leads/<int:pk>/anonimizar/', lead_anonymize_lgpd_view, name='lead_anonymize_lgpd'),
     path('leads/<int:lead_id>/toggle_property/<int:property_id>/', lead_toggle_property_link, name='lead_toggle_property_link'),
     path('leads/<int:lead_id>/template/<int:template_id>/', lead_template_message_view, name='lead_template_message'),

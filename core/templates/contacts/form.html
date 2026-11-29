@@ -92,10 +92,15 @@
             </span>
           </label>
           <div>
-            <label class="block text-[11px] font-medium text-slate-500 mb-1">Origem / Canal do Consentimento</label>
-            <input type="text" name="lgpd_origin" value="{{ contact.lgpd_origin|default:'cadastro_manual' }}"
-                   class="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md outline-none"
-                   placeholder="Ex: cadastro_manual, site, whatsapp, contrato">
+            <label class="block text-[11px] font-medium text-slate-500 mb-1">Origem do Contato / Canal do Consentimento</label>
+            <select name="lgpd_origin" class="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md outline-none font-medium">
+              {% for val, label in origin_choices %}
+              <option value="{{ val }}" {% if selected_origin == val %}selected{% endif %}>{{ label }}</option>
+              {% endfor %}
+              {% if origin_is_custom %}
+              <option value="{{ selected_origin }}" selected>{{ selected_origin }}</option>
+              {% endif %}
+            </select>
           </div>
         </div>
       </div>
