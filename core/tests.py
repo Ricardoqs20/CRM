@@ -1,4 +1,5 @@
 import json
+from decimal import Decimal
 from django.test.utils import override_settings
 from django.test import TestCase, Client
 
@@ -1119,6 +1120,168 @@ class CoreRoutesSmokeTests(TestCase):
         for route in self.MAIN_ROUTES:
             response = self.client.get(route)
             self.assertEqual(response.status_code, 200, f'{route} falhou para usuário autenticado')
+
+
+class KanbanMoveStageAndLostReasonTests(TestCase):
+    """Testa movimentação de etapas do Kanban, motivo de perda obrigatório e isolamento por carteira"""
+
+    def setUp(self):
+        self.client = Client()
+        self.manager = User.objects.create_user(username='gestor_kanban', password='123')
+        UserProfile.objects.create(user=self.manager, role='manager')
+
+        self.agent_a = User.objects.create_user(username='corretor_kanban_a', password='123')
+        UserProfile.objects.create(user=self.agent_a, role='agent')
+
+        self.agent_b = User.objects.create_user(username='corretor_kanban_b', password='123')
+        UserProfile.objects.create(user=self.agent_b, role='agent')
+
+        self.pipeline = Pipeline.objects.create(name='Funil Teste', is_default=True)
+        self.stage_open = Stage.objects.create(pipeline=self.pipeline, name='Novo Lead', order=1, stage_type='open')
+        self.stage_prop = Stage.objects.create(pipeline=self.pipeline, name='Proposta', order=2, stage_type='open')
+        self.stage_won = Stage.objects.create(pipeline=self.pipeline, name='Fechado (Ganho)', order=3, stage_type='won')
+        self.stage_lost = Stage.objects.create(pipeline=self.pipeline, name='Perdido', order=4, stage_type='lost')
+
+        self.person = Person.objects.create(name='Cliente Kanban', phone='98999990011', assigned_agent=self.agent_a)
+        self.lead = PropertyLead.objects.create(
+            title='Apartamento Teste Kanban',
+            client=self.person,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+            budget=Decimal('500000.00'),
+        )
+
+    def test_move_stage_updates_columns_status_and_reopening_clears_lost_reason(self):
+        self.client.force_login(self.agent_a)
+
+        # Mover para outra etapa aberta via POST form-encoded
+        res_open = self.client.post(
+            reverse('lead_move_stage', kwargs={'pk': self.lead.id}),
+            {'stage_id': self.stage_prop.id},
+        )
+        self.assertEqual(res_open.status_code, 200)
+        data_open = res_open.json()
+        self.assertTrue(data_open['success'])
+        self.assertEqual(data_open['columns'][str(self.stage_open.id)]['count'], 0)
+        self.assertEqual(data_open['columns'][str(self.stage_prop.id)]['count'], 1)
+        self.assertEqual(data_open['columns'][str(self.stage_prop.id)]['total_budget'], 500000.0)
+
+        # Mover para Perdido sem motivo retorna 400 e não altera estágio
+        res_missing_reason = self.client.post(
+            reverse('lead_move_stage', kwargs={'pk': self.lead.id}),
+            data=json.dumps({'stage_id': self.stage_lost.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_missing_reason.status_code, 400)
+        self.lead.refresh_from_db()
+        self.assertEqual(self.lead.stage, self.stage_prop)
+
+        # Mover para Perdido com motivo + detalhe adicional persiste no banco e InteractionLog
+        res_lost = self.client.post(
+            reverse('lead_move_stage', kwargs={'pk': self.lead.id}),
+            data=json.dumps({
+                'stage_id': self.stage_lost.id,
+                'lost_reason': 'Outro Motivo',
+                'lost_reason_other': 'Optou por casa térrea',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_lost.status_code, 200)
+        data_lost = res_lost.json()
+        self.assertTrue(data_lost['success'])
+        self.assertEqual(data_lost['status'], 'lost')
+        self.assertEqual(data_lost['lost_reason'], 'Outro Motivo (Optou por casa térrea)')
+
+        self.lead.refresh_from_db()
+        self.assertEqual(self.lead.stage, self.stage_lost)
+        self.assertEqual(self.lead.status, 'lost')
+        self.assertIsNotNone(self.lead.closed_at)
+        self.assertEqual(self.lead.lost_reason, 'Outro Motivo (Optou por casa térrea)')
+        self.assertTrue(
+            InteractionLog.objects.filter(
+                lead=self.lead,
+                action_type='stage_change',
+                content__icontains='Outro Motivo (Optou por casa térrea)',
+            ).exists()
+        )
+
+        # Reabrir lead para etapa Ganho limpa lost_reason e mantém closed_at
+        res_won = self.client.post(
+            reverse('lead_move_stage', kwargs={'pk': self.lead.id}),
+            data=json.dumps({'stage_id': self.stage_won.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_won.status_code, 200)
+        self.lead.refresh_from_db()
+        self.assertEqual(self.lead.status, 'won')
+        self.assertEqual(self.lead.lost_reason, '')
+
+    def test_move_stage_respects_agent_isolation_and_manager_access(self):
+        self.client.force_login(self.agent_b)
+        res_forbidden = self.client.post(
+            reverse('lead_move_stage', kwargs={'pk': self.lead.id}),
+            data=json.dumps({'stage_id': self.stage_prop.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_forbidden.status_code, 404)
+
+        self.client.force_login(self.manager)
+        res_mgr = self.client.post(
+            reverse('lead_move_stage', kwargs={'pk': self.lead.id}),
+            data=json.dumps({'stage_id': self.stage_prop.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_mgr.status_code, 200)
+        self.lead.refresh_from_db()
+        self.assertEqual(self.lead.stage, self.stage_prop)
+
+    def test_api_move_stage_validates_lost_reason_and_persists(self):
+        self.client.force_login(self.agent_a)
+        api_url = f'/api/leads/{self.lead.id}/move_stage/'
+
+        res_bad = self.client.patch(
+            api_url,
+            data=json.dumps({'stage_id': self.stage_lost.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_bad.status_code, 400)
+
+        res_ok = self.client.patch(
+            api_url,
+            data=json.dumps({'stage_id': self.stage_lost.id, 'lost_reason': 'Sem Retorno após múltiplos contatos'}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_ok.status_code, 200)
+        self.lead.refresh_from_db()
+        self.assertEqual(self.lead.status, 'lost')
+        self.assertEqual(self.lead.lost_reason, 'Sem Retorno após múltiplos contatos')
+
+
+class DashboardOptionalRankingTests(TestCase):
+    """Garante que o Ranking de produtividade aparece no Dashboard apenas sob demanda para gestores"""
+
+    def setUp(self):
+        self.client = Client()
+        self.manager = User.objects.create_user(username='gestor_dash_rank', password='123')
+        UserProfile.objects.create(user=self.manager, role='manager')
+        self.agent = User.objects.create_user(username='corretor_dash_rank', password='123')
+        UserProfile.objects.create(user=self.agent, role='agent')
+
+    def test_dashboard_renders_collapsed_ranking_toggle_for_manager_and_hides_for_agent(self):
+        self.client.force_login(self.manager)
+        res_mgr = self.client.get(reverse('dashboard'))
+        self.assertEqual(res_mgr.status_code, 200)
+        self.assertContains(res_mgr, 'imobicrm_show_ranking')
+        self.assertContains(res_mgr, 'Ranking de produtividade da equipe oculto')
+        self.assertContains(res_mgr, 'Exibir Ranking')
+        self.assertContains(res_mgr, 'Ocultar Ranking')
+
+        self.client.force_login(self.agent)
+        res_agent = self.client.get(reverse('dashboard'))
+        self.assertEqual(res_agent.status_code, 200)
+        self.assertNotContains(res_agent, 'Ranking de produtividade da equipe oculto')
+        self.assertNotContains(res_agent, 'Exibir Ranking')
 
 
 

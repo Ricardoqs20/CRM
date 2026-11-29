@@ -14,21 +14,21 @@
                     <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: {{ stage.color }};"></span>
                     <h3 class="font-bold text-slate-800 text-xs tracking-wide truncate">{{ stage.name }}</h3>
                 </div>
-                <span class="bg-white text-slate-700 text-xs px-2 py-0.5 rounded-full font-bold shadow-xs border border-slate-200 tabular-nums">
-                    {{ stage.leads.count }}
+                <span id="stage-count-{{ stage.id }}" class="bg-white text-slate-700 text-xs px-2 py-0.5 rounded-full font-bold shadow-xs border border-slate-200 tabular-nums">
+                    {{ stage.filtered_count|default:stage.leads.count }}
                 </span>
             </div>
 
             <!-- Resumo Financeiro Acumulado na Coluna (VGV Potencial) -->
             <div class="flex items-center justify-between text-[11px] text-slate-500 pt-1">
                 <span>VGV Acumulado:</span>
-                <span class="font-bold text-slate-800 tabular-nums">R$ {{ stage.total_budget|brl }}</span>
+                <span id="stage-vgv-{{ stage.id }}" class="font-bold text-slate-800 tabular-nums">R$ {{ stage.filtered_total_budget|default:stage.total_budget|brl }}</span>
             </div>
         </div>
 
         <!-- Lista de Cards da Etapa -->
         <div class="space-y-3 overflow-y-auto flex-1 pr-1" id="stage-cards-{{ stage.id }}">
-            {% for lead in stage.leads.all %}
+            {% for lead in stage.filtered_leads %}
                 {% include 'kanban/partials/lead_card.html' with lead=lead %}
             {% empty %}
             <div class="py-10 text-center text-slate-400 text-xs italic flex flex-col items-center justify-center border border-dashed border-slate-300 rounded-xl bg-white/50">

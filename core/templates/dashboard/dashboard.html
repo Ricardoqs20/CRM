@@ -20,6 +20,11 @@
 {% block content %}
 <div class="space-y-6 max-w-7xl mx-auto"
      x-data="{
+         showRanking: (() => { try { return localStorage.getItem('imobicrm_show_ranking') === 'true'; } catch (e) { return false; } })(),
+         toggleRanking(value) {
+             this.showRanking = typeof value === 'boolean' ? value : !this.showRanking;
+             try { localStorage.setItem('imobicrm_show_ranking', String(this.showRanking)); } catch (e) {}
+         },
          goalModalOpen: false,
          goalUserId: '{{ target_agent_id|default:request.user.id }}',
          goalUserName: '{{ target_agent_name|default:request.user.username|escapejs }}',
@@ -282,10 +287,26 @@
 
     </div>
 
-    <!-- Linha 3: Ranking e Produtividade dos Corretores (Apenas para Gestor/Admin) -->
+    <!-- Linha 3: Ranking e Produtividade dos Corretores (Apenas para Gestor/Admin, oculto por padrão) -->
     {% if is_manager and agents_ranking %}
-    <div class="bg-white rounded-xl p-5 border border-slate-200 shadow-xs space-y-4">
-        <div class="flex items-center justify-between">
+    <div x-show="!showRanking"
+         class="bg-white rounded-xl px-5 py-3.5 border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center gap-2.5 text-xs text-slate-600">
+            <span class="w-8 h-8 rounded-lg bg-slate-100 text-[#01125B] flex items-center justify-center shrink-0">
+                <i data-lucide="award" class="w-4 h-4"></i>
+            </span>
+            <span class="font-semibold text-slate-700">Ranking de produtividade da equipe oculto</span>
+        </div>
+        <button type="button"
+                @click="toggleRanking(true)"
+                class="bg-[#01125B] hover:bg-[#021a80] text-white text-xs font-bold px-3.5 py-2 rounded-lg transition flex items-center gap-1.5">
+            <i data-lucide="bar-chart-2" class="w-3.5 h-3.5"></i>
+            <span>Exibir Ranking</span>
+        </button>
+    </div>
+
+    <div x-show="showRanking" x-cloak class="bg-white rounded-xl p-5 border border-slate-200 shadow-xs space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
             <div>
                 <h3 class="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-2">
                     <i data-lucide="award" class="w-4 h-4 text-[#01125B]"></i>
@@ -293,9 +314,17 @@
                 </h3>
                 <p class="text-xs text-slate-500">Desempenho comparativo, visitas realizadas e cumprimento de metas</p>
             </div>
-            <span class="text-xs bg-slate-100 text-slate-700 px-3 py-1 rounded-full font-bold flex items-center gap-1 border border-slate-200">
-                <i data-lucide="shield" class="w-3.5 h-3.5 text-[#01125B]"></i> Painel de Gestão
-            </span>
+            <div class="flex items-center gap-2 flex-wrap">
+                <span class="text-xs bg-slate-100 text-slate-700 px-3 py-1 rounded-full font-bold flex items-center gap-1 border border-slate-200">
+                    <i data-lucide="shield" class="w-3.5 h-3.5 text-[#01125B]"></i> Painel de Gestão
+                </span>
+                <button type="button"
+                        @click="toggleRanking(false)"
+                        class="border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold px-3 py-1.5 rounded-lg transition flex items-center gap-1.5">
+                    <i data-lucide="eye-off" class="w-3.5 h-3.5"></i>
+                    <span>Ocultar Ranking</span>
+                </button>
+            </div>
         </div>
 
         <!-- Desktop: Tabela Completa -->

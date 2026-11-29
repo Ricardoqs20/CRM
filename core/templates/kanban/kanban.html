@@ -11,17 +11,27 @@
 {% endblock %}
 
 {% block content %}
-<div class="h-full flex flex-col space-y-4" 
+<div id="kanban-root" class="h-full flex flex-col space-y-4" 
      x-data="{ 
          leadDrawerOpen: false, 
          lostModalOpen: false, 
          selectedLeadId: null, 
          targetLostStageId: null,
+         lostReasonError: '',
+         submittingLost: false,
          quickLeadModal: false,
          openLeadDrawer(leadId) {
              this.selectedLeadId = leadId;
              this.leadDrawerOpen = true;
              htmx.ajax('GET', '/leads/' + leadId + '/drawer/', '#lead-drawer-container');
+         },
+         openLostModal(leadId, stageId) {
+             this.selectedLeadId = leadId;
+             this.targetLostStageId = stageId;
+             this.lostReasonError = '';
+             const otherInput = document.getElementById('lost-reason-other');
+             if (otherInput) otherInput.value = '';
+             this.lostModalOpen = true;
          }
      }">
 
@@ -29,7 +39,7 @@
     <div class="bg-white rounded-xl p-3.5 shadow-xs border border-slate-200 flex-shrink-0 relative z-10 mb-4">
         <form id="kanban-filter-form" 
               hx-get="{% url 'kanban' %}" 
-              hx-trigger="keyup changed delay:300ms from:input, change from:select" 
+              hx-trigger="keyup changed delay:300ms from:input, change from:select, refreshKanban from:body" 
               hx-target="#kanban-board" 
               class="flex flex-col md:flex-row gap-3 items-center justify-between">
             
@@ -103,7 +113,9 @@
          class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
         <div @click.away="lostModalOpen = false" class="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-slate-200">
             <div class="flex items-center gap-2 mb-3">
-                <span class="w-8 h-8 rounded-lg bg-red-100 text-red-600 flex items-center justify-center font-bold text-sm">❌</span>
+                <span class="w-8 h-8 rounded-lg bg-red-100 text-red-600 flex items-center justify-center font-bold text-sm">
+                    <i data-lucide="x-circle" class="w-4 h-4"></i>
+                </span>
                 <div>
                     <h3 class="text-base font-bold text-slate-800">Motivo do Arquivamento / Perda</h3>
                     <p class="text-xs text-slate-500">Obrigatório para alimentar as métricas de conversão</p>
@@ -122,14 +134,18 @@
                         <option value="Outro Motivo">Outro Motivo</option>
                     </select>
 
-
                     <input type="text" id="lost-reason-other" placeholder="Detalhes adicionais (opcional)..." 
                            class="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg outline-none">
+
+                    <p x-show="lostReasonError" x-text="lostReasonError" x-cloak
+                       class="text-xs font-semibold text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2"></p>
                 </div>
 
                 <div class="flex justify-end gap-2 pt-3 border-t border-slate-100">
-                    <button type="button" @click="lostModalOpen = false" class="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-lg">Cancelar</button>
-                    <button type="submit" class="px-4 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-500 rounded-lg shadow">Confirmar Perda</button>
+                    <button type="button" @click="lostModalOpen = false; lostReasonError = ''" :disabled="submittingLost" class="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-lg">Cancelar</button>
+                    <button type="submit" :disabled="submittingLost" class="px-4 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-500 disabled:opacity-60 rounded-lg shadow">
+                        <span x-text="submittingLost ? 'Salvando...' : 'Confirmar Perda'"></span>
+                    </button>
                 </div>
             </form>
         </div>
@@ -141,7 +157,9 @@
         <div @click.away="quickLeadModal = false" class="bg-white rounded-2xl p-6 max-w-lg w-full shadow-2xl border border-slate-200">
             <div class="flex items-center justify-between pb-3 border-b border-slate-100 mb-4">
                 <div class="flex items-center gap-2">
-                    <span class="w-8 h-8 rounded-lg bg-emerald-100 text-emerald-600 flex items-center justify-center font-bold text-sm">📥</span>
+                    <span class="w-8 h-8 rounded-lg bg-emerald-100 text-emerald-600 flex items-center justify-center font-bold text-sm">
+                        <i data-lucide="user-plus" class="w-4 h-4"></i>
+                    </span>
                     <div>
                         <h3 class="text-base font-bold text-slate-800">Novo Lead / Oportunidade</h3>
                         <p class="text-xs text-slate-500">Cadastrar novo contato na etapa inicial do funil</p>
@@ -244,31 +262,98 @@
         ev.dataTransfer.dropEffect = "move";
     }
 
+    function getKanbanAlpine() {
+        const root = document.getElementById('kanban-root');
+        return root ? Alpine.$data(root) : null;
+    }
+
+    function getCsrfToken() {
+        const match = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+        if (match) return decodeURIComponent(match[1]);
+        return '{{ csrf_token }}';
+    }
+
     function handleDrop(ev, newStageId, stageType) {
         ev.preventDefault();
         const leadId = draggedLeadId || ev.dataTransfer.getData("text/plain");
+        draggedLeadId = null;
         if (!leadId) return;
 
         // Se o estágio for 'lost', abre o modal de motivo de perda obrigatório
         if (stageType === 'lost') {
-            const alpineData = Alpine.$data(document.querySelector('[x-data]'));
-            alpineData.selectedLeadId = leadId;
-            alpineData.targetLostStageId = newStageId;
-            alpineData.lostModalOpen = true;
+            const alpineData = getKanbanAlpine();
+            if (alpineData) {
+                alpineData.openLostModal(leadId, newStageId);
+            }
             return;
         }
 
-        executeMoveStage(leadId, newStageId, null);
+        executeMoveStage(leadId, newStageId, null).catch(() => {});
+    }
+
+    function handleDrawerStageSubmit(ev, leadId) {
+        const form = ev.target;
+        const selectEl = form ? form.querySelector('select[name="stage_id"]') : null;
+        if (!selectEl || !selectEl.value) return;
+
+        const newStageId = selectEl.value;
+        const selectedOption = selectEl.options[selectEl.selectedIndex];
+        const stageType = selectedOption ? selectedOption.dataset.stageType : 'open';
+
+        if (stageType === 'lost') {
+            const alpineData = getKanbanAlpine();
+            if (alpineData) {
+                alpineData.openLostModal(leadId, newStageId);
+            }
+            return;
+        }
+
+        executeMoveStage(leadId, newStageId, null).catch(() => {});
     }
 
     function submitLostReason() {
-        const alpineData = Alpine.$data(document.querySelector('[x-data]'));
-        const reasonSelect = document.getElementById('lost-reason-select').value;
-        const reasonOther = document.getElementById('lost-reason-other').value;
+        const alpineData = getKanbanAlpine();
+        if (!alpineData) return;
+
+        const reasonSelectEl = document.getElementById('lost-reason-select');
+        const reasonOtherEl = document.getElementById('lost-reason-other');
+        const reasonSelect = reasonSelectEl ? reasonSelectEl.value.trim() : '';
+        const reasonOther = reasonOtherEl ? reasonOtherEl.value.trim() : '';
         const fullReason = reasonOther ? `${reasonSelect} (${reasonOther})` : reasonSelect;
 
-        executeMoveStage(alpineData.selectedLeadId, alpineData.targetLostStageId, fullReason);
-        alpineData.lostModalOpen = false;
+        if (!alpineData.selectedLeadId || !alpineData.targetLostStageId || !fullReason) {
+            alpineData.lostReasonError = 'Selecione o motivo da perda antes de confirmar.';
+            return;
+        }
+
+        alpineData.lostReasonError = '';
+        alpineData.submittingLost = true;
+
+        executeMoveStage(alpineData.selectedLeadId, alpineData.targetLostStageId, fullReason)
+            .then(() => {
+                alpineData.lostModalOpen = false;
+                if (reasonOtherEl) reasonOtherEl.value = '';
+            })
+            .catch((err) => {
+                alpineData.lostReasonError = err && err.message ? err.message : 'Não foi possível registrar a perda.';
+            })
+            .finally(() => {
+                alpineData.submittingLost = false;
+            });
+    }
+
+    function updateColumnSummaries(columns) {
+        if (!columns || typeof columns !== 'object') return;
+        Object.entries(columns).forEach(([stageId, stats]) => {
+            const countEl = document.getElementById('stage-count-' + stageId);
+            const vgvEl = document.getElementById('stage-vgv-' + stageId);
+            if (countEl && stats && typeof stats.count !== 'undefined') {
+                countEl.textContent = stats.count;
+            }
+            if (vgvEl && stats && stats.total_budget_brl) {
+                vgvEl.textContent = 'R$ ' + stats.total_budget_brl;
+            }
+        });
     }
 
     function executeMoveStage(leadId, newStageId, lostReason) {
@@ -279,26 +364,48 @@
             targetContainer.prepend(card);
         }
 
-        // Requisição para a view do Django
         const payload = { stage_id: newStageId };
         if (lostReason) {
             payload.lost_reason = lostReason;
         }
 
-        fetch(`/leads/${leadId}/move_stage/`, {
+        return fetch(`/leads/${leadId}/move_stage/`, {
             method: 'POST',
+            credentials: 'same-origin',
             headers: {
                 'Content-Type': 'application/json',
-                'X-CSRFToken': '{{ csrf_token }}'
+                'X-CSRFToken': getCsrfToken(),
+                'X-Requested-With': 'XMLHttpRequest'
             },
             body: JSON.stringify(payload)
         })
-        .then(res => res.json())
-        .then(data => {
-            // Recarregar os totalizadores do funil via HTMX
-            htmx.trigger('#kanban-filter-form', 'change');
+        .then(async (res) => {
+            let data = {};
+            try {
+                data = await res.json();
+            } catch (e) {
+                data = {};
+            }
+            if (!res.ok || !data.success) {
+                throw new Error(data.error || 'Erro ao mover lead.');
+            }
+            updateColumnSummaries(data.columns);
+            if (window.htmx) {
+                htmx.trigger(document.body, 'refreshKanban');
+                const alpineData = getKanbanAlpine();
+                if (alpineData && alpineData.leadDrawerOpen && String(alpineData.selectedLeadId) === String(leadId)) {
+                    htmx.ajax('GET', `/leads/${leadId}/drawer/`, '#lead-drawer-container');
+                }
+            }
+            return data;
         })
-        .catch(err => console.error('Erro ao mover lead:', err));
+        .catch((err) => {
+            console.error('Erro ao mover lead:', err);
+            if (window.htmx) {
+                htmx.trigger(document.body, 'refreshKanban');
+            }
+            throw err;
+        });
     }
 </script>
 {% endblock %}

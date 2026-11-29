@@ -128,17 +128,63 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
         else:
             serializer.save()
 
-    @action(detail=True, methods=['patch'])
+    @action(detail=True, methods=['patch', 'post'])
     def move_stage(self, request, pk=None):
         lead = self.get_object()
         stage_id = request.data.get('stage_id')
+        lost_reason = (request.data.get('lost_reason') or '').strip()
+        lost_notes = (request.data.get('lost_reason_notes') or request.data.get('lost_reason_other') or '').strip()
+        if lost_reason and lost_notes and lost_notes not in lost_reason:
+            lost_reason = f"{lost_reason} ({lost_notes})"
+
         try:
-            stage = Stage.objects.get(id=stage_id)
-            lead.stage = stage
-            lead.save()
-            return Response({'status': f'Movido para {stage.name}'})
+            stage = Stage.objects.get(id=int(stage_id))
+        except (TypeError, ValueError):
+            return Response({'error': 'Estágio inválido'}, status=status.HTTP_400_BAD_REQUEST)
         except Stage.DoesNotExist:
             return Response({'error': 'Estágio não encontrado'}, status=status.HTTP_404_NOT_FOUND)
+
+        if stage.stage_type == 'lost' and not lost_reason:
+            return Response({'error': 'Informe o motivo da perda.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        old_stage_name = lead.stage.name
+        lead.stage = stage
+        if stage.stage_type == 'won':
+            lead.status = 'won'
+            lead.closed_at = timezone.now()
+            lead.lost_reason = ''
+        elif stage.stage_type == 'lost':
+            lead.status = 'lost'
+            lead.closed_at = timezone.now()
+            lead.lost_reason = lost_reason[:255]
+        else:
+            lead.status = 'open'
+            lead.closed_at = None
+            lead.lost_reason = ''
+
+        lead.last_contact_at = timezone.now()
+        lead.save()
+
+        log_text = f"Movido de '{old_stage_name}' para '{stage.name}'"
+        if stage.stage_type == 'lost' and lead.lost_reason:
+            log_text += f". Motivo da perda: {lead.lost_reason}"
+        InteractionLog.objects.create(
+            lead=lead,
+            user=request.user,
+            action_type='stage_change',
+            content=log_text,
+        )
+
+        return Response({
+            'success': True,
+            'status': f'Movido para {stage.name}',
+            'lead_id': lead.id,
+            'stage_id': stage.id,
+            'stage_name': stage.name,
+            'stage_type': stage.stage_type,
+            'lead_status': lead.status,
+            'lost_reason': lead.lost_reason,
+        })
 
 
 class PropertyViewSet(viewsets.ModelViewSet):
@@ -189,12 +235,20 @@ def kanban_view(request):
     elif agent_id:
         lead_filter &= Q(agent_id=agent_id)
 
-    stages = Stage.objects.filter(pipeline=pipeline).prefetch_related(
-        Prefetch(
-            'leads',
-            queryset=PropertyLead.objects.filter(lead_filter).select_related('client', 'agent')
-        )
-    ).order_by('order') if pipeline else []
+    stages = list(
+        Stage.objects.filter(pipeline=pipeline).prefetch_related(
+            Prefetch(
+                'leads',
+                queryset=PropertyLead.objects.filter(lead_filter).select_related('client', 'agent')
+            )
+        ).order_by('order')
+    ) if pipeline else []
+
+    for stg in stages:
+        filtered_leads = list(stg.leads.all())
+        stg.filtered_leads = filtered_leads
+        stg.filtered_count = len(filtered_leads)
+        stg.filtered_total_budget = sum((l.budget or Decimal('0.00')) for l in filtered_leads)
 
     agents = User.objects.filter(is_active=True).order_by('first_name', 'username')
 
@@ -320,51 +374,101 @@ def lead_move_stage_view(request, pk):
     if not can_access_lead(request.user, lead):
         raise Http404("Lead não encontrado na sua carteira.")
 
-    if request.method == 'POST':
+    if request.method not in ('POST', 'PATCH'):
+        return JsonResponse({'success': False, 'error': 'Método inválido'}, status=405)
+
+    content_type = (request.content_type or '').lower()
+    raw_body = request.body.decode('utf-8', errors='ignore').strip() if request.body else ''
+    if 'application/json' in content_type or raw_body.startswith('{'):
         try:
-            data = json.loads(request.body) if request.body else request.POST
+            data = json.loads(raw_body) if raw_body else {}
         except json.JSONDecodeError:
-            data = request.POST
+            return JsonResponse({'success': False, 'error': 'Payload JSON inválido.'}, status=400)
+    else:
+        data = request.POST
 
-        stage_id = data.get('stage_id')
-        lost_reason = data.get('lost_reason')
+    stage_id = data.get('stage_id')
+    if stage_id in (None, ''):
+        return JsonResponse({'success': False, 'error': 'Estágio de destino não informado.'}, status=400)
 
-        try:
-            new_stage = Stage.objects.get(id=stage_id)
-            old_stage_name = lead.stage.name
-            lead.stage = new_stage
+    try:
+        new_stage = Stage.objects.get(id=int(stage_id))
+    except (TypeError, ValueError):
+        return JsonResponse({'success': False, 'error': 'ID de estágio inválido.'}, status=400)
+    except Stage.DoesNotExist:
+        return JsonResponse({'success': False, 'error': 'Estágio não encontrado.'}, status=404)
 
-            if new_stage.stage_type == 'won':
-                lead.status = 'won'
-                lead.closed_at = timezone.now()
-            elif new_stage.stage_type == 'lost':
-                lead.status = 'lost'
-                lead.closed_at = timezone.now()
-                if lost_reason:
-                    lead.lost_reason = str(lost_reason)[:255]
-            else:
-                lead.status = 'open'
-                lead.closed_at = None
+    lost_reason = str(data.get('lost_reason') or '').strip()
+    lost_notes = str(data.get('lost_reason_notes') or data.get('lost_reason_other') or '').strip()
+    if lost_reason and lost_notes and lost_notes not in lost_reason:
+        full_lost_reason = f"{lost_reason} ({lost_notes})"
+    else:
+        full_lost_reason = lost_reason or lost_notes
 
-            lead.last_contact_at = timezone.now()
-            lead.save()
+    if new_stage.stage_type == 'lost' and not full_lost_reason:
+        return JsonResponse({'success': False, 'error': 'Informe o motivo da perda.'}, status=400)
 
-            log_text = f"Movido de '{old_stage_name}' para '{new_stage.name}'"
-            if lost_reason:
-                log_text += f". Motivo da perda: {lost_reason}"
+    old_stage_id = lead.stage_id
+    old_stage_name = lead.stage.name
+    lead.stage = new_stage
 
-            InteractionLog.objects.create(
-                lead=lead,
-                user=request.user,
-                action_type='stage_change',
-                content=log_text
-            )
+    if new_stage.stage_type == 'won':
+        lead.status = 'won'
+        lead.closed_at = timezone.now()
+        lead.lost_reason = ''
+    elif new_stage.stage_type == 'lost':
+        lead.status = 'lost'
+        lead.closed_at = timezone.now()
+        lead.lost_reason = full_lost_reason[:255]
+    else:
+        lead.status = 'open'
+        lead.closed_at = None
+        lead.lost_reason = ''
 
-            return JsonResponse({'success': True, 'stage_name': new_stage.name})
-        except Stage.DoesNotExist:
-            return JsonResponse({'error': 'Estágio não encontrado'}, status=404)
+    lead.last_contact_at = timezone.now()
+    lead.save()
 
-    return JsonResponse({'error': 'Método inválido'}, status=405)
+    log_text = f"Movido de '{old_stage_name}' para '{new_stage.name}'"
+    if new_stage.stage_type == 'lost' and lead.lost_reason:
+        log_text += f". Motivo da perda: {lead.lost_reason}"
+
+    InteractionLog.objects.create(
+        lead=lead,
+        user=request.user,
+        action_type='stage_change',
+        content=log_text,
+    )
+
+    pipeline_ref = new_stage.pipeline or lead.pipeline
+    scope_qs = PropertyLead.objects.filter(pipeline=pipeline_ref)
+    if not is_user_manager(request.user):
+        scope_qs = scope_qs.filter(agent=request.user)
+
+    stage_aggs = {
+        row['stage_id']: row
+        for row in scope_qs.values('stage_id').annotate(count=Count('id'), total_budget=Sum('budget'))
+    }
+    columns = {}
+    for stg_id in Stage.objects.filter(pipeline=pipeline_ref).values_list('id', flat=True):
+        agg = stage_aggs.get(stg_id, {})
+        total_val = agg.get('total_budget') or Decimal('0.00')
+        columns[str(stg_id)] = {
+            'count': agg.get('count', 0) or 0,
+            'total_budget': float(total_val),
+            'total_budget_brl': format_brl(total_val),
+        }
+
+    return JsonResponse({
+        'success': True,
+        'lead_id': lead.id,
+        'old_stage_id': old_stage_id,
+        'stage_id': new_stage.id,
+        'stage_name': new_stage.name,
+        'stage_type': new_stage.stage_type,
+        'status': lead.status,
+        'lost_reason': lead.lost_reason,
+        'columns': columns,
+    })
 
 
 @login_required(login_url='crm_login')
