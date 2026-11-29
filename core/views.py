@@ -2135,10 +2135,10 @@ def contact_create_view(request):
         cpf = request.POST.get('cpf', '').strip() or None
         profession = request.POST.get('profession', '').strip() or None
         birth_date = _parse_optional_date(request.POST.get('birth_date'))
-        client_type = request.POST.get('client_type', 'buyer')
+        client_type = (request.POST.get('client_type') or '').strip() or 'buyer'
         notes = request.POST.get('notes', '').strip() or None
         agent_id = request.POST.get('assigned_agent') or None
-        lgpd_origin = (request.POST.get('lgpd_origin') or request.POST.get('origin') or '').strip() or 'manual'
+        lgpd_origin = (request.POST.get('lgpd_origin') or request.POST.get('origin') or '').strip()
 
         if 'lgpd_form_present' in request.POST:
             lgpd_consent = 'lgpd_consent' in request.POST
@@ -2202,8 +2202,14 @@ def contact_edit_view(request, pk):
         raise Http404("Contato não encontrado na sua carteira.")
 
     if request.method == 'POST':
-        person.name = request.POST.get('name', '').strip()
-        person.phone = request.POST.get('phone', '').strip()
+        name = request.POST.get('name', '').strip()
+        phone = request.POST.get('phone', '').strip()
+        if not name or not phone:
+            messages.error(request, 'Nome e telefone são obrigatórios.')
+            return redirect('contact_edit', pk=person.pk)
+
+        person.name = name
+        person.phone = phone
         person.email = request.POST.get('email', '').strip() or None
         person.secondary_phone = request.POST.get('secondary_phone', '').strip() or None
         person.document = request.POST.get('document', '').strip() or None
@@ -2213,7 +2219,11 @@ def contact_edit_view(request, pk):
             person.profession = request.POST.get('profession', '').strip() or None
         if 'birth_date' in request.POST:
             person.birth_date = _parse_optional_date(request.POST.get('birth_date'))
-        person.client_type = request.POST.get('client_type', person.client_type)
+        client_type_val = (request.POST.get('client_type') or '').strip()
+        if client_type_val:
+            person.client_type = client_type_val
+        elif not person.client_type:
+            person.client_type = 'buyer'
         person.notes = request.POST.get('notes', '').strip() or None
 
         if user_is_mgr:
@@ -2226,15 +2236,14 @@ def contact_edit_view(request, pk):
                 person.lgpd_consent_at = timezone.now()
             person.lgpd_consent = new_consent
 
-        origin_val = (request.POST.get('lgpd_origin') or request.POST.get('origin') or '').strip()
-        if origin_val:
-            person.lgpd_origin = origin_val
+        if 'lgpd_origin' in request.POST or 'origin' in request.POST:
+            person.lgpd_origin = (request.POST.get('lgpd_origin') or request.POST.get('origin') or '').strip()
 
         person.save()
         messages.success(request, f'Contato "{person.name}" atualizado.')
         return redirect('contact_list')
 
-    selected_origin = 'manual' if person.lgpd_origin == 'cadastro_manual' else (person.lgpd_origin or 'manual')
+    selected_origin = 'manual' if person.lgpd_origin == 'cadastro_manual' else (person.lgpd_origin or '')
     origin_is_custom = bool(selected_origin and selected_origin not in dict(PropertyLead.ORIGIN_CHOICES))
 
     return render(request, 'contacts/form.html', {

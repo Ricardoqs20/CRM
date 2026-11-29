@@ -1445,17 +1445,27 @@ class ContactExtraFieldsAndBirthdayScheduleTests(TestCase):
     def test_contact_create_and_edit_optional_cpf_profession_birth_date(self):
         self.client.force_login(self.agent_a)
 
-        # Criação sem os novos campos continua válida (opcionais)
+        # Criação apenas com nome e telefone (todos os demais campos ausentes/vazios)
         res_min = self.client.post(reverse('contact_create'), {
             'name': 'Contato Simples',
             'phone': '98911112222',
-            'client_type': 'buyer',
         })
         self.assertEqual(res_min.status_code, 302)
         p_min = Person.objects.get(name='Contato Simples')
+        self.assertEqual(p_min.phone, '98911112222')
+        self.assertEqual(p_min.client_type, 'buyer')
         self.assertIsNone(p_min.cpf)
         self.assertIsNone(p_min.profession)
         self.assertIsNone(p_min.birth_date)
+        self.assertEqual(p_min.lgpd_origin, '')
+
+        # Criação sem telefone ou sem nome é rejeitada
+        res_no_phone = self.client.post(reverse('contact_create'), {
+            'name': 'Sem Telefone',
+            'phone': '',
+        })
+        self.assertEqual(res_no_phone.status_code, 302)
+        self.assertFalse(Person.objects.filter(name='Sem Telefone').exists())
 
         # Criação com cpf, profissão e data de nascimento
         res_full = self.client.post(reverse('contact_create'), {
@@ -1477,20 +1487,39 @@ class ContactExtraFieldsAndBirthdayScheduleTests(TestCase):
         self.assertContains(res_detail, 'Arquiteta')
         self.assertContains(res_detail, '14/05/1992')
 
-        # Edição atualiza os campos corretamente
+        # Edição sem telefone é rejeitada sem sobrescrever o contato
+        res_edit_no_phone = self.client.post(reverse('contact_edit', kwargs={'pk': p_full.id}), {
+            'name': 'Mariana Campos',
+            'phone': '',
+        })
+        self.assertEqual(res_edit_no_phone.status_code, 302)
+        p_full.refresh_from_db()
+        self.assertEqual(p_full.phone, '98933334444')
+
+        # Edição atualiza e permite limpar todos os campos complementares
         res_edit = self.client.post(reverse('contact_edit', kwargs={'pk': p_full.id}), {
             'name': 'Mariana Campos',
             'phone': '98933334444',
-            'client_type': 'buyer',
-            'cpf': '999.888.777-66',
-            'profession': 'Engenheira Civil',
-            'birth_date': '1993-08-20',
+            'client_type': '',
+            'email': '',
+            'secondary_phone': '',
+            'document': '',
+            'cpf': '',
+            'profession': '',
+            'birth_date': '',
+            'notes': '',
+            'lgpd_origin': '',
         })
         self.assertEqual(res_edit.status_code, 302)
         p_full.refresh_from_db()
-        self.assertEqual(p_full.cpf, '999.888.777-66')
-        self.assertEqual(p_full.profession, 'Engenheira Civil')
-        self.assertEqual(p_full.birth_date.strftime('%Y-%m-%d'), '1993-08-20')
+        self.assertIsNone(p_full.email)
+        self.assertIsNone(p_full.secondary_phone)
+        self.assertIsNone(p_full.document)
+        self.assertIsNone(p_full.cpf)
+        self.assertIsNone(p_full.profession)
+        self.assertIsNone(p_full.birth_date)
+        self.assertIsNone(p_full.notes)
+        self.assertEqual(p_full.lgpd_origin, '')
 
     def test_visits_schedule_shows_all_day_birthday_within_scope_without_blocking_slots(self):
         today = timezone.localdate()

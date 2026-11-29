@@ -22,12 +22,14 @@ class PersonSerializer(serializers.ModelSerializer):
         model = Person
         fields = [
             'id', 'name', 'email', 'phone', 'secondary_phone',
-            'document', 'masked_document', 'client_type', 'assigned_agent',
+            'document', 'masked_document', 'cpf', 'profession', 'birth_date',
+            'client_type', 'assigned_agent',
             'notes', 'lgpd_consent', 'lgpd_consent_at', 'lgpd_origin',
             'preferences', 'created_at', 'updated_at',
         ]
         extra_kwargs = {
             'document': {'write_only': True},
+            'phone': {'required': True, 'allow_blank': False},
         }
 
 

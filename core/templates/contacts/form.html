@@ -9,7 +9,7 @@
     <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
       <div>
         <h2 class="text-sm font-semibold text-slate-800">{{ form_title }}</h2>
-        <p class="text-xs text-slate-500 mt-0.5">Dados do cliente / proprietário / contato</p>
+        <p class="text-xs text-slate-500 mt-0.5">Apenas nome e telefone são obrigatórios; os demais campos são opcionais</p>
       </div>
       <a href="{% url 'contact_list' %}" class="text-xs text-slate-500 hover:text-slate-800">← Voltar</a>
     </div>
@@ -114,6 +114,7 @@
           <div>
             <label class="block text-[11px] font-medium text-slate-500 mb-1">Origem do Contato / Canal do Consentimento</label>
             <select name="lgpd_origin" class="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md outline-none font-medium">
+              <option value="" {% if not selected_origin %}selected{% endif %}>— Opcional —</option>
               {% for val, label in origin_choices %}
               <option value="{{ val }}" {% if selected_origin == val %}selected{% endif %}>{{ label }}</option>
               {% endfor %}

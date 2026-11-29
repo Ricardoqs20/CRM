@@ -21,7 +21,7 @@ class Person(models.Model):
     cpf = models.CharField(max_length=20, blank=True, null=True, verbose_name='CPF')
     profession = models.CharField(max_length=120, blank=True, null=True, verbose_name='Profissão')
     birth_date = models.DateField(blank=True, null=True, verbose_name='Data de Nascimento')
-    client_type = models.CharField(max_length=20, choices=CLIENT_TYPES, default='buyer', verbose_name='Tipo de Contato')
+    client_type = models.CharField(max_length=20, choices=CLIENT_TYPES, default='buyer', blank=True, verbose_name='Tipo de Contato')
 
     assigned_agent = models.ForeignKey(
         User, on_delete=models.SET_NULL, null=True, blank=True,
