@@ -125,11 +125,8 @@
                 <div x-show="dropdownOpen" @click.away="dropdownOpen = false" x-cloak
                      class="absolute left-0 right-0 mt-1.5 bg-white border border-slate-200 rounded-xl shadow-lg py-1.5 z-50 text-xs font-medium text-slate-700 animate-in fade-in zoom-in duration-150">
                     <a href="{% url 'property_create' %}" @click="closeMobile(); dropdownOpen = false" class="flex items-center gap-2.5 px-3.5 py-2 text-slate-700 hover:bg-slate-50 transition">
-                        <i data-lucide="building-2" class="w-4 h-4 text-slate-500"></i> Cadastrar Imóvel
+                        <i data-lucide="building-2" class="w-4 h-4 text-slate-500"></i> Novo Imóvel
                     </a>
-                    <button type="button" @click="dropdownOpen = false; quickPropertyModal = true; closeMobile()" class="w-full text-left flex items-center gap-2.5 px-3.5 py-2 text-slate-700 hover:bg-slate-50 transition">
-                        <i data-lucide="zap" class="w-4 h-4 text-slate-500"></i> Captação Rápida
-                    </button>
                     <div class="border-t border-slate-100 my-1"></div>
                     <a href="{% url 'contact_create' %}" @click="closeMobile(); dropdownOpen = false" class="flex items-center gap-2.5 px-3.5 py-2 text-slate-700 hover:bg-slate-50 transition">
                         <i data-lucide="user-plus" class="w-4 h-4 text-slate-500"></i> Novo Cliente
