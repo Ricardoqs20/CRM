@@ -80,6 +80,18 @@
         <p class="text-slate-800 mt-0.5 font-mono text-xs">{{ contact.masked_document|default:"—" }}</p>
       </div>
       <div>
+        <p class="text-[11px] uppercase tracking-wide text-slate-400 font-medium">CPF</p>
+        <p class="text-slate-800 mt-0.5 font-mono text-xs tabular-nums">{{ contact.cpf|default:"—" }}</p>
+      </div>
+      <div>
+        <p class="text-[11px] uppercase tracking-wide text-slate-400 font-medium">Profissão</p>
+        <p class="text-slate-800 mt-0.5">{{ contact.profession|default:"—" }}</p>
+      </div>
+      <div>
+        <p class="text-[11px] uppercase tracking-wide text-slate-400 font-medium">Data de nascimento</p>
+        <p class="text-slate-800 mt-0.5 tabular-nums">{% if contact.birth_date %}{{ contact.birth_date|date:"d/m/Y" }}{% else %}—{% endif %}</p>
+      </div>
+      <div>
         <p class="text-[11px] uppercase tracking-wide text-slate-400 font-medium">Conformidade LGPD</p>
         {% if contact.is_anonymized %}
         <span class="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-slate-200 text-slate-700 mt-0.5">Anonimizado</span>

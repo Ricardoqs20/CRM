@@ -232,6 +232,17 @@ def _get_origin_label(raw_value):
     return dict(PropertyLead.ORIGIN_CHOICES).get(val, raw_value)
 
 
+def _parse_optional_date(raw_value):
+    """Converte string YYYY-MM-DD opcional em datetime.date ou None."""
+    val = str(raw_value or '').strip()
+    if not val:
+        return None
+    try:
+        return datetime.strptime(val, '%Y-%m-%d').date()
+    except ValueError:
+        return None
+
+
 # ==========================================
 # VIEWS DO FUNIL KANBAN & VISÃO 360° DO LEAD
 # ==========================================
@@ -1030,18 +1041,42 @@ def visit_schedule_view(request):
         visits_qs = visits_qs.filter(agent_id=selected_agent)
 
     weekday_names = ['Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado', 'Domingo']
+    week_days = [week_start + timedelta(days=i) for i in range(7)]
+
+    birthday_q = Q()
+    for d in week_days:
+        birthday_q |= Q(birth_date__month=d.month, birth_date__day=d.day)
+
+    birthdays_qs = Person.objects.filter(birth_date__isnull=False).exclude(
+        lgpd_origin='anonimizado_lgpd'
+    ).filter(birthday_q)
+    if not user_is_mgr:
+        birthdays_qs = birthdays_qs.filter(
+            Q(assigned_agent=request.user) | Q(leads__agent=request.user)
+        ).distinct()
+    elif selected_agent:
+        birthdays_qs = birthdays_qs.filter(
+            Q(assigned_agent_id=selected_agent) | Q(leads__agent_id=selected_agent)
+        ).distinct()
+
+    birthdays_by_md = {}
+    for person in birthdays_qs.order_by('name'):
+        key = (person.birth_date.month, person.birth_date.day)
+        birthdays_by_md.setdefault(key, []).append(person)
+
     days_data = []
-    for i in range(7):
-        current_day = week_start + timedelta(days=i)
+    for i, current_day in enumerate(week_days):
         day_visits = [v for v in visits_qs if timezone.localtime(v.scheduled_date).date() == current_day]
         days_data.append({
             'date': current_day,
             'weekday_name': weekday_names[i],
             'is_today': current_day == today,
-            'visits': day_visits
+            'visits': day_visits,
+            'birthdays': birthdays_by_md.get((current_day.month, current_day.day), []),
         })
 
     total_visits_week = visits_qs.count()
+    total_birthdays_week = sum(len(d['birthdays']) for d in days_data)
     confirmed_visits_count = visits_qs.filter(status='confirmed').count()
 
     keys_qs = PropertyVisit.objects.filter(key_status='with_agent').select_related('visit_property', 'agent', 'lead__client')
@@ -1067,6 +1102,7 @@ def visit_schedule_view(request):
         'week_end': week_end,
         'days_data': days_data,
         'total_visits_week': total_visits_week,
+        'total_birthdays_week': total_birthdays_week,
         'confirmed_visits_count': confirmed_visits_count,
         'keys_with_agent_count': keys_with_agent_count,
         'overdue_keys': overdue_keys,
@@ -2096,6 +2132,9 @@ def contact_create_view(request):
         email = request.POST.get('email', '').strip() or None
         secondary_phone = request.POST.get('secondary_phone', '').strip() or None
         document = request.POST.get('document', '').strip() or None
+        cpf = request.POST.get('cpf', '').strip() or None
+        profession = request.POST.get('profession', '').strip() or None
+        birth_date = _parse_optional_date(request.POST.get('birth_date'))
         client_type = request.POST.get('client_type', 'buyer')
         notes = request.POST.get('notes', '').strip() or None
         agent_id = request.POST.get('assigned_agent') or None
@@ -2121,6 +2160,9 @@ def contact_create_view(request):
             email=email,
             secondary_phone=secondary_phone,
             document=document,
+            cpf=cpf,
+            profession=profession,
+            birth_date=birth_date,
             client_type=client_type,
             notes=notes,
             assigned_agent=agent,
@@ -2165,6 +2207,12 @@ def contact_edit_view(request, pk):
         person.email = request.POST.get('email', '').strip() or None
         person.secondary_phone = request.POST.get('secondary_phone', '').strip() or None
         person.document = request.POST.get('document', '').strip() or None
+        if 'cpf' in request.POST:
+            person.cpf = request.POST.get('cpf', '').strip() or None
+        if 'profession' in request.POST:
+            person.profession = request.POST.get('profession', '').strip() or None
+        if 'birth_date' in request.POST:
+            person.birth_date = _parse_optional_date(request.POST.get('birth_date'))
         person.client_type = request.POST.get('client_type', person.client_type)
         person.notes = request.POST.get('notes', '').strip() or None
 

@@ -18,6 +18,9 @@ class Person(models.Model):
     phone = models.CharField(max_length=50, blank=True, default='', verbose_name='Telefone / WhatsApp')
     secondary_phone = models.CharField(max_length=50, blank=True, null=True, verbose_name='Telefone Secundário')
     document = EncryptedCharField(max_length=255, blank=True, null=True, verbose_name='CPF / CNPJ')
+    cpf = models.CharField(max_length=20, blank=True, null=True, verbose_name='CPF')
+    profession = models.CharField(max_length=120, blank=True, null=True, verbose_name='Profissão')
+    birth_date = models.DateField(blank=True, null=True, verbose_name='Data de Nascimento')
     client_type = models.CharField(max_length=20, choices=CLIENT_TYPES, default='buyer', verbose_name='Tipo de Contato')
 
     assigned_agent = models.ForeignKey(

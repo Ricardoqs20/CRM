@@ -89,6 +89,9 @@ def anonymize_person_lgpd(person: Person, actor=None, request=None, ip_address: 
     person.secondary_phone = None
     person.email = None
     person.document = None
+    person.cpf = None
+    person.profession = None
+    person.birth_date = None
     person.notes = None
     person.lgpd_consent = False
     person.lgpd_origin = 'anonimizado_lgpd'

@@ -1430,6 +1430,124 @@ class LeadAndContactOriginAlignmentTests(TestCase):
         self.assertTrue(set(fallback_labels).issubset(official_labels))
 
 
+class ContactExtraFieldsAndBirthdayScheduleTests(TestCase):
+    """Testa cpf/profession/birth_date opcionais em Person e faixa Dia inteiro de aniversários em /visits/"""
+
+    def setUp(self):
+        self.client = Client()
+        self.manager = User.objects.create_user(username='gestor_niver', password='123')
+        UserProfile.objects.create(user=self.manager, role='manager')
+        self.agent_a = User.objects.create_user(username='corretor_niver_a', password='123')
+        UserProfile.objects.create(user=self.agent_a, role='agent')
+        self.agent_b = User.objects.create_user(username='corretor_niver_b', password='123')
+        UserProfile.objects.create(user=self.agent_b, role='agent')
+
+    def test_contact_create_and_edit_optional_cpf_profession_birth_date(self):
+        self.client.force_login(self.agent_a)
+
+        # Criação sem os novos campos continua válida (opcionais)
+        res_min = self.client.post(reverse('contact_create'), {
+            'name': 'Contato Simples',
+            'phone': '98911112222',
+            'client_type': 'buyer',
+        })
+        self.assertEqual(res_min.status_code, 302)
+        p_min = Person.objects.get(name='Contato Simples')
+        self.assertIsNone(p_min.cpf)
+        self.assertIsNone(p_min.profession)
+        self.assertIsNone(p_min.birth_date)
+
+        # Criação com cpf, profissão e data de nascimento
+        res_full = self.client.post(reverse('contact_create'), {
+            'name': 'Mariana Campos',
+            'phone': '98933334444',
+            'client_type': 'buyer',
+            'cpf': '123.456.789-00',
+            'profession': 'Arquiteta',
+            'birth_date': '1992-05-14',
+        })
+        self.assertEqual(res_full.status_code, 302)
+        p_full = Person.objects.get(name='Mariana Campos')
+        self.assertEqual(p_full.cpf, '123.456.789-00')
+        self.assertEqual(p_full.profession, 'Arquiteta')
+        self.assertEqual(p_full.birth_date.strftime('%Y-%m-%d'), '1992-05-14')
+
+        res_detail = self.client.get(reverse('contact_detail', kwargs={'pk': p_full.id}))
+        self.assertContains(res_detail, '123.456.789-00')
+        self.assertContains(res_detail, 'Arquiteta')
+        self.assertContains(res_detail, '14/05/1992')
+
+        # Edição atualiza os campos corretamente
+        res_edit = self.client.post(reverse('contact_edit', kwargs={'pk': p_full.id}), {
+            'name': 'Mariana Campos',
+            'phone': '98933334444',
+            'client_type': 'buyer',
+            'cpf': '999.888.777-66',
+            'profession': 'Engenheira Civil',
+            'birth_date': '1993-08-20',
+        })
+        self.assertEqual(res_edit.status_code, 302)
+        p_full.refresh_from_db()
+        self.assertEqual(p_full.cpf, '999.888.777-66')
+        self.assertEqual(p_full.profession, 'Engenheira Civil')
+        self.assertEqual(p_full.birth_date.strftime('%Y-%m-%d'), '1993-08-20')
+
+    def test_visits_schedule_shows_all_day_birthday_within_scope_without_blocking_slots(self):
+        today = timezone.localdate()
+        birth_same_md = today.replace(year=1988) if not (today.month == 2 and today.day == 29) else today.replace(year=1992)
+
+        birthday_client_a = Person.objects.create(
+            name='Carlos Aniversariante',
+            phone='98955556666',
+            assigned_agent=self.agent_a,
+            cpf='111.222.333-44',
+            profession='Médico',
+            birth_date=birth_same_md,
+        )
+        other_month = 1 if today.month != 1 else 2
+        Person.objects.create(
+            name='Outro Mes Cliente',
+            phone='98977778888',
+            assigned_agent=self.agent_a,
+            birth_date=today.replace(year=1990, month=other_month, day=10),
+        )
+
+        # Corretor A vê o bloco Dia inteiro sem alterar contagem de visitas
+        self.client.force_login(self.agent_a)
+        res_a = self.client.get(reverse('visit_schedule'))
+        self.assertEqual(res_a.status_code, 200)
+        self.assertEqual(res_a.context['total_visits_week'], 0)
+        self.assertEqual(res_a.context['total_birthdays_week'], 1)
+        self.assertContains(res_a, 'Dia inteiro')
+        self.assertContains(res_a, 'Aniversário de Carlos Aniversariante')
+        self.assertNotContains(res_a, 'Aniversário de Outro Mes Cliente')
+
+        # Corretor B não vê aniversariante da carteira do Corretor A
+        self.client.force_login(self.agent_b)
+        res_b = self.client.get(reverse('visit_schedule'))
+        self.assertEqual(res_b.status_code, 200)
+        self.assertEqual(res_b.context['total_birthdays_week'], 0)
+        self.assertNotContains(res_b, 'Aniversário de Carlos Aniversariante')
+
+        # Gestor vê o aniversariante
+        self.client.force_login(self.manager)
+        res_mgr = self.client.get(reverse('visit_schedule'))
+        self.assertEqual(res_mgr.status_code, 200)
+        self.assertContains(res_mgr, 'Aniversário de Carlos Aniversariante')
+
+        # Anonimização LGPD limpa cpf, profession, birth_date e remove da agenda
+        from core.security import anonymize_person_lgpd
+        anonymize_person_lgpd(birthday_client_a, actor=self.manager)
+        birthday_client_a.refresh_from_db()
+        self.assertIsNone(birthday_client_a.cpf)
+        self.assertIsNone(birthday_client_a.profession)
+        self.assertIsNone(birthday_client_a.birth_date)
+
+        res_after_anon = self.client.get(reverse('visit_schedule'))
+        self.assertEqual(res_after_anon.context['total_birthdays_week'], 0)
+        self.assertNotContains(res_after_anon, 'Carlos Aniversariante')
+
+
 
 
 

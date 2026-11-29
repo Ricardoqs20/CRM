@@ -54,6 +54,26 @@
         </div>
 
         <div>
+          <label class="block text-xs font-medium text-slate-600 mb-1">CPF</label>
+          <input type="text" name="cpf" value="{{ contact.cpf|default:'' }}"
+                 class="w-full px-3 py-2 text-sm border border-slate-300 rounded-md outline-none"
+                 placeholder="000.000.000-00">
+        </div>
+
+        <div>
+          <label class="block text-xs font-medium text-slate-600 mb-1">Profissão</label>
+          <input type="text" name="profession" value="{{ contact.profession|default:'' }}"
+                 class="w-full px-3 py-2 text-sm border border-slate-300 rounded-md outline-none"
+                 placeholder="Ex: Engenheiro, Médico, Empresário">
+        </div>
+
+        <div>
+          <label class="block text-xs font-medium text-slate-600 mb-1">Data de nascimento</label>
+          <input type="date" name="birth_date" value="{{ contact.birth_date|date:'Y-m-d'|default:'' }}"
+                 class="w-full px-3 py-2 text-sm border border-slate-300 rounded-md outline-none">
+        </div>
+
+        <div>
           <label class="block text-xs font-medium text-slate-600 mb-1">Tipo de contato</label>
           <select name="client_type" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-md outline-none">
             {% for val, label in client_types %}
