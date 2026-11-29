@@ -87,21 +87,6 @@
                 {% endif %}
             </form>
             {% endif %}
-
-            {% if visit.client_rating %}
-            <span class="px-1.5 py-1 rounded-md bg-amber-50 text-amber-700 border border-amber-200 text-[10px] font-bold whitespace-nowrap" title="Avaliação: {{ visit.client_rating }}/5">
-                {{ visit.client_rating }}★
-            </span>
-            {% else %}
-            <button type="button"
-                    hx-get="{% url 'visit_feedback_form' visit.id %}"
-                    hx-target="#feedbackModalContent"
-                    @click="feedbackModalOpen = true; currentVisitId = {{ visit.id }}"
-                    class="bg-slate-100 hover:bg-[#01125B] hover:text-white text-slate-700 px-2 py-1 rounded-md text-[10px] font-bold transition whitespace-nowrap"
-                    title="Registrar Feedback">
-                Feedback
-            </button>
-            {% endif %}
         </div>
     </div>
 

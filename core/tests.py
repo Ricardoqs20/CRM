@@ -496,44 +496,6 @@ class VisitAndTaskTestCase(TestCase):
         self.assertEqual(visit.key_status, 'returned')
         self.assertIsNotNone(visit.key_returned_at)
 
-    def test_visit_feedback_auto_moves_lead_to_proposal(self):
-        """Feedback com intenção de proposta move o lead automaticamente para 'Proposta / Negociação'"""
-        self.client.force_login(self.agent)
-        visit = PropertyVisit.objects.create(
-            lead=self.lead,
-            visit_property=self.prop,
-            agent=self.agent,
-            scheduled_date=timezone.now() - timedelta(hours=1),
-            status='scheduled'
-        )
-        self.assertEqual(self.lead.stage, self.stage_atend)
-
-        response = self.client.post(
-            reverse('visit_feedback_save', kwargs={'visit_id': visit.id}),
-            {
-                'status': 'completed',
-                'client_rating': '5',
-                'feedback_notes': 'Cliente amou a vista e as vagas de garagem.',
-                'will_make_proposal': 'true',
-                'proposal_details': 'Oferta de R$ 780.000 à vista.'
-            }
-        )
-        self.assertEqual(response.status_code, 302)
-
-        visit.refresh_from_db()
-        self.lead.refresh_from_db()
-
-        self.assertEqual(visit.status, 'completed')
-        self.assertEqual(visit.client_rating, 5)
-        self.assertTrue(visit.will_make_proposal)
-        # Regra de negócio: Lead movido para o estágio de Proposta
-        self.assertEqual(self.lead.stage, self.stage_proposta)
-
-        # Log registrado
-        proposal_log = InteractionLog.objects.filter(lead=self.lead, action_type='proposal_sent').first()
-        self.assertIsNotNone(proposal_log)
-        self.assertIn('AUTOMAÇÃO DE ESTÁGIO', proposal_log.content)
-
     def test_task_create_and_toggle_complete(self):
         """Criação e conclusão interativa de tarefas via HTMX"""
         self.client.force_login(self.agent)

@@ -14,8 +14,6 @@
 {% block content %}
 <div class="space-y-5 max-w-full mx-auto"
      x-data="{
-         feedbackModalOpen: false,
-         currentVisitId: null,
          scheduleModalOpen: false,
          viewMode: 'week',
          selectedDay: '{% for d in days_data %}{% if d.is_today %}{{ d.date|date:'Y-m-d' }}{% endif %}{% endfor %}' || '{{ week_start|date:'Y-m-d' }}'
@@ -311,14 +309,6 @@
                             {% endif %}
                         </form>
                         {% endif %}
-                        {% if not visit.client_rating %}
-                        <button hx-get="{% url 'visit_feedback_form' visit.id %}"
-                                hx-target="#feedbackModalContent"
-                                @click="feedbackModalOpen = true; currentVisitId = {{ visit.id }}"
-                                class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold whitespace-nowrap">
-                            Feedback
-                        </button>
-                        {% endif %}
                     </div>
                 </div>
                 {% endfor %}
@@ -328,33 +318,6 @@
                 Nenhuma visita agendada nesta semana.
             </div>
             {% endif %}
-        </div>
-    </div>
-
-    <!-- Modal de Feedback Pós-Visita -->
-    <div x-show="feedbackModalOpen" x-cloak 
-         class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 overflow-y-auto">
-        <div @click.away="feedbackModalOpen = false" 
-             class="bg-white rounded-2xl shadow-2xl max-w-lg w-full p-6 border border-slate-200 relative animate-in fade-in zoom-in duration-200">
-            <div class="flex items-center justify-between pb-3 border-b border-slate-100 mb-4">
-                <div class="flex items-center gap-2">
-                    <span class="w-8 h-8 rounded-lg bg-slate-100 text-[#01125B] flex items-center justify-center font-bold text-sm">
-                        <i data-lucide="star" class="w-4 h-4"></i>
-                    </span>
-                    <div>
-                        <h3 class="text-base font-bold text-slate-800">Registrar Feedback da Visita</h3>
-                        <p class="text-xs text-slate-500">Parecer do cliente e encaminhamento no funil</p>
-                    </div>
-                </div>
-                <button @click="feedbackModalOpen = false" class="text-slate-400 hover:text-slate-600">
-                    <i data-lucide="x" class="w-5 h-5"></i>
-                </button>
-            </div>
-
-            <div id="feedbackModalContent">
-                <!-- Carregado dinamicamente via HTMX -->
-                <p class="text-xs text-slate-500 text-center py-4">Carregando formulário...</p>
-            </div>
         </div>
     </div>
 

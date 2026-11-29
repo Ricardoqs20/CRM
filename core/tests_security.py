@@ -322,7 +322,6 @@ class SecurityHardeningLGPDTestCase(TestCase):
         self.assertEqual(self.client.get(reverse('contact_edit', kwargs={'pk': self.person_a.id})).status_code, 404)
 
         # Visita e Tarefa de agent_a -> 404 para agent_b
-        self.assertEqual(self.client.get(reverse('visit_feedback_form', kwargs={'visit_id': self.visit_a.id})).status_code, 404)
         self.assertEqual(self.client.post(reverse('visit_key_action', kwargs={'visit_id': self.visit_a.id}), {'action_type': 'withdraw'}).status_code, 404)
         self.assertEqual(self.client.post(reverse('task_toggle_complete', kwargs={'task_id': self.task_a.id})).status_code, 404)
 
