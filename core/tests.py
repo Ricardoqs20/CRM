@@ -1001,6 +1001,49 @@ class PortalImporterAndEmptyFeedTestCase(TestCase):
         self.assertEqual(res_bot.status_code, 200)
         self.assertEqual(res_bot['Content-Type'], 'application/xml; charset=utf-8')
 
+    def test_populated_portal_xml_feed_html_vs_raw_xml(self):
+        prop = Property.objects.create(
+            code='FEED01',
+            title='Apartamento Feed Portais',
+            property_type='apartment',
+            transaction_type='sale',
+            sale_price=Decimal('720000.00'),
+            neighborhood='Ponta do Farol',
+            bedrooms=3,
+            bathrooms=2,
+            parking_spaces=2,
+            usable_area=115,
+            captured_by=self.agent,
+            status='available',
+        )
+
+        # Navegador com imóveis recebe tela amigável corporativa (sem despejar XML bruto)
+        res_html = self.client.get(reverse('portal_xml_feed'), HTTP_ACCEPT='text/html,application/xhtml+xml')
+        self.assertEqual(res_html.status_code, 200)
+        self.assertIn('text/html', res_html['Content-Type'])
+        self.assertContains(res_html, 'Integração com Portais (Feed XML)')
+        self.assertContains(res_html, 'Copiar Link')
+        self.assertContains(res_html, '/integrations/feed-portais.xml')
+        self.assertContains(res_html, prop.code)
+        self.assertContains(res_html, prop.title)
+        self.assertNotContains(res_html, '<Carga')
+        self.assertNotContains(res_html, 'Visualizar XML bruto')
+
+        # Com ?format=xml ou ?raw=1 mesmo em navegador retorna XML válido
+        for qs in ('?format=xml', '?raw=1'):
+            res_xml = self.client.get(reverse('portal_xml_feed') + qs, HTTP_ACCEPT='text/html')
+            self.assertEqual(res_xml.status_code, 200)
+            self.assertEqual(res_xml['Content-Type'], 'application/xml; charset=utf-8')
+            xml_body = res_xml.content.decode('utf-8')
+            self.assertIn('<Carga', xml_body)
+            self.assertIn('FEED01', xml_body)
+
+        # Acesso sem Accept text/html (portais ZAP/VivaReal/OLX) retorna XML válido
+        res_portal = self.client.get(reverse('portal_xml_feed'))
+        self.assertEqual(res_portal.status_code, 200)
+        self.assertEqual(res_portal['Content-Type'], 'application/xml; charset=utf-8')
+        self.assertIn('<Carga', res_portal.content.decode('utf-8'))
+
 
 class NavigationRoleVisibilityTestCase(TestCase):
     """Garante que o link de Administração (/admin/) e rótulo de cargo respeitam permissões."""

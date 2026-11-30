@@ -1879,8 +1879,16 @@ def portal_xml_feed_view(request):
         or request.GET.get('raw', '') == '1'
     )
     accept_header = request.headers.get('Accept', '')
-    if not force_raw_xml and 'text/html' in accept_header and not properties.exists():
-        return render(request, 'properties/feed_empty.html')
+    props_list = list(properties)
+    if not force_raw_xml and 'text/html' in accept_header:
+        if not props_list:
+            return render(request, 'properties/feed_empty.html')
+        feed_url = request.build_absolute_uri(reverse('portal_xml_feed'))
+        return render(request, 'properties/feed_preview.html', {
+            'properties': props_list,
+            'total_properties': len(props_list),
+            'feed_url': feed_url,
+        })
 
     log_security_event(
         action='data_export',
@@ -1895,7 +1903,7 @@ def portal_xml_feed_view(request):
         '  <Imoveis>'
     ]
 
-    for prop in properties:
+    for prop in props_list:
         xml_lines.append('    <Imovel>')
         xml_lines.append(f'      <CodigoImovel>{xml_escape(str(prop.code or ""))}</CodigoImovel>')
         xml_lines.append(f'      <TipoImovel>{xml_escape(str(prop.get_property_type_display()))}</TipoImovel>')
