@@ -2,6 +2,7 @@ from django.core.management.base import BaseCommand
 from django.contrib.auth.models import User
 from django.utils import timezone
 from datetime import timedelta
+from core.management.commands.setup_funnel import DEFAULT_STAGES, sync_pipeline_stages
 from core.models import (
     UserProfile, Person, ClientPreference,
     Property, Pipeline, Stage, PropertyLead,
@@ -12,8 +13,17 @@ from core.models import (
 class Command(BaseCommand):
     help = 'Popula o banco com os pipelines padrão, etapas do funil imobiliário e dados de demonstração.'
 
+    def add_arguments(self, parser):
+        parser.add_argument(
+            '--remap-extra-to-order',
+            type=int,
+            default=None,
+            help='Ordem da etapa padrão (1 a 6) para remanejar leads de etapas extras antes de excluí-las. Padrão: preserva etapas com leads.',
+        )
+
     def handle(self, *args, **options):
         self.stdout.write('Iniciando carga de dados padrão do CRM Imobiliário...')
+        remap_extra_to_order = options.get('remap_extra_to_order')
 
         # 1. Criar Pipeline Padrão de Vendas
         pipeline_sales, _ = Pipeline.objects.get_or_create(
@@ -26,44 +36,21 @@ class Command(BaseCommand):
             defaults={'is_default': False, 'is_active': True}
         )
 
-        # 2. Etapas do Funil Imobiliário (padrão operacional)
-        # order, name, type, color, descrição (só documentação no seed)
-        stages_data = [
-            (1, 'Novo Lead', 'open', '#2563eb'),           # Qualifica contato e orçamento
-            (2, 'Em Atendimento', 'open', '#d97706'),      # Apresenta imóveis e tira dúvidas
-            (3, 'Visita Agendada', 'open', '#7c3aed'),    # Agenda visita e controla chaves
-            (4, 'Proposta / Negociação', 'open', '#db2777'),  # Proposta, valores e docs
-            (5, 'Fechado (Ganho)', 'won', '#059669'),      # Contrato e comissão
-            (6, 'Perdido (Arquivado)', 'lost', '#64748b'), # Histórico para reabordagem
-        ]
-
-        def sync_stages(pipeline):
-            # Remove etapas antigas com nomes numerados legados
-            legacy_names = [
-                '1. Novo Lead', '2. Em Atendimento', '3. Visita Agendada',
-                '4. Proposta / Negociação', '5. Fechado (Ganho)', '6. Perdido (Arquivado)',
-            ]
-            Stage.objects.filter(pipeline=pipeline, name__in=legacy_names).delete()
-
-            objs = {}
-            for order, name, s_type, color in stages_data:
-                stage, _ = Stage.objects.get_or_create(
-                    pipeline=pipeline,
-                    order=order,
-                    defaults={'name': name, 'stage_type': s_type, 'color': color}
-                )
-                stage.name = name
-                stage.stage_type = s_type
-                stage.color = color
-                stage.order = order
-                stage.save()
-                objs[order] = stage
-            # limpa etapas extras fora das 6
-            Stage.objects.filter(pipeline=pipeline).exclude(order__in=[1, 2, 3, 4, 5, 6]).delete()
-            return objs
-
-        stage_objects = sync_stages(pipeline_sales)
-        sync_stages(pipeline_rent)
+        # 2. Etapas do Funil Imobiliário (sincronização segura sem apagar etapas com leads)
+        stage_objects = sync_pipeline_stages(
+            pipeline_sales,
+            stages_spec=DEFAULT_STAGES,
+            remap_extra_to_order=remap_extra_to_order,
+            stdout=self.stdout,
+            style=self.style,
+        )
+        sync_pipeline_stages(
+            pipeline_rent,
+            stages_spec=DEFAULT_STAGES,
+            remap_extra_to_order=remap_extra_to_order,
+            stdout=self.stdout,
+            style=self.style,
+        )
 
         self.stdout.write(self.style.SUCCESS(
             f'Funis configurados com 6 etapas: Novo Lead → Em Atendimento → Visita → Proposta → Fechado → Perdido'

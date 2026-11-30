@@ -32,7 +32,23 @@ INSECURE_WEBHOOK_KEYS = {
 }
 
 
-def validate_production_secrets(debug: bool, secret_key: str, webhook_api_key: str) -> None:
+def validate_production_database(debug: bool, database_url: str) -> None:
+    """Garante no startup que DEBUG=False nunca faça fallback silencioso para SQLite."""
+    if debug:
+        return
+    if not (database_url or '').strip():
+        raise ImproperlyConfigured(
+            'Configuração insegura: DATABASE_URL ausente com DEBUG=False. '
+            'Configure o banco de produção (PostgreSQL/RDS); fallback para SQLite é proibido em produção.'
+        )
+
+
+def validate_production_secrets(
+    debug: bool,
+    secret_key: str,
+    webhook_api_key: str,
+    database_url: str | None = None,
+) -> None:
     """Garante no startup que segredos padrão de desenvolvimento nunca rodem com DEBUG=False."""
     if debug:
         return
@@ -50,10 +66,12 @@ def validate_production_secrets(debug: bool, secret_key: str, webhook_api_key: s
             'Configuração insegura: WEBHOOK_API_KEY ausente ou usando valor padrão de desenvolvimento '
             'com DEBUG=False. Defina WEBHOOK_API_KEY nas variáveis de ambiente.'
         )
+    if database_url is not None:
+        validate_production_database(debug, database_url)
 
 
 # Ambiente e Segredos Principais (estritamente via variáveis de ambiente)
-DEBUG = os.environ.get('DEBUG', 'True').strip().lower() in ('1', 'true', 'yes', 'on')
+DEBUG = os.environ.get('DEBUG', 'False').strip().lower() in ('1', 'true', 'yes', 'on')
 SECRET_KEY = os.environ.get('SECRET_KEY', DEV_DEFAULT_SECRET_KEY)
 WEBHOOK_API_KEY = os.environ.get('WEBHOOK_API_KEY', DEV_DEFAULT_WEBHOOK_KEY)
 FIELD_ENCRYPTION_KEY = os.environ.get('FIELD_ENCRYPTION_KEY', '').strip()
@@ -109,8 +127,9 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'crm_api.wsgi.application'
 
-# Database (RDS PostgreSQL via DATABASE_URL ou fallback local SQLite)
+# Database (RDS PostgreSQL via DATABASE_URL ou fallback local SQLite apenas em DEBUG=True)
 DATABASE_URL = os.environ.get('DATABASE_URL', '').strip()
+validate_production_database(DEBUG, DATABASE_URL)
 if DATABASE_URL:
     import dj_database_url
     DATABASES = {
@@ -194,12 +213,25 @@ AWS_S3_FILE_OVERWRITE = False
 AWS_DEFAULT_ACL = None
 AWS_QUERYSTRING_AUTH = os.environ.get('AWS_QUERYSTRING_AUTH', 'True').strip().lower() in ('1', 'true', 'yes')
 
-if AWS_STORAGE_BUCKET_NAME and AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY:
+if AWS_STORAGE_BUCKET_NAME:
     if 'storages' not in INSTALLED_APPS:
         INSTALLED_APPS.append('storages')
+    s3_options = {
+        'bucket_name': AWS_STORAGE_BUCKET_NAME,
+        'region_name': AWS_S3_REGION_NAME,
+        'file_overwrite': AWS_S3_FILE_OVERWRITE,
+        'default_acl': AWS_DEFAULT_ACL,
+        'querystring_auth': AWS_QUERYSTRING_AUTH,
+    }
+    if AWS_S3_CUSTOM_DOMAIN:
+        s3_options['custom_domain'] = AWS_S3_CUSTOM_DOMAIN
+    if AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY:
+        s3_options['access_key'] = AWS_ACCESS_KEY_ID
+        s3_options['secret_key'] = AWS_SECRET_ACCESS_KEY
     STORAGES = {
         'default': {
             'BACKEND': 'storages.backends.s3.S3Storage',
+            'OPTIONS': s3_options,
         },
         'staticfiles': {
             'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage',

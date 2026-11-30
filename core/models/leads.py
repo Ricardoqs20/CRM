@@ -86,7 +86,7 @@ class PropertyLead(models.Model):
     title = models.CharField(max_length=255, verbose_name='Título do Negócio')
     client = models.ForeignKey(Person, related_name='leads', on_delete=models.CASCADE, verbose_name='Cliente')
     pipeline = models.ForeignKey(Pipeline, related_name='leads', on_delete=models.CASCADE, verbose_name='Funil')
-    stage = models.ForeignKey(Stage, related_name='leads', on_delete=models.CASCADE, verbose_name='Etapa Atual')
+    stage = models.ForeignKey(Stage, related_name='leads', on_delete=models.PROTECT, verbose_name='Etapa Atual')
     agent = models.ForeignKey(
         User, on_delete=models.SET_NULL, null=True, blank=True,
         related_name='leads', verbose_name='Corretor Responsável'

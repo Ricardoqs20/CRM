@@ -152,6 +152,7 @@ class SecurityHardeningLGPDTestCase(TestCase):
             'DEBUG': 'False',
             'SECRET_KEY': 'prod-valid-secret-key-for-reload-test-999',
             'WEBHOOK_API_KEY': 'prod-valid-webhook-key-for-reload-test-999',
+            'DATABASE_URL': 'sqlite:///tmp_prod_reload_test.sqlite3',
         }
         with patch.dict(os.environ, env_overrides, clear=False):
             importlib.reload(project_settings)
@@ -167,8 +168,12 @@ class SecurityHardeningLGPDTestCase(TestCase):
                 self.assertEqual(project_settings.X_FRAME_OPTIONS, 'DENY')
                 self.assertEqual(project_settings.SECURE_REFERRER_POLICY, 'strict-origin-when-cross-origin')
             finally:
-                pass
-        importlib.reload(project_settings)
+                with patch.dict(
+                    os.environ,
+                    {'DEBUG': 'True', 'DATABASE_URL': '', 'AWS_STORAGE_BUCKET_NAME': ''},
+                    clear=False,
+                ):
+                    importlib.reload(project_settings)
 
     # ------------------------------------------------------------------
     # 2. CRIPTOGRAFIA EM REPOUSO & LEITURA RETROATIVA
@@ -409,3 +414,257 @@ class SecurityHardeningLGPDTestCase(TestCase):
 
         r31 = self.client.get(search_url)
         self.assertEqual(r31.status_code, 429)
+
+
+class Phase1AInfraAndDataSafetyTests(TestCase):
+    """Testes de aceite da Fase 1A: C1-C3, A16-A17, M16."""
+
+    def test_a16_debug_defaults_false_requires_database_url_and_supports_s3_iam_role(self):
+        with self.assertRaises(ImproperlyConfigured):
+            project_settings.validate_production_database(False, '')
+
+        env_absent_debug = dict(os.environ)
+        env_absent_debug.pop('DEBUG', None)
+        env_absent_debug.update({
+            'SECRET_KEY': 'prod-strong-secret-key-xyz-999',
+            'WEBHOOK_API_KEY': 'prod-strong-webhook-key-xyz-999',
+            'DATABASE_URL': '',
+            'AWS_STORAGE_BUCKET_NAME': '',
+        })
+        with patch.dict(os.environ, env_absent_debug, clear=True):
+            with patch('dotenv.load_dotenv', return_value=False):
+                with self.assertRaises(ImproperlyConfigured):
+                    importlib.reload(project_settings)
+
+        # S3 com apenas AWS_STORAGE_BUCKET_NAME (IAM Role sem chaves estáticas)
+        env_s3_iam = {
+            'DEBUG': 'False',
+            'SECRET_KEY': 'prod-strong-secret-key-xyz-999',
+            'WEBHOOK_API_KEY': 'prod-strong-webhook-key-xyz-999',
+            'DATABASE_URL': 'sqlite:///tmp_iam_test.sqlite3',
+            'AWS_STORAGE_BUCKET_NAME': 'imobicrm-media-prod',
+            'AWS_ACCESS_KEY_ID': '',
+            'AWS_SECRET_ACCESS_KEY': '',
+            'AWS_S3_REGION_NAME': 'us-east-1',
+        }
+        try:
+            with patch.dict(os.environ, env_s3_iam, clear=False):
+                with patch('dotenv.load_dotenv', return_value=False):
+                    importlib.reload(project_settings)
+                    self.assertFalse(project_settings.DEBUG)
+                    self.assertEqual(
+                        project_settings.STORAGES['default']['BACKEND'],
+                        'storages.backends.s3.S3Storage',
+                    )
+                    opts = project_settings.STORAGES['default']['OPTIONS']
+                    self.assertEqual(opts['bucket_name'], 'imobicrm-media-prod')
+                    self.assertNotIn('access_key', opts)
+                    self.assertNotIn('secret_key', opts)
+        finally:
+            with patch.dict(
+                os.environ,
+                {'DEBUG': 'True', 'DATABASE_URL': '', 'AWS_STORAGE_BUCKET_NAME': ''},
+                clear=False,
+            ):
+                importlib.reload(project_settings)
+
+    def test_a17_test_suite_uses_isolated_temp_storage_and_locmem_cache(self):
+        import tempfile
+        from io import BytesIO
+        from pathlib import Path
+        from PIL import Image
+        from django.conf import settings as active_settings
+        from django.core.files.storage import default_storage
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from core.models import PropertyImage
+
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        media_root = Path(active_settings.MEDIA_ROOT).resolve()
+        self.assertTrue(str(media_root).startswith(str(temp_root)))
+        self.assertNotEqual(media_root, (Path(active_settings.BASE_DIR) / 'media').resolve())
+        self.assertEqual(
+            active_settings.STORAGES['default']['BACKEND'],
+            'django.core.files.storage.FileSystemStorage',
+        )
+        self.assertEqual(
+            active_settings.CACHES['default']['BACKEND'],
+            'django.core.cache.backends.locmem.LocMemCache',
+        )
+
+        agent = User.objects.create_user(username='agent_media_iso', password='123')
+        prop = Property.objects.create(
+            code='ISO001',
+            title='Imóvel Storage Isolado',
+            property_type='apartment',
+            transaction_type='sale',
+            sale_price=400000,
+            neighborhood='Renascença',
+            captured_by=agent,
+        )
+        img = Image.new('RGB', (60, 60), color='green')
+        buf = BytesIO()
+        img.save(buf, format='JPEG')
+        buf.seek(0)
+        pimg = PropertyImage.objects.create(
+            property=prop,
+            image=SimpleUploadedFile('iso_test.jpg', buf.read(), content_type='image/jpeg'),
+        )
+        saved_path = Path(default_storage.path(pimg.image.name)).resolve()
+        self.assertTrue(str(saved_path).startswith(str(media_root)))
+
+    def test_c1_seed_ricardo_clear_preserves_real_portfolio_and_blocks_unsafe_env(self):
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+
+        real_agent = User.objects.create_user(username='corretor_real_c1', password='123')
+        UserProfile.objects.create(user=real_agent, role='agent')
+        real_person = Person.objects.create(
+            name='Cliente Real Preservado C1',
+            email='real.c1@cliente.com.br',
+            phone='98991110000',
+            assigned_agent=real_agent,
+            lgpd_origin='whatsapp',
+        )
+        real_pref = ClientPreference.objects.create(person=real_person, transaction_type='buy')
+        real_prop = Property.objects.create(
+            code='REAL901',
+            title='Apartamento Real Carteira C1',
+            property_type='apartment',
+            transaction_type='sale',
+            sale_price=950000,
+            neighborhood='Calhau',
+            owner=real_person,
+            captured_by=real_agent,
+        )
+        real_pipe = Pipeline.objects.create(name='Pipeline Real C1', is_default=False)
+        real_stage = Stage.objects.create(pipeline=real_pipe, name='Etapa Real C1', order=1, stage_type='open')
+        real_lead = PropertyLead.objects.create(
+            title='Lead Real Carteira C1',
+            client=real_person,
+            pipeline=real_pipe,
+            stage=real_stage,
+            agent=real_agent,
+            budget=950000,
+        )
+        real_visit = PropertyVisit.objects.create(
+            lead=real_lead,
+            visit_property=real_prop,
+            agent=real_agent,
+            scheduled_date=timezone.now() + timedelta(days=1),
+            status='scheduled',
+        )
+        real_activity = Activity.objects.create(
+            title='Follow-up Real C1',
+            due_date=timezone.now() + timedelta(days=1),
+            assigned_to=real_agent,
+            lead=real_lead,
+            related_property=real_prop,
+        )
+        real_tpl = WhatsAppTemplate.objects.create(
+            title='Template Real C1',
+            category='welcome',
+            content='Olá',
+            created_by=real_agent,
+        )
+
+        # Bloqueia quando DEBUG=False sem --allow-staging + ALLOW_DEMO_SEED=1
+        with override_settings(DEBUG=False):
+            with self.assertRaises(CommandError):
+                call_command('seed_ricardo')
+
+        # Executa seed + --clear com DEBUG=True e garante preservação integral dos dados reais
+        with override_settings(DEBUG=True):
+            call_command('seed_ricardo')
+            self.assertTrue(PropertyLead.objects.filter(title__startswith='[SEED-RICARDO]').exists())
+            call_command('seed_ricardo', clear=True)
+
+        self.assertFalse(PropertyLead.objects.filter(title__startswith='[SEED-RICARDO]').exists())
+        self.assertFalse(Property.objects.filter(code__startswith='SRD').exists())
+        self.assertTrue(Person.objects.filter(pk=real_person.pk).exists())
+        self.assertTrue(ClientPreference.objects.filter(pk=real_pref.pk).exists())
+        self.assertTrue(Property.objects.filter(pk=real_prop.pk).exists())
+        self.assertTrue(PropertyLead.objects.filter(pk=real_lead.pk).exists())
+        self.assertTrue(PropertyVisit.objects.filter(pk=real_visit.pk).exists())
+        self.assertTrue(Activity.objects.filter(pk=real_activity.pk).exists())
+        self.assertTrue(WhatsAppTemplate.objects.filter(pk=real_tpl.pk).exists())
+        self.assertTrue(Stage.objects.filter(pk=real_stage.pk).exists())
+
+    def test_c2_stage_protect_prevents_cascade_and_setup_commands_preserve_leads(self):
+        from django.core.management import call_command
+        from django.db.models import ProtectedError
+
+        sales = Pipeline.objects.create(name='Vendas de Imóveis', is_default=True)
+        legacy_stage = Stage.objects.create(pipeline=sales, name='1. Novo Lead', order=1, stage_type='open')
+        extra_stage = Stage.objects.create(pipeline=sales, name='Etapa Custom C2', order=99, stage_type='open')
+
+        agent = User.objects.create_user(username='agent_c2', password='123')
+        person = Person.objects.create(name='Cliente C2', phone='98992221111', assigned_agent=agent)
+        lead_legacy = PropertyLead.objects.create(
+            title='Negócio Etapa Legada C2',
+            client=person,
+            pipeline=sales,
+            stage=legacy_stage,
+            agent=agent,
+            budget=500000,
+        )
+        lead_extra = PropertyLead.objects.create(
+            title='Negócio Etapa Extra C2',
+            client=person,
+            pipeline=sales,
+            stage=extra_stage,
+            agent=agent,
+            budget=600000,
+        )
+
+        # Excluir diretamente etapa ocupada deve lançar ProtectedError
+        with self.assertRaises(ProtectedError):
+            extra_stage.delete()
+
+        # setup_funnel e seed_real_estate não podem apagar negócios vinculados
+        call_command('setup_funnel')
+        call_command('seed_real_estate')
+
+        lead_legacy.refresh_from_db()
+        lead_extra.refresh_from_db()
+        self.assertEqual(lead_legacy.stage.name, 'Novo Lead')
+        self.assertEqual(lead_extra.stage_id, extra_stage.id)
+        self.assertTrue(Stage.objects.filter(pk=extra_stage.pk).exists())
+
+    def test_c3_dev_scripts_have_no_hardcoded_passwords_and_block_prod_env(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+        from django.conf import settings as active_settings
+
+        base_dir = Path(active_settings.BASE_DIR)
+        for script_name in ('reset_db.py', 'fix_perms.py'):
+            script_path = base_dir / script_name
+            source = script_path.read_text(encoding='utf-8')
+            self.assertNotIn('admin123', source)
+            self.assertNotIn('corretor123', source)
+
+            # Bloqueia quando DEBUG está ausente/False
+            env_prod = dict(os.environ)
+            env_prod['DEBUG'] = 'False'
+            env_prod['DATABASE_URL'] = ''
+            res_no_debug = subprocess.run(
+                [sys.executable, str(script_path)],
+                env=env_prod,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_no_debug.returncode, 0, f'{script_name} deveria bloquear com DEBUG=False')
+
+            # Bloqueia quando DATABASE_URL aponta para banco remoto mesmo com DEBUG=True
+            env_rds = dict(os.environ)
+            env_rds['DEBUG'] = 'True'
+            env_rds['DATABASE_URL'] = 'postgres://user:pass@prod-db.rds.amazonaws.com:5432/imobicrm'
+            res_rds = subprocess.run(
+                [sys.executable, str(script_path)],
+                env=env_rds,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_rds.returncode, 0, f'{script_name} deveria bloquear com DATABASE_URL remoto')
