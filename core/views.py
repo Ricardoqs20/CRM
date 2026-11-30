@@ -74,7 +74,7 @@ from .services.match_engine import (
     get_matching_leads_for_property,
     get_matching_properties_for_lead,
 )
-from .utils import format_brl, parse_brl_decimal
+from .utils import format_brl, parse_brl_decimal, parse_split_datetime
 
 
 # ==========================================
@@ -1129,7 +1129,6 @@ def visit_schedule_create_view(request):
     if request.method == 'POST':
         lead_id = request.POST.get('lead_id')
         property_id = request.POST.get('property_id')
-        scheduled_date_str = request.POST.get('scheduled_date')
         agent_id = request.POST.get('agent_id')
         meeting_point = request.POST.get('meeting_point', 'No próprio imóvel')
         key_status = request.POST.get('key_status', 'concierge')
@@ -1144,9 +1143,7 @@ def visit_schedule_create_view(request):
         else:
             agent = request.user
 
-        scheduled_date = timezone.datetime.fromisoformat(scheduled_date_str) if scheduled_date_str else timezone.now()
-        if timezone.is_naive(scheduled_date):
-            scheduled_date = timezone.make_aware(scheduled_date)
+        scheduled_date = parse_split_datetime(request.POST, 'scheduled_date')
 
         visit = PropertyVisit.objects.create(
             lead=lead,
@@ -1195,14 +1192,11 @@ def visit_create_from_lead_view(request, lead_id):
 
     if request.method == 'POST':
         property_id = request.POST.get('property_id')
-        scheduled_date_str = request.POST.get('scheduled_date')
         meeting_point = request.POST.get('meeting_point', 'No próprio imóvel')
 
         prop = get_object_or_404(Property, pk=property_id)
 
-        scheduled_date = timezone.datetime.fromisoformat(scheduled_date_str) if scheduled_date_str else timezone.now()
-        if timezone.is_naive(scheduled_date):
-            scheduled_date = timezone.make_aware(scheduled_date)
+        scheduled_date = parse_split_datetime(request.POST, 'scheduled_date')
 
         visit = PropertyVisit.objects.create(
             lead=lead,
@@ -1367,15 +1361,12 @@ def task_create_view(request):
         title = request.POST.get('title')
         task_type = request.POST.get('task_type', 'general')
         priority = request.POST.get('priority', 'medium')
-        due_date_str = request.POST.get('due_date')
         assigned_to_id = request.POST.get('assigned_to')
         lead_id = request.POST.get('lead_id')
         property_id = request.POST.get('property_id')
         description = request.POST.get('description', '')
 
-        due_date = timezone.datetime.fromisoformat(due_date_str) if due_date_str else timezone.now()
-        if timezone.is_naive(due_date):
-            due_date = timezone.make_aware(due_date)
+        due_date = parse_split_datetime(request.POST, 'due_date')
 
         if is_user_manager(request.user) and assigned_to_id:
             assigned_to = User.objects.filter(pk=assigned_to_id).first() or request.user

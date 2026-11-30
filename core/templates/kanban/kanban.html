@@ -11,7 +11,7 @@
 {% endblock %}
 
 {% block content %}
-<div id="kanban-root" class="h-full flex flex-col space-y-4" 
+<div id="kanban-root" class="h-full flex flex-col" 
      x-data="{ 
          leadDrawerOpen: false, 
          lostModalOpen: false, 
@@ -35,19 +35,19 @@
          }
      }">
 
-    <!-- Barra Superior de Filtros do Funil -->
-    <div class="bg-white rounded-xl p-3.5 shadow-xs border border-slate-200 flex-shrink-0 relative z-10 mb-4">
+    <!-- Barra Superior Compacta de Filtros do Funil -->
+    <div class="bg-white rounded-xl p-2.5 shadow-xs border border-slate-200 flex-shrink-0 relative z-10 mb-2">
         <form id="kanban-filter-form" 
               hx-get="{% url 'kanban' %}" 
               hx-trigger="keyup changed delay:300ms from:input, change from:select, refreshKanban from:body" 
               hx-target="#kanban-board" 
-              class="flex flex-col md:flex-row gap-3 items-center justify-between">
+              class="flex flex-col md:flex-row gap-2 items-center justify-between">
             
             <!-- Busca por texto -->
             <div class="relative flex-1 w-full">
-                <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2"></i>
+                <i data-lucide="search" class="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"></i>
                 <input type="text" name="q" placeholder="Buscar lead por título, cliente ou telefone..."
-                       class="w-full pl-10 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:bg-white focus:ring-2 focus:ring-[#01125B] outline-none transition">
+                       class="w-full pl-9 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:bg-white focus:ring-2 focus:ring-[#01125B] outline-none transition">
             </div>
 
             <!-- Filtros Dropdown -->
@@ -55,7 +55,7 @@
                 
                 <!-- Filtro por Corretor -->
                 {% if is_manager %}
-                <select name="agent_id" class="px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl outline-none font-semibold text-slate-700">
+                <select name="agent_id" class="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl outline-none font-semibold text-slate-700">
                     <option value="">Todos os Corretores</option>
                     {% for ag in agents %}
                     <option value="{{ ag.id }}" {% if current_agent == ag.id|stringformat:"s" %}selected{% endif %}>
@@ -66,7 +66,7 @@
                 {% endif %}
 
                 <!-- Filtro por Finalidade -->
-                <select name="transaction_type" class="px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl outline-none font-semibold text-slate-700">
+                <select name="transaction_type" class="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl outline-none font-semibold text-slate-700">
                     <option value="">Todas Finalidades</option>
                     <option value="buy">Compra</option>
                     <option value="rent">Locação</option>
@@ -74,8 +74,8 @@
 
                 <!-- Botão Novo Lead -->
                 <button type="button" @click="quickLeadModal = true" 
-                        class="bg-[#01125B] hover:bg-primary-800 text-white font-bold px-3.5 py-2 rounded-xl shadow-xs transition flex items-center gap-1.5">
-                    <i data-lucide="user-plus" class="w-4 h-4"></i>
+                        class="bg-[#01125B] hover:bg-[#021a80] text-white font-bold px-3 py-1.5 rounded-xl shadow-xs transition flex items-center gap-1.5">
+                    <i data-lucide="user-plus" class="w-3.5 h-3.5"></i>
                     <span>Novo Lead</span>
                 </button>
             </div>
@@ -83,7 +83,7 @@
     </div>
 
     <!-- Container do Quadro Kanban (Atualizado via HTMX) -->
-    <div id="kanban-board" class="flex-1 min-h-0 overflow-x-auto">
+    <div id="kanban-board" class="flex-1 min-h-0 overflow-x-auto lg:overflow-x-visible">
         {% include 'kanban/partials/board.html' %}
     </div>
 

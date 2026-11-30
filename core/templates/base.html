@@ -186,6 +186,13 @@
                 <span>Templates WhatsApp</span>
             </a>
 
+            <a href="{% url 'reports_index' %}" @click="closeMobile()"
+               class="flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold tracking-wide transition
+                      {% if 'relatorios' in request.path %}bg-white/15 text-white shadow-xs{% else %}text-white/75 hover:bg-white/10 hover:text-white{% endif %}">
+                <i data-lucide="bar-chart-3" class="w-4 h-4 shrink-0"></i>
+                <span>Relatórios</span>
+            </a>
+
             <div class="pt-4 mt-3 border-t border-white/10 space-y-1">
                 <a href="{% url 'portal_xml_feed' %}" @click="closeMobile()"
                    class="flex items-center gap-3 px-3 py-2 rounded-xl text-[11px] font-medium text-white/60 hover:bg-white/10 hover:text-white transition">
@@ -315,26 +322,30 @@
 
     <!-- Barra de Navegação Inferior Fixa Mobile (< 768px) com Safe Area iOS -->
     <nav class="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 after:content-[''] after:fixed after:left-0 after:right-0 after:bottom-0 after:h-[env(safe-area-inset-bottom,0px)] after:bg-white after:pointer-events-none" style="padding-bottom: env(safe-area-inset-bottom, 0px);">
-        <div class="h-14 flex items-center justify-around px-2">
-            <a href="{% url 'dashboard' %}" class="flex flex-col items-center justify-center flex-1 py-1 text-center transition {% if 'dashboard' in request.path %}text-[#01125B] font-bold{% else %}text-slate-500 font-medium hover:text-slate-800{% endif %}">
-                <i data-lucide="layout-dashboard" class="w-5 h-5"></i>
-                <span class="text-[10px] mt-0.5">Dashboard</span>
+        <div class="h-14 flex items-center justify-around px-1">
+            <a href="{% url 'dashboard' %}" class="flex flex-col items-center justify-center flex-1 min-w-0 px-0.5 py-1 text-center transition {% if 'dashboard' in request.path %}text-[#01125B] font-bold{% else %}text-slate-500 font-medium hover:text-slate-800{% endif %}">
+                <i data-lucide="layout-dashboard" class="w-4 h-4"></i>
+                <span class="text-[9.5px] sm:text-[10px] mt-0.5 truncate max-w-full">Dashboard</span>
             </a>
-            <a href="{% url 'kanban' %}" class="flex flex-col items-center justify-center flex-1 py-1 text-center transition {% if request.resolver_match.url_name == 'kanban' %}text-[#01125B] font-bold{% else %}text-slate-500 font-medium hover:text-slate-800{% endif %}">
-                <i data-lucide="kanban" class="w-5 h-5"></i>
-                <span class="text-[10px] mt-0.5">Funil</span>
+            <a href="{% url 'kanban' %}" class="flex flex-col items-center justify-center flex-1 min-w-0 px-0.5 py-1 text-center transition {% if request.resolver_match.url_name == 'kanban' %}text-[#01125B] font-bold{% else %}text-slate-500 font-medium hover:text-slate-800{% endif %}">
+                <i data-lucide="kanban" class="w-4 h-4"></i>
+                <span class="text-[9.5px] sm:text-[10px] mt-0.5 truncate max-w-full">Funil</span>
             </a>
-            <a href="{% url 'property_list' %}" class="flex flex-col items-center justify-center flex-1 py-1 text-center transition {% if 'properties' in request.path %}text-[#01125B] font-bold{% else %}text-slate-500 font-medium hover:text-slate-800{% endif %}">
-                <i data-lucide="building-2" class="w-5 h-5"></i>
-                <span class="text-[10px] mt-0.5">Imóveis</span>
+            <a href="{% url 'property_list' %}" class="flex flex-col items-center justify-center flex-1 min-w-0 px-0.5 py-1 text-center transition {% if 'properties' in request.path %}text-[#01125B] font-bold{% else %}text-slate-500 font-medium hover:text-slate-800{% endif %}">
+                <i data-lucide="building-2" class="w-4 h-4"></i>
+                <span class="text-[9.5px] sm:text-[10px] mt-0.5 truncate max-w-full">Imóveis</span>
             </a>
-            <a href="{% url 'visit_schedule' %}" class="flex flex-col items-center justify-center flex-1 py-1 text-center transition {% if 'visits' in request.path %}text-[#01125B] font-bold{% else %}text-slate-500 font-medium hover:text-slate-800{% endif %}">
-                <i data-lucide="calendar" class="w-5 h-5"></i>
-                <span class="text-[10px] mt-0.5">Visitas</span>
+            <a href="{% url 'visit_schedule' %}" class="flex flex-col items-center justify-center flex-1 min-w-0 px-0.5 py-1 text-center transition {% if 'visits' in request.path %}text-[#01125B] font-bold{% else %}text-slate-500 font-medium hover:text-slate-800{% endif %}">
+                <i data-lucide="calendar" class="w-4 h-4"></i>
+                <span class="text-[9.5px] sm:text-[10px] mt-0.5 truncate max-w-full">Visitas</span>
             </a>
-            <a href="{% url 'whatsapp_template_list' %}" class="flex flex-col items-center justify-center flex-1 py-1 text-center transition {% if 'templates' in request.path %}text-[#01125B] font-bold{% else %}text-slate-500 font-medium hover:text-slate-800{% endif %}">
-                <i data-lucide="message-square" class="w-5 h-5"></i>
-                <span class="text-[10px] mt-0.5">Templates</span>
+            <a href="{% url 'reports_index' %}" class="flex flex-col items-center justify-center flex-1 min-w-0 px-0.5 py-1 text-center transition {% if 'relatorios' in request.path %}text-[#01125B] font-bold{% else %}text-slate-500 font-medium hover:text-slate-800{% endif %}">
+                <i data-lucide="bar-chart-3" class="w-4 h-4"></i>
+                <span class="text-[9.5px] sm:text-[10px] mt-0.5 truncate max-w-full">Relatórios</span>
+            </a>
+            <a href="{% url 'whatsapp_template_list' %}" class="flex flex-col items-center justify-center flex-1 min-w-0 px-0.5 py-1 text-center transition {% if 'templates' in request.path %}text-[#01125B] font-bold{% else %}text-slate-500 font-medium hover:text-slate-800{% endif %}">
+                <i data-lucide="message-square" class="w-4 h-4"></i>
+                <span class="text-[9.5px] sm:text-[10px] mt-0.5 truncate max-w-full">Templates</span>
             </a>
         </div>
     </nav>
@@ -470,14 +481,51 @@
             }
         });
 
+        function sortAllSelects(root) {
+            (root || document).querySelectorAll('select:not([data-no-sort="true"])').forEach(function(select) {
+                if (select.querySelector('optgroup')) return;
+                const options = Array.from(select.options);
+                if (options.length <= 1) return;
+
+                const selectedValues = new Set(Array.from(select.selectedOptions).map(function(o) { return o.value; }));
+                const pinnedTop = [];
+                const sortable = [];
+
+                options.forEach(function(opt) {
+                    const text = (opt.textContent || '').trim();
+                    const isPinned = opt.value === '' || /^(todos|todas|qualquer|selecione|—|--)/i.test(text);
+                    if (isPinned) {
+                        pinnedTop.push(opt);
+                    } else {
+                        sortable.push(opt);
+                    }
+                });
+
+                sortable.sort(function(a, b) {
+                    return a.textContent.trim().localeCompare(b.textContent.trim(), 'pt-BR', {
+                        sensitivity: 'base',
+                        numeric: true
+                    });
+                });
+
+                select.innerHTML = '';
+                pinnedTop.concat(sortable).forEach(function(opt) {
+                    opt.selected = selectedValues.has(opt.value);
+                    select.appendChild(opt);
+                });
+            });
+        }
+
         document.addEventListener('DOMContentLoaded', function() {
             renderLucideIcons();
             initMoneyInputs(document);
+            sortAllSelects(document);
         });
 
         document.body.addEventListener('htmx:afterSwap', function(evt) {
             renderLucideIcons();
             initMoneyInputs(evt.target);
+            sortAllSelects(evt.target);
         });
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', function() {

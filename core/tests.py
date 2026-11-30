@@ -108,7 +108,7 @@ class RealEstateCRMTestCase(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'Lucas Cliente')
         self.assertContains(response, 'wa.me/5598981234567')
-        self.assertContains(response, '🐾 Aceita Pets')
+        self.assertContains(response, 'Aceita Pets')
 
     def test_lead_add_note_resets_overdue(self):
         self.client.force_login(self.agent_user)
@@ -1575,6 +1575,213 @@ class ContactExtraFieldsAndBirthdayScheduleTests(TestCase):
         res_after_anon = self.client.get(reverse('visit_schedule'))
         self.assertEqual(res_after_anon.context['total_birthdays_week'], 0)
         self.assertNotContains(res_after_anon, 'Carlos Aniversariante')
+
+
+class MultiAgentKanbanSplitDateAndReportsTests(TestCase):
+    """Cobre Kanban compacto, Data/Hora separados, Escolher imagens, ordenação global de selects e Relatórios Excel/PDF"""
+
+    def setUp(self):
+        self.client = Client()
+        self.manager = User.objects.create_user(username='gestor_relatorios', password='123')
+        UserProfile.objects.create(user=self.manager, role='manager')
+
+        self.agent_a = User.objects.create_user(username='corretor_rel_a', password='123')
+        UserProfile.objects.create(user=self.agent_a, role='agent')
+
+        self.agent_b = User.objects.create_user(username='corretor_rel_b', password='123')
+        UserProfile.objects.create(user=self.agent_b, role='agent')
+
+        self.pipeline = Pipeline.objects.create(name='Funil Principal', is_default=True)
+        self.stage_open = Stage.objects.create(pipeline=self.pipeline, name='Novo Lead', order=1, stage_type='open')
+        self.stage_visit = Stage.objects.create(pipeline=self.pipeline, name='Visita Agendada', order=2, stage_type='open')
+
+        self.person_a = Person.objects.create(
+            name='Cliente Exclusivo Alpha',
+            phone='98991112222',
+            cpf='111.222.333-44',
+            assigned_agent=self.agent_a,
+        )
+        self.person_b = Person.objects.create(
+            name='Cliente Exclusivo Beta',
+            phone='98993334444',
+            cpf='555.666.777-88',
+            assigned_agent=self.agent_b,
+        )
+
+        self.prop_a = Property.objects.create(
+            code='REL001',
+            title='Edifício Horizonte Alpha',
+            property_type='apartment',
+            transaction_type='sale',
+            sale_price=Decimal('650000.00'),
+            neighborhood='Renascença',
+            bedrooms=3,
+            bathrooms=2,
+            parking_spaces=2,
+            usable_area=110,
+            captured_by=self.agent_a,
+            status='available',
+        )
+        self.prop_b = Property.objects.create(
+            code='REL002',
+            title='Casa Villa Beta',
+            property_type='house',
+            transaction_type='sale',
+            sale_price=Decimal('850000.00'),
+            neighborhood='Calhau',
+            bedrooms=4,
+            bathrooms=3,
+            parking_spaces=3,
+            usable_area=200,
+            captured_by=self.agent_b,
+            status='available',
+        )
+
+        self.lead_a = PropertyLead.objects.create(
+            title='Busca Apto Alpha',
+            client=self.person_a,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+            budget=Decimal('650000.00'),
+            origin='whatsapp',
+        )
+        self.lead_b = PropertyLead.objects.create(
+            title='Busca Casa Beta',
+            client=self.person_b,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_b,
+            budget=Decimal('850000.00'),
+            origin='site',
+        )
+
+    def test_compact_kanban_and_base_global_features(self):
+        self.client.force_login(self.agent_a)
+        res = self.client.get(reverse('kanban'))
+        self.assertEqual(res.status_code, 200)
+        self.assertContains(res, 'openLeadDrawer(')
+        self.assertContains(res, 'handleDragStart(')
+        self.assertContains(res, 'handleDrop(')
+        self.assertContains(res, 'lostModalOpen')
+        self.assertContains(res, 'sortAllSelects(')
+        self.assertContains(res, reverse('reports_index'))
+
+        res_drawer = self.client.get(reverse('lead_detail_drawer', kwargs={'pk': self.lead_a.id}))
+        self.assertEqual(res_drawer.status_code, 200)
+        self.assertNotContains(res_drawer, 'datetime-local')
+        self.assertContains(res_drawer, 'name="scheduled_date_date"')
+        self.assertContains(res_drawer, 'name="scheduled_date_time"')
+        self.assertContains(res_drawer, 'name="due_date_date"')
+        self.assertContains(res_drawer, 'name="due_date_time"')
+
+    def test_property_form_uses_escolher_imagens_and_templates_have_no_ficheiro_or_datetime_local(self):
+        from pathlib import Path
+        self.client.force_login(self.agent_a)
+        for url in [reverse('property_create'), reverse('property_edit', kwargs={'pk': self.prop_a.id})]:
+            res = self.client.get(url)
+            self.assertEqual(res.status_code, 200)
+            self.assertContains(res, 'Escolher imagens')
+            self.assertContains(res, 'Nenhuma imagem selecionada')
+            self.assertNotContains(res, 'ficheiro')
+
+        templates_dir = Path(__file__).resolve().parent / 'templates'
+        for html_file in templates_dir.rglob('*.html'):
+            content = html_file.read_text(encoding='utf-8').lower()
+            self.assertNotIn('ficheiro', content, f'Palavra "ficheiro" encontrada em {html_file}')
+            self.assertNotIn('datetime-local', content, f'Input "datetime-local" encontrado em {html_file}')
+
+    def test_split_date_and_time_create_visit_and_task_with_legacy_fallback(self):
+        self.client.force_login(self.agent_a)
+
+        # 1. Agendamento de visita via campos separados
+        res_visit = self.client.post(reverse('visit_schedule_create'), {
+            'lead_id': self.lead_a.id,
+            'property_id': self.prop_a.id,
+            'scheduled_date_date': '2026-12-10',
+            'scheduled_date_time': '14:30',
+            'meeting_point': 'Portaria',
+            'key_status': 'concierge',
+        })
+        self.assertEqual(res_visit.status_code, 302)
+        visit = PropertyVisit.objects.filter(lead=self.lead_a, visit_property=self.prop_a).order_by('-id').first()
+        self.assertIsNotNone(visit)
+        local_visit_dt = timezone.localtime(visit.scheduled_date)
+        self.assertEqual(local_visit_dt.strftime('%Y-%m-%d %H:%M'), '2026-12-10 14:30')
+
+        # 2. Tarefa via campos separados
+        res_task = self.client.post(reverse('task_create'), {
+            'title': 'Retornar ligação cliente Alpha',
+            'task_type': 'call',
+            'priority': 'high',
+            'due_date_date': '2026-12-11',
+            'due_date_time': '16:15',
+            'lead_id': self.lead_a.id,
+        })
+        self.assertEqual(res_task.status_code, 302)
+        task = Activity.objects.get(title='Retornar ligação cliente Alpha')
+        local_task_dt = timezone.localtime(task.due_date)
+        self.assertEqual(local_task_dt.strftime('%Y-%m-%d %H:%M'), '2026-12-11 16:15')
+
+        # 3. Fallback legado com datetime único
+        res_legacy = self.client.post(reverse('task_create'), {
+            'title': 'Tarefa Fallback Legado',
+            'due_date': '2026-12-12T10:45',
+            'lead_id': self.lead_a.id,
+        })
+        self.assertEqual(res_legacy.status_code, 302)
+        task_legacy = Activity.objects.get(title='Tarefa Fallback Legado')
+        self.assertEqual(timezone.localtime(task_legacy.due_date).strftime('%Y-%m-%d %H:%M'), '2026-12-12 10:45')
+
+    def test_reports_all_datasets_anti_idor_and_excel_pdf_exports(self):
+        from io import BytesIO
+        import openpyxl
+        from core.models import SecurityAuditLog
+
+        datasets = ['overview', 'leads', 'properties', 'contacts', 'visits', 'tasks']
+
+        # Corretor A acessa todos os datasets e não vê dados do Corretor B nem se tentar forçar agent_id na querystring
+        self.client.force_login(self.agent_a)
+        for ds in datasets:
+            res = self.client.get(reverse('reports_index'), {'dataset': ds, 'agent_id': self.agent_b.id})
+            self.assertEqual(res.status_code, 200, f'Falha no dataset {ds}')
+            self.assertNotContains(res, 'Busca Casa Beta')
+            self.assertNotContains(res, 'Casa Villa Beta')
+            self.assertNotContains(res, 'Cliente Exclusivo Beta')
+
+        # Gestor vê ambos os corretores ao filtrar ou no consolidado
+        self.client.force_login(self.manager)
+        res_mgr = self.client.get(reverse('reports_index'), {'dataset': 'leads'})
+        self.assertEqual(res_mgr.status_code, 200)
+        self.assertContains(res_mgr, 'Busca Apto Alpha')
+        self.assertContains(res_mgr, 'Busca Casa Beta')
+
+        # Exportação Excel válida + isolamento Anti-IDOR + log de auditoria
+        self.client.force_login(self.agent_a)
+        res_xlsx = self.client.get(reverse('reports_export_excel'), {'dataset': 'leads', 'agent_id': self.agent_b.id})
+        self.assertEqual(res_xlsx.status_code, 200)
+        self.assertEqual(
+            res_xlsx['Content-Type'],
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+        wb = openpyxl.load_workbook(BytesIO(res_xlsx.content))
+        ws = wb.active
+        sheet_text = ' '.join(
+            str(cell.value)
+            for row in ws.iter_rows()
+            for cell in row
+            if cell.value is not None
+        )
+        self.assertIn('Busca Apto Alpha', sheet_text)
+        self.assertNotIn('Busca Casa Beta', sheet_text)
+
+        # Exportação PDF válida (%PDF)
+        res_pdf = self.client.get(reverse('reports_export_pdf'), {'dataset': 'leads'})
+        self.assertEqual(res_pdf.status_code, 200)
+        self.assertEqual(res_pdf['Content-Type'], 'application/pdf')
+        self.assertTrue(res_pdf.content.startswith(b'%PDF'))
+
+        self.assertGreaterEqual(SecurityAuditLog.objects.filter(user=self.agent_a, action='data_export').count(), 2)
 
 
 

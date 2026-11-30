@@ -1,0 +1,290 @@
+{% extends 'base.html' %}
+
+{% block title %}Relatórios &amp; Exportações - ImobiCRM{% endblock %}
+{% block header_title %}Relatórios &amp; Exportações{% endblock %}
+
+{% block content %}
+<div class="space-y-5">
+
+    <!-- Cabeçalho da Página + Botões de Exportação -->
+    <div class="bg-white border border-slate-200 rounded-xl p-5 shadow-xs flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+        <div class="flex items-start gap-3">
+            <div class="w-10 h-10 rounded-xl bg-slate-100 text-[#01125B] flex items-center justify-center shrink-0 border border-slate-200">
+                <i data-lucide="file-bar-chart" class="w-5 h-5"></i>
+            </div>
+            <div>
+                <h2 class="text-base sm:text-lg font-bold text-slate-800 tracking-tight">Relatórios &amp; Exportações</h2>
+                <p class="text-xs text-slate-500 mt-0.5">
+                    Gere análises filtradas com prévia em tela e exporte em Excel (.xlsx) ou PDF corporativo.
+                </p>
+            </div>
+        </div>
+
+        <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
+            <a href="{% url 'reports_export_excel' %}?{{ filter_querystring }}"
+               class="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-600 hover:text-white transition shadow-xs">
+                <i data-lucide="file-spreadsheet" class="w-4 h-4"></i>
+                <span>Exportar Excel (.xlsx)</span>
+            </a>
+            <a href="{% url 'reports_export_pdf' %}?{{ filter_querystring }}"
+               class="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold bg-[#01125B] hover:bg-[#021a80] text-white transition shadow-xs">
+                <i data-lucide="file-text" class="w-4 h-4"></i>
+                <span>Exportar PDF (.pdf)</span>
+            </a>
+        </div>
+    </div>
+
+    <!-- Formulário de Filtros -->
+    <div class="bg-white border border-slate-200 rounded-xl p-5 shadow-xs">
+        <form method="get" action="{% url 'reports_index' %}" class="space-y-4">
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+
+                <div>
+                    <label for="id_dataset" class="block font-semibold text-slate-700 mb-1">Conjunto de Dados</label>
+                    <select id="id_dataset" name="dataset"
+                            class="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:bg-white focus:ring-2 focus:ring-[#01125B] focus:border-[#01125B] transition">
+                        {% for val, label in dataset_choices %}
+                        <option value="{{ val }}" {% if current_dataset == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+
+                <div>
+                    <label for="id_date_from" class="block font-semibold text-slate-700 mb-1">Data Inicial</label>
+                    <input id="id_date_from" type="date" name="date_from" value="{{ current_date_from }}"
+                           class="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:bg-white focus:ring-2 focus:ring-[#01125B] focus:border-[#01125B] tabular-nums transition">
+                </div>
+
+                <div>
+                    <label for="id_date_to" class="block font-semibold text-slate-700 mb-1">Data Final</label>
+                    <input id="id_date_to" type="date" name="date_to" value="{{ current_date_to }}"
+                           class="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:bg-white focus:ring-2 focus:ring-[#01125B] focus:border-[#01125B] tabular-nums transition">
+                </div>
+
+                {% if is_manager %}
+                <div>
+                    <label for="id_agent" class="block font-semibold text-slate-700 mb-1">Corretor</label>
+                    <select id="id_agent" name="agent_id"
+                            class="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:bg-white focus:ring-2 focus:ring-[#01125B] focus:border-[#01125B] transition">
+                        <option value="">Todos os Corretores</option>
+                        {% for a in agents %}
+                        <option value="{{ a.id }}" {% if current_agent == a.id|stringformat:'s' %}selected{% endif %}>
+                            {{ a.get_full_name|default:a.username }}
+                        </option>
+                        {% endfor %}
+                    </select>
+                </div>
+                {% else %}
+                <div>
+                    <label for="id_q_single" class="block font-semibold text-slate-700 mb-1">Busca</label>
+                    <div class="relative">
+                        <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"></i>
+                        <input id="id_q_single" type="text" name="q" value="{{ q }}" placeholder="Nome, código, bairro..."
+                               class="w-full pl-9 pr-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:bg-white focus:ring-2 focus:ring-[#01125B] focus:border-[#01125B] transition">
+                    </div>
+                </div>
+                {% endif %}
+
+                <div>
+                    <label for="id_stage" class="block font-semibold text-slate-700 mb-1">Etapa do Funil</label>
+                    <select id="id_stage" name="stage_id"
+                            class="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:bg-white focus:ring-2 focus:ring-[#01125B] focus:border-[#01125B] transition">
+                        <option value="">Todas as Etapas</option>
+                        {% for stg in stages %}
+                        <option value="{{ stg.id }}" {% if current_stage == stg.id|stringformat:'s' %}selected{% endif %}>
+                            {{ stg.name }}
+                        </option>
+                        {% endfor %}
+                    </select>
+                </div>
+
+                <div>
+                    <label for="id_status" class="block font-semibold text-slate-700 mb-1">Status</label>
+                    <select id="id_status" name="status"
+                            class="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:bg-white focus:ring-2 focus:ring-[#01125B] focus:border-[#01125B] transition">
+                        <option value="">Todos os Status</option>
+                        {% for group_label, items in status_option_groups %}
+                        <optgroup label="{{ group_label }}">
+                            {% for val, label in items %}
+                            <option value="{{ val }}" {% if current_status == val %}selected{% endif %}>{{ label }}</option>
+                            {% endfor %}
+                        </optgroup>
+                        {% endfor %}
+                    </select>
+                </div>
+
+                <div>
+                    <label for="id_transaction_type" class="block font-semibold text-slate-700 mb-1">Finalidade</label>
+                    <select id="id_transaction_type" name="transaction_type"
+                            class="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:bg-white focus:ring-2 focus:ring-[#01125B] focus:border-[#01125B] transition">
+                        <option value="">Todas as Finalidades</option>
+                        {% for val, label in transaction_choices %}
+                        <option value="{{ val }}" {% if current_trans == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+
+                <div>
+                    <label for="id_property_type" class="block font-semibold text-slate-700 mb-1">Tipo de Imóvel</label>
+                    <select id="id_property_type" name="property_type"
+                            class="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:bg-white focus:ring-2 focus:ring-[#01125B] focus:border-[#01125B] transition">
+                        <option value="">Todos os Tipos</option>
+                        {% for val, label in property_type_choices %}
+                        <option value="{{ val }}" {% if current_prop_type == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+
+                <div>
+                    <label for="id_neighborhood" class="block font-semibold text-slate-700 mb-1">Bairro</label>
+                    <select id="id_neighborhood" name="neighborhood"
+                            class="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:bg-white focus:ring-2 focus:ring-[#01125B] focus:border-[#01125B] transition">
+                        <option value="">Todos os Bairros</option>
+                        {% for b in neighborhoods %}
+                        <option value="{{ b }}" {% if current_neighborhood == b %}selected{% endif %}>{{ b }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+
+                {% if is_manager %}
+                <div class="sm:col-span-2 lg:col-span-2">
+                    <label for="id_q" class="block font-semibold text-slate-700 mb-1">Busca Livre</label>
+                    <div class="relative">
+                        <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"></i>
+                        <input id="id_q" type="text" name="q" value="{{ q }}"
+                               placeholder="Buscar por título, cliente, código do imóvel, telefone ou bairro..."
+                               class="w-full pl-9 pr-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:bg-white focus:ring-2 focus:ring-[#01125B] focus:border-[#01125B] transition">
+                    </div>
+                </div>
+                {% endif %}
+
+                <div class="flex items-end gap-2 {% if not is_manager %}sm:col-span-2 lg:col-span-3 justify-end{% endif %}">
+                    <a href="{% url 'reports_index' %}"
+                       class="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 border border-slate-200 transition">
+                        <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
+                        <span>Limpar</span>
+                    </a>
+                    <button type="submit"
+                            class="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-xl text-xs font-semibold bg-[#01125B] hover:bg-[#021a80] text-white transition shadow-xs">
+                        <i data-lucide="filter" class="w-3.5 h-3.5"></i>
+                        <span>Gerar Relatório</span>
+                    </button>
+                </div>
+
+            </div>
+        </form>
+    </div>
+
+    <!-- Chips com Filtros Aplicados -->
+    {% if filter_summary %}
+    <div class="flex flex-wrap items-center gap-2">
+        <span class="text-xs font-semibold text-slate-500 flex items-center gap-1.5 mr-1">
+            <i data-lucide="sliders-horizontal" class="w-3.5 h-3.5"></i>
+            Filtros ativos:
+        </span>
+        {% for chip in filter_summary %}
+        <span class="inline-flex items-center px-3 py-1 rounded-full text-[11px] font-semibold bg-white text-slate-700 border border-slate-200 shadow-xs">
+            {{ chip }}
+        </span>
+        {% endfor %}
+    </div>
+    {% endif %}
+
+    <!-- Cards de Resumo (KPIs) -->
+    {% if summary_cards %}
+    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+        {% for card in summary_cards %}
+        <div class="bg-white border border-slate-200 rounded-xl p-4 shadow-xs">
+            <p class="text-[11px] font-semibold text-slate-500 uppercase tracking-wide truncate">{{ card.label }}</p>
+            <p class="text-lg font-bold text-[#01125B] mt-1 tabular-nums truncate">{{ card.value }}</p>
+        </div>
+        {% endfor %}
+    </div>
+    {% endif %}
+
+    <!-- Tabela de Prévia -->
+    <div class="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
+        <div class="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div class="flex items-center gap-2">
+                <i data-lucide="table" class="w-4 h-4 text-[#01125B]"></i>
+                <h3 class="text-sm font-bold text-slate-800">{{ dataset_label }}</h3>
+            </div>
+            <p class="text-xs text-slate-500 tabular-nums">
+                Total de <span class="font-bold text-slate-800">{{ total_count }}</span> registro{{ total_count|pluralize:"s" }}
+                {% if page_obj.paginator.num_pages > 1 %}
+                — Página {{ page_obj.number }} de {{ page_obj.paginator.num_pages }}
+                {% endif %}
+            </p>
+        </div>
+
+        <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse">
+                <thead>
+                    <tr class="bg-[#01125B] text-white text-[11px] font-semibold uppercase tracking-wider">
+                        {% for col in columns %}
+                        <th class="px-4 py-3 whitespace-nowrap border-b border-[#01125B]">{{ col }}</th>
+                        {% endfor %}
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 text-xs text-slate-700">
+                    {% for row in page_obj %}
+                    <tr class="{% cycle 'bg-white' 'bg-slate-50' %} hover:bg-slate-100 transition">
+                        {% for cell in row %}
+                        <td class="px-4 py-3 tabular-nums whitespace-nowrap">{{ cell }}</td>
+                        {% endfor %}
+                    </tr>
+                    {% empty %}
+                    <tr>
+                        <td colspan="{{ columns|length|default:1 }}" class="px-6 py-12 text-center">
+                            <div class="flex flex-col items-center justify-center gap-2 text-slate-400">
+                                <i data-lucide="inbox" class="w-8 h-8"></i>
+                                <p class="text-sm font-semibold text-slate-600">Nenhum registro encontrado</p>
+                                <p class="text-xs text-slate-400">Ajuste os filtros ou o período selecionado para visualizar resultados.</p>
+                            </div>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+
+        {% if page_obj.paginator.num_pages > 1 %}
+        <div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-xs">
+            <p class="text-slate-500 tabular-nums">
+                Exibindo {{ page_obj.start_index }} a {{ page_obj.end_index }} de {{ total_count }} registros
+            </p>
+            <div class="flex items-center gap-1.5">
+                {% if page_obj.has_previous %}
+                <a href="?{% if filter_querystring %}{{ filter_querystring }}&{% endif %}page=1"
+                   class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-600 hover:bg-slate-100 transition font-semibold">
+                    Primeira
+                </a>
+                <a href="?{% if filter_querystring %}{{ filter_querystring }}&{% endif %}page={{ page_obj.previous_page_number }}"
+                   class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 transition font-semibold">
+                    <i data-lucide="chevron-left" class="w-3.5 h-3.5"></i>
+                    Anterior
+                </a>
+                {% endif %}
+
+                <span class="px-3 py-1.5 rounded-lg bg-[#01125B] text-white font-bold tabular-nums">
+                    {{ page_obj.number }} / {{ page_obj.paginator.num_pages }}
+                </span>
+
+                {% if page_obj.has_next %}
+                <a href="?{% if filter_querystring %}{{ filter_querystring }}&{% endif %}page={{ page_obj.next_page_number }}"
+                   class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 transition font-semibold">
+                    Próxima
+                    <i data-lucide="chevron-right" class="w-3.5 h-3.5"></i>
+                </a>
+                <a href="?{% if filter_querystring %}{{ filter_querystring }}&{% endif %}page={{ page_obj.paginator.num_pages }}"
+                   class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-600 hover:bg-slate-100 transition font-semibold">
+                    Última
+                </a>
+                {% endif %}
+            </div>
+        </div>
+        {% endif %}
+    </div>
+
+</div>
+{% endblock %}

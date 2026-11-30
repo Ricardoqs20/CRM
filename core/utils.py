@@ -1,4 +1,7 @@
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
+
+from django.utils import timezone
 
 
 def parse_brl_decimal(value, default: Decimal = Decimal('0.00')) -> Decimal:
@@ -68,3 +71,27 @@ def format_brl(value, force_cents: bool = False) -> str:
         formatted = f"{int_val:,}".replace(',', '.')
 
     return f"-{formatted}" if is_negative else formatted
+
+
+def parse_split_datetime(post_data, field_name: str, default=None):
+    """
+    Monta datetime timezone-aware a partir de campos separados
+    `<field_name>_date` (YYYY-MM-DD) e `<field_name>_time` (HH:MM),
+    com fallback para o campo combinado legado `<field_name>`.
+    """
+    date_str = (post_data.get(f'{field_name}_date') or '').strip() if post_data else ''
+    time_str = (post_data.get(f'{field_name}_time') or '').strip() if post_data else ''
+    combined = (post_data.get(field_name) or '').strip() if post_data else ''
+
+    raw_dt = f"{date_str}T{time_str or '09:00'}" if date_str else combined
+    if not raw_dt:
+        return default if default is not None else timezone.now()
+
+    try:
+        dt = datetime.fromisoformat(raw_dt)
+    except ValueError:
+        return default if default is not None else timezone.now()
+
+    if timezone.is_naive(dt):
+        dt = timezone.make_aware(dt, timezone.get_current_timezone())
+    return dt

@@ -26,6 +26,11 @@ from core.views import (
     google_calendar_connect_view, google_calendar_callback_view,
     google_calendar_sync_now_view, visit_ical_feed_view
 )
+from core.views_reports import (
+    reports_index_view,
+    reports_export_excel_view,
+    reports_export_pdf_view,
+)
 
 router = DefaultRouter()
 router.register(r'persons', PersonViewSet)
@@ -90,6 +95,11 @@ urlpatterns = [
     path('contatos/<int:person_id>/preferencias/', client_preferences_save_view, name='client_preferences_save'),
     path('contatos/<int:pk>/anonimizar/', contact_anonymize_lgpd_view, name='contact_anonymize_lgpd'),
     path('contatos/<int:pk>/exportar-lgpd/', contact_export_lgpd_view, name='contact_export_lgpd'),
+
+    # Módulo de Relatórios & Exportações
+    path('relatorios/', reports_index_view, name='reports_index'),
+    path('relatorios/export/excel/', reports_export_excel_view, name='reports_export_excel'),
+    path('relatorios/export/pdf/', reports_export_pdf_view, name='reports_export_pdf'),
 
     # Módulo de Templates de WhatsApp
     path('templates/', whatsapp_template_list_view, name='whatsapp_template_list'),
