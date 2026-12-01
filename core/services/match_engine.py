@@ -181,9 +181,16 @@ def generate_match_whatsapp_url(lead, property_obj, score):
     return f"https://wa.me/{phone}?text={encoded_msg}"
 
 
-def get_matching_properties_for_lead(lead, limit=6, min_score=40):
+def get_matching_properties_for_lead(lead, limit=6, min_score=40, user=None):
     """Retorna os melhores imóveis para um lead específico, ordenados por pontuação de match decrescente."""
-    available_properties = Property.objects.exclude(status__in=['sold', 'rented', 'inactive']).prefetch_related('images')
+    from core.security import get_visible_properties_for_user
+
+    effective_user = user if user is not None else lead.agent
+    available_properties = (
+        get_visible_properties_for_user(effective_user)
+        .exclude(status__in=['sold', 'rented', 'inactive'])
+        .prefetch_related('images')
+    )
 
     if lead.transaction_type in ('buy', 'invest'):
         available_properties = available_properties.filter(transaction_type__in=['sale', 'both'])

@@ -38,11 +38,16 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied, ValidationError as DRFValidationError
+from rest_framework.exceptions import APIException, PermissionDenied, ValidationError as DRFValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 
-from .crypto import compute_blind_index
+from .crypto import (
+    compute_blind_index,
+    is_valid_cnpj_alphanumeric,
+    is_valid_cpf_format,
+    normalize_document_chars,
+)
 
 from .models import (
     Activity,
@@ -83,6 +88,7 @@ from .security import (
     get_permitted_owners_qs,
     get_safe_redirect_url,
     get_user_team_id,
+    get_visible_properties_for_user,
     IsApprovedUser,
     is_user_approved,
     is_user_manager,
@@ -407,6 +413,11 @@ class StandardPropertyPagination(PageNumberPagination):
     max_page_size = 100
 
 
+class ConflictAPIException(APIException):
+    status_code = 409
+    default_code = 'conflict'
+
+
 class PropertyViewSet(viewsets.ModelViewSet):
     queryset = Property.objects.select_related(
         'captured_by', 'captured_by__profile', 'captured_by__profile__team', 'owner'
@@ -416,32 +427,82 @@ class PropertyViewSet(viewsets.ModelViewSet):
     pagination_class = StandardPropertyPagination
 
     def get_queryset(self):
-        scope = 'all' if is_user_manager(self.request.user) else 'mine_and_team'
+        user = self.request.user
+        raw_scope = (self.request.GET.get('scope') or '').strip().lower()
+        if is_user_manager(user):
+            scope = raw_scope if raw_scope in ('mine', 'team', 'mine_and_team', 'all') else 'all'
+        elif self.action == 'list':
+            if raw_scope == 'team':
+                scope = 'team'
+            elif raw_scope in ('mine_and_team', 'all'):
+                scope = 'mine_and_team'
+            else:
+                scope = 'mine'
+        else:
+            scope = 'mine_and_team'
         return (
-            get_accessible_properties_qs(self.request.user, scope=scope)
+            get_accessible_properties_qs(user, scope=scope)
             .select_related('captured_by', 'captured_by__profile', 'captured_by__profile__team', 'owner')
             .prefetch_related('images')
             .order_by('-created_at')
         )
 
     def perform_create(self, serializer):
+        raw_code = (serializer.validated_data.get('code') or '').strip()
+        save_kwargs = {}
         if not is_user_manager(self.request.user):
-            serializer.save(captured_by=self.request.user)
-        else:
-            serializer.save()
+            save_kwargs['captured_by'] = self.request.user
+
+        if not raw_code:
+            prop_type = serializer.validated_data.get('property_type', 'apartment')
+            prefix = Property.get_prefix_for_type(prop_type)
+            max_attempts = 8
+            for attempt in range(max_attempts):
+                candidate = (
+                    _generate_unique_property_code(prefix)
+                    if attempt == max_attempts - 1
+                    else Property.get_next_code_for_prefix(prefix)
+                )
+                try:
+                    with transaction.atomic():
+                        serializer.save(code=candidate, **save_kwargs)
+                    return
+                except IntegrityError:
+                    continue
+            raise ConflictAPIException({'code': 'Conflito concorrente ao gerar código automático de imóvel.'})
+
+        try:
+            with transaction.atomic():
+                serializer.save(code=raw_code, **save_kwargs)
+        except IntegrityError as exc:
+            raise ConflictAPIException(
+                {'code': f'Já existe outro imóvel cadastrado com o código "{raw_code}".'}
+            ) from exc
 
     def perform_update(self, serializer):
-        if not can_edit_property(self.request.user, serializer.instance):
-            raise PermissionDenied('Você só pode editar imóveis captados por sua carteira.')
-        if not is_user_manager(self.request.user):
-            serializer.save(captured_by=serializer.instance.captured_by)
-        else:
-            serializer.save()
+        with transaction.atomic():
+            locked_prop = (
+                Property.objects.select_for_update(of=('self',))
+                .get(pk=serializer.instance.pk)
+            )
+            if not can_edit_property(self.request.user, locked_prop):
+                raise PermissionDenied('Você só pode editar imóveis captados por sua carteira.')
+            serializer.instance = locked_prop
+            try:
+                with transaction.atomic():
+                    if not is_user_manager(self.request.user):
+                        serializer.save(captured_by=locked_prop.captured_by)
+                    else:
+                        serializer.save()
+            except IntegrityError as exc:
+                raise ConflictAPIException({'code': 'Já existe outro imóvel cadastrado com este código.'}) from exc
 
     def perform_destroy(self, instance):
-        if not can_edit_property(self.request.user, instance):
-            raise PermissionDenied('Você só pode excluir imóveis captados por sua carteira.')
-        instance.delete()
+        with transaction.atomic():
+            locked_prop = Property.objects.select_for_update(of=('self',)).get(pk=instance.pk)
+            if not can_edit_property(self.request.user, locked_prop):
+                raise PermissionDenied('Você só pode excluir imóveis captados por sua carteira.')
+            locked_prop.delete()
 
 
 def _parse_non_negative_int(raw_value, default: int = 0) -> int:
@@ -530,15 +591,23 @@ def _parse_property_form(request, owners_qs, valid_statuses, *, current_prop=Non
         raw_prefix = Property.get_prefix_for_type(property_type)
     code_prefix = ''.join(ch for ch in raw_prefix if ch.isascii() and ch.isalpha())[:4] or 'AP'
 
-    if raw_code:
+    is_auto_code = (current_prop is None) and (
+        (post.get('code_mode') or '').strip().lower() == 'auto'
+        or post.get('auto_code') == '1'
+        or not raw_code
+    )
+    if is_auto_code:
+        if not raw_code or Property.objects.filter(code__iexact=raw_code).exists():
+            code = Property.get_next_code_for_prefix(code_prefix)
+        else:
+            code = raw_code
+    elif raw_code:
         code = raw_code
         dup_qs = Property.objects.filter(code__iexact=code)
         if current_prop is not None:
             dup_qs = dup_qs.exclude(pk=current_prop.pk)
         if dup_qs.exists():
             _add_error(f'Já existe outro imóvel cadastrado com o código "{code}".', 'basic')
-    elif current_prop is None:
-        code = Property.get_next_code_for_prefix(code_prefix)
     else:
         code = ''
         _add_error('O código de referência do imóvel é obrigatório.', 'basic')
@@ -693,7 +762,6 @@ def _parse_property_form(request, owners_qs, valid_statuses, *, current_prop=Non
 
     share_with_team = 'share_with_team' in post
     active_tab = error_tabs[0] if error_tabs else ((post.get('active_tab') or 'basic').strip() or 'basic')
-    is_auto_code = (post.get('auto_code') == '1') or (current_prop is None and not raw_code)
 
     cleaned = {
         'code': code,
@@ -744,6 +812,7 @@ def _parse_property_form(request, owners_qs, valid_statuses, *, current_prop=Non
     form_values = {
         'code': post.get('code', ''),
         'code_prefix': code_prefix,
+        'code_mode': 'auto' if is_auto_code else 'manual',
         'auto_code': '1' if is_auto_code else '0',
         'title': post.get('title', ''),
         'description': post.get('description', ''),
@@ -935,25 +1004,25 @@ def _parse_optional_date(raw_value):
 
 
 def _normalize_cpf_cnpj(raw_value: str | None) -> tuple[str | None, str | None]:
-    """Valida e normaliza CPF (11 dígitos) ou CNPJ (14 dígitos)."""
+    """Valida e normaliza CPF (11 dígitos) ou CNPJ válido (14 caracteres, numérico ou alfanumérico)."""
     if not (raw_value or '').strip():
         return None, None
-    digits = re.sub(r'\D', '', raw_value or '')
-    if len(digits) == 11:
-        formatted = f"{digits[:3]}.{digits[3:6]}.{digits[6:9]}-{digits[9:]}"
+    clean = normalize_document_chars(raw_value)
+    if is_valid_cpf_format(clean):
+        formatted = f"{clean[:3]}.{clean[3:6]}.{clean[6:9]}-{clean[9:]}"
         return formatted, None
-    if len(digits) == 14:
-        formatted = f"{digits[:2]}.{digits[2:5]}.{digits[5:8]}/{digits[8:12]}-{digits[12:]}"
+    if is_valid_cnpj_alphanumeric(clean):
+        formatted = f"{clean[:2]}.{clean[2:5]}.{clean[5:8]}/{clean[8:12]}-{clean[12:]}"
         return formatted, None
-    return None, 'Informe um CPF (11 dígitos) ou CNPJ (14 dígitos) válido.'
+    return None, 'Informe um CPF (11 dígitos) ou CNPJ válido (14 caracteres).'
 
 
 def _sync_document_and_cpf(normalized_doc: str | None) -> tuple[str | None, str | None]:
-    """Retorna (document, cpf) sincronizados para CPF (11 dígitos) ou CNPJ (14 dígitos)."""
+    """Retorna (document, cpf) sincronizados apenas para CPF (11 dígitos); CNPJ mantém cpf=None."""
     if not normalized_doc:
         return None, None
-    digits = re.sub(r'\D', '', normalized_doc)
-    return normalized_doc, (normalized_doc if len(digits) == 11 else None)
+    clean = normalize_document_chars(normalized_doc)
+    return normalized_doc, (normalized_doc if is_valid_cpf_format(clean) else None)
 
 
 # ==========================================
@@ -1049,8 +1118,8 @@ def lead_detail_drawer_view(request, pk):
         raise Http404("Você não tem permissão para visualizar este lead.")
 
     stages = Stage.objects.filter(pipeline=lead.pipeline).order_by('order')
-    matching_properties = get_matching_properties_for_lead(lead)
-    all_properties = Property.objects.filter(status__in=['available', 'draft', 'reserved']).order_by('code')
+    matching_properties = get_matching_properties_for_lead(lead, user=request.user)
+    all_properties = get_visible_properties_for_user(request.user).filter(status__in=['available', 'draft', 'reserved']).order_by('code')
 
     tpl_qs = WhatsAppTemplate.objects.filter(is_active=True)
     if not user_is_mgr:
@@ -1077,6 +1146,14 @@ def lead_toggle_property_link(request, lead_id, property_id):
         raise Http404("Lead não encontrado na sua carteira.")
 
     prop = get_object_or_404(Property, pk=property_id)
+    if not get_visible_properties_for_user(request.user).filter(pk=prop.pk).exists():
+        log_security_event(
+            action='unauthorized_access',
+            target=f'Property #{property_id}',
+            details='Tentativa bloqueada de vincular imóvel fora da carteira/equipe visível ao lead.',
+            request=request,
+        )
+        raise Http404("Imóvel não encontrado na sua carteira.")
 
     desired_action = (request.POST.get('action') or '').strip().lower()
     is_currently_linked = lead.interested_properties.filter(pk=prop.pk).exists()
@@ -1107,7 +1184,7 @@ def lead_toggle_property_link(request, lead_id, property_id):
             content=f"Imóvel [{prop.code}] desvinculado das opções de interesse."
         )
 
-    matching_properties = get_matching_properties_for_lead(lead)
+    matching_properties = get_matching_properties_for_lead(lead, user=request.user)
     linked_properties = list(lead.interested_properties.all())
     matches_html = render_to_string(
         'kanban/partials/lead_matches.html',
@@ -1551,7 +1628,11 @@ def property_create_view(request):
                 status=400,
             )
 
-        is_auto_code = (request.POST.get('auto_code') == '1') or not (request.POST.get('code') or '').strip()
+        is_auto_code = (
+            (request.POST.get('code_mode') or '').strip().lower() == 'auto'
+            or request.POST.get('auto_code') == '1'
+            or not (request.POST.get('code') or '').strip()
+        )
         code_prefix = (request.POST.get('code_prefix') or Property.get_prefix_for_type(cleaned['property_type'])).strip().upper()
         images = request.FILES.getlist('images')
         saved_files_in_tx: list[tuple[object, str]] = []
@@ -1559,7 +1640,7 @@ def property_create_view(request):
         try:
             with transaction.atomic():
                 prop = None
-                max_attempts = 5 if is_auto_code else 1
+                max_attempts = 8 if is_auto_code else 1
                 for attempt in range(max_attempts):
                     try:
                         with transaction.atomic():
@@ -1571,7 +1652,10 @@ def property_create_view(request):
                     except IntegrityError:
                         if not is_auto_code or attempt == max_attempts - 1:
                             raise
-                        cleaned['code'] = Property.get_next_code_for_prefix(code_prefix)
+                        if attempt >= max_attempts - 3:
+                            cleaned['code'] = _generate_unique_property_code(code_prefix)
+                        else:
+                            cleaned['code'] = Property.get_next_code_for_prefix(code_prefix)
                         form_values['code'] = cleaned['code']
 
                 for idx, img_file in enumerate(images):
@@ -3424,14 +3508,14 @@ def contact_list_view(request):
     qs = base_qs
     q = request.GET.get('q', '').strip()
     if q:
-        q_digits = re.sub(r'\D', '', q)
+        q_doc = normalize_document_chars(q)
         search_filter = (
             Q(name__icontains=q)
             | Q(email__icontains=q)
             | Q(phone__icontains=q)
         )
-        if len(q_digits) >= 3:
-            doc_bidx = compute_blind_index(q_digits)
+        if len(q_doc) >= 3:
+            doc_bidx = compute_blind_index(q_doc)
             if doc_bidx:
                 search_filter = search_filter | Q(document_hash=doc_bidx) | Q(cpf_hash=doc_bidx)
         qs = base_qs.filter(search_filter)
@@ -4522,7 +4606,7 @@ def selector_properties_search_view(request):
         page_num = 1
     page_size = 50
 
-    qs = Property.objects.filter(status__in=['available', 'reserved']).order_by('code')
+    qs = get_visible_properties_for_user(request.user).filter(status__in=['available', 'reserved']).order_by('code')
     if q:
         qs = qs.filter(
             Q(code__icontains=q)

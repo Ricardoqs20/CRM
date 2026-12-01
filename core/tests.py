@@ -3515,28 +3515,28 @@ class Wave3ProductAndReportsAcceptanceTests(TestCase):
         self.assertContains(res_det_cpf, '***.456.789-**')
         self.assertNotContains(res_det_cpf, '123.456.789-00')
 
-        # CNPJ (14 dígitos) -> normalizado, cifrado em repouso e mascarado na ficha
+        # CNPJ (14 dígitos válidos) -> normalizado, cifrado em repouso e mascarado na ficha
         res_cnpj = self.client.post(reverse('contact_create'), {
             'name': 'Empresa CNPJ Unico',
             'phone': '98988880003',
-            'document': '12345678000199',
+            'document': '12345678000195',
         })
         self.assertEqual(res_cnpj.status_code, 302)
         p_cnpj = Person.objects.get(name='Empresa CNPJ Unico')
-        self.assertEqual(p_cnpj.document, '12.345.678/0001-99')
+        self.assertEqual(p_cnpj.document, '12.345.678/0001-95')
         self.assertIsNone(p_cnpj.cpf)
-        self.assertEqual(p_cnpj.document_hash, compute_blind_index('12345678000199'))
+        self.assertEqual(p_cnpj.document_hash, compute_blind_index('12345678000195'))
 
         with connection.cursor() as cur:
             cur.execute('SELECT document FROM core_person WHERE id = %s', [p_cnpj.id])
             raw_doc_cnpj = cur.fetchone()[0]
         self.assertTrue(raw_doc_cnpj.startswith('enc::'))
-        self.assertNotIn('12.345.678/0001-99', raw_doc_cnpj)
+        self.assertNotIn('12.345.678/0001-95', raw_doc_cnpj)
 
         res_det_cnpj = self.client.get(reverse('contact_detail', kwargs={'pk': p_cnpj.id}))
         self.assertEqual(res_det_cnpj.status_code, 200)
         self.assertContains(res_det_cnpj, '**.345.678/0001-**')
-        self.assertNotContains(res_det_cnpj, '12.345.678/0001-99')
+        self.assertNotContains(res_det_cnpj, '12.345.678/0001-95')
 
         # Comprimento inválido rejeitado na edição sem sobrescrever documento existente
         res_edit_bad = self.client.post(reverse('contact_edit', kwargs={'pk': p_cnpj.id}), {
@@ -3546,7 +3546,7 @@ class Wave3ProductAndReportsAcceptanceTests(TestCase):
         })
         self.assertEqual(res_edit_bad.status_code, 302)
         p_cnpj.refresh_from_db()
-        self.assertEqual(p_cnpj.document, '12.345.678/0001-99')
+        self.assertEqual(p_cnpj.document, '12.345.678/0001-95')
 
         # Busca via blind index HMAC para CPF e CNPJ sem decifrar registros não correspondentes
         for i in range(5):
@@ -3565,7 +3565,7 @@ class Wave3ProductAndReportsAcceptanceTests(TestCase):
         self.assertLessEqual(spy_cpf.call_count, 2)
 
         with patch('core.crypto.decrypt_value', wraps=orig_decrypt) as spy_cnpj:
-            res_search_cnpj = self.client.get(reverse('contact_list'), {'q': '12.345.678/0001-99'})
+            res_search_cnpj = self.client.get(reverse('contact_list'), {'q': '12.345.678/0001-95'})
         self.assertEqual(res_search_cnpj.status_code, 200)
         self.assertContains(res_search_cnpj, 'Empresa CNPJ Unico')
         self.assertNotContains(res_search_cnpj, 'Pessoa CPF Unico')

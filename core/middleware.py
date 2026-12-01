@@ -143,17 +143,23 @@ class ApprovedUserMiddleware:
         '/admin/login/',
         '/admin/logout/',
         '/static/',
-        '/integrations/portal-media/',
     )
 
-    _ICAL_FEED_PATH_RE = re.compile(r'^/visits/feed/[0-9a-fA-F-]+\.ics$')
+    _ICAL_FEED_PATH_RE = re.compile(
+        r'^/visits/feed/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\.ics$'
+    )
+    _PORTAL_MEDIA_PATH_RE = re.compile(r'^/integrations/portal-media/\d+/?$')
 
     def __init__(self, get_response):
         self.get_response = get_response
 
     @classmethod
     def _is_exempt_path(cls, path: str) -> bool:
-        if path in cls.EXEMPT_EXACT_PATHS or cls._ICAL_FEED_PATH_RE.match(path):
+        if (
+            path in cls.EXEMPT_EXACT_PATHS
+            or cls._ICAL_FEED_PATH_RE.match(path)
+            or cls._PORTAL_MEDIA_PATH_RE.match(path)
+        ):
             return True
         for prefix in cls.EXEMPT_PREFIXES:
             if path.startswith(prefix) or path == prefix.rstrip('/'):

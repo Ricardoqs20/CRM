@@ -2,11 +2,14 @@ import importlib
 import json
 import os
 from datetime import timedelta
-from unittest.mock import patch
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
-from django.core.cache import cache
+from django.conf import settings as active_settings
+from django.core.cache import cache, caches
 from django.core.exceptions import ImproperlyConfigured
-from django.db import connection
+from django.db import IntegrityError, connection, models
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -18,9 +21,13 @@ from core.models import (
     Activity,
     CalendarIntegration,
     ClientPreference,
+    PendingCalendarDeletion,
     Person,
     Pipeline,
     Property,
+    PropertyImage,
+    PropertyKeyCustody,
+    PropertyKeyMovement,
     PropertyLead,
     PropertyVisit,
     SecurityAuditLog,
@@ -2941,15 +2948,18 @@ class Phase4AProductionBlockersTests(TestCase):
         self.assertEqual(lead_ser_no_req.fields['client'].queryset.count(), 0)
         self.assertEqual(lead_ser_no_req.fields['agent'].queryset.count(), 0)
 
-        # 2. Comissão separada da privacidade do proprietário
+        # 2. Sigilo total de proprietário e comissão para outro corretor (mesmo com share_owner_contact=True)
         data_b = PropertySerializer(prop_a, context={'request': req_b}).data
-        self.assertEqual(data_b['owner_name'], owner_a.name)
+        self.assertIsNone(data_b['owner'])
+        self.assertIsNone(data_b['owner_name'])
         self.assertIsNone(data_b['agreed_commission_rate'])
 
         data_a = PropertySerializer(prop_a, context={'request': req_a}).data
+        self.assertEqual(data_a['owner_name'], owner_a.name)
         self.assertEqual(Decimal(str(data_a['agreed_commission_rate'])), Decimal('6.00'))
 
         data_mgr = PropertySerializer(prop_a, context={'request': req_mgr}).data
+        self.assertEqual(data_mgr['owner_name'], owner_a.name)
         self.assertEqual(Decimal(str(data_mgr['agreed_commission_rate'])), Decimal('6.00'))
 
         # 3. StageSerializer.leads_count respeita carteira do corretor
@@ -5272,6 +5282,709 @@ class Phase6FinalReleaseTests(TestCase):
         self.assertNotIn('curl -fsS', safe_deploy_text)
         self.assertIn('%{http_code}', safe_deploy_text)
         self.assertIn('"$http_code" = "200"', safe_deploy_text)
+
+
+class Phase8ReleaseHardeningTests(TestCase):
+    """Testes de aceite da Fase 8: isolamento por equipe em leads/API, CNPJ alfanumérico, DDL 0023/0024, custódia, calendar_id e storage/cache."""
+
+    def setUp(self):
+        self.client = Client()
+        self.team_alpha = Team.objects.create(name='Equipe Alfa P8', is_active=True)
+        self.team_beta = Team.objects.create(name='Equipe Beta P8', is_active=True)
+
+        self.manager = User.objects.create_user(username='p8_mgr', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.manager, role='manager', is_approved=True, team=self.team_alpha)
+
+        self.agent_a = User.objects.create_user(username='p8_agent_a', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_a, role='agent', is_approved=True, team=self.team_alpha)
+
+        self.agent_colleague = User.objects.create_user(username='p8_colleague_a', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_colleague, role='agent', is_approved=True, team=self.team_alpha)
+
+        self.agent_outsider = User.objects.create_user(username='p8_outsider_b', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_outsider, role='agent', is_approved=True, team=self.team_beta)
+
+        self.pipeline = Pipeline.objects.create(name='Funil Fase 8', is_default=True)
+        self.stage_open = Stage.objects.create(pipeline=self.pipeline, name='Novo P8', order=1, stage_type='open')
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_1_lead_visibility_drawer_match_selector_and_toggle_link_isolate_teams(self):
+        from core.services.match_engine import get_matching_properties_for_lead
+
+        owner = Person.objects.create(
+            name='Proprietário P8 Leads',
+            phone='(98) 99100-1000',
+            client_type='owner',
+            assigned_agent=self.agent_colleague,
+        )
+        prop_mine = Property.objects.create(
+            code='P8MINE1',
+            title='Apt Próprio P8',
+            property_type='apartment',
+            transaction_type='sale',
+            sale_price=Decimal('500000.00'),
+            neighborhood='Renascença',
+            bedrooms=3,
+            status='available',
+            captured_by=self.agent_a,
+            share_with_team=False,
+        )
+        prop_team_shared = Property.objects.create(
+            code='P8TEAM1',
+            title='Apt Compartilhado Equipe P8',
+            property_type='apartment',
+            transaction_type='sale',
+            sale_price=Decimal('500000.00'),
+            neighborhood='Renascença',
+            bedrooms=3,
+            status='available',
+            owner=owner,
+            captured_by=self.agent_colleague,
+            share_with_team=True,
+        )
+        prop_team_priv = Property.objects.create(
+            code='P8TPRIV1',
+            title='Apt Privado Colega P8',
+            property_type='apartment',
+            transaction_type='sale',
+            sale_price=Decimal('500000.00'),
+            neighborhood='Renascença',
+            bedrooms=3,
+            status='available',
+            captured_by=self.agent_colleague,
+            share_with_team=False,
+        )
+        prop_other_team = Property.objects.create(
+            code='P8OTHER1',
+            title='Apt Outra Equipe P8',
+            property_type='apartment',
+            transaction_type='sale',
+            sale_price=Decimal('500000.00'),
+            neighborhood='Renascença',
+            bedrooms=3,
+            status='available',
+            captured_by=self.agent_outsider,
+            share_with_team=True,
+        )
+
+        buyer = Person.objects.create(
+            name='Comprador P8',
+            phone='(98) 99200-2000',
+            client_type='buyer',
+            assigned_agent=self.agent_a,
+        )
+        lead = PropertyLead.objects.create(
+            title='Lead P8 Visibilidade',
+            client=buyer,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            transaction_type='buy',
+            property_type='apartment',
+            preferred_location='Renascença',
+            budget=Decimal('520000.00'),
+            agent=self.agent_a,
+        )
+
+        # Match engine direto respeita usuário/equipe
+        match_codes = {m['property'].code for m in get_matching_properties_for_lead(lead, user=self.agent_a)}
+        self.assertEqual(match_codes, {'P8MINE1', 'P8TEAM1'})
+
+        self.client.force_login(self.agent_a)
+
+        # Gaveta do lead: all_properties e matching_properties restritos
+        res_drawer = self.client.get(reverse('lead_detail_drawer', kwargs={'pk': lead.id}))
+        self.assertEqual(res_drawer.status_code, 200)
+        drawer_codes = {p.code for p in res_drawer.context['all_properties']}
+        self.assertEqual(drawer_codes, {'P8MINE1', 'P8TEAM1'})
+        self.assertNotContains(res_drawer, 'P8TPRIV1')
+        self.assertNotContains(res_drawer, 'P8OTHER1')
+
+        # Seletor remoto /api/selectors/properties/
+        res_sel = self.client.get(reverse('selector_properties_search'), {'q': 'P8'})
+        self.assertEqual(res_sel.status_code, 200)
+        sel_codes = {item['code'] for item in res_sel.json()['results']}
+        self.assertEqual(sel_codes, {'P8MINE1', 'P8TEAM1'})
+
+        # POST vincular imóvel privado do colega e imóvel de outra equipe -> bloqueado (404)
+        for forbidden_prop in (prop_team_priv, prop_other_team):
+            res_forb = self.client.post(
+                reverse('lead_toggle_property_link', kwargs={'lead_id': lead.id, 'property_id': forbidden_prop.id}),
+                {'action': 'link'},
+            )
+            self.assertEqual(res_forb.status_code, 404)
+            self.assertFalse(lead.interested_properties.filter(pk=forbidden_prop.pk).exists())
+
+        # POST vincular imóvel compartilhado da mesma equipe -> permitido
+        res_ok = self.client.post(
+            reverse('lead_toggle_property_link', kwargs={'lead_id': lead.id, 'property_id': prop_team_shared.id}),
+            {'action': 'link'},
+        )
+        self.assertEqual(res_ok.status_code, 200)
+        self.assertTrue(lead.interested_properties.filter(pk=prop_team_shared.pk).exists())
+
+    def test_2_owner_secrecy_with_share_owner_contact_api_default_mine_and_concurrent_lock(self):
+        from core.views import PropertyViewSet
+
+        owner_a = Person.objects.create(
+            name='Proprietário Secreto P8',
+            phone='(98) 98765-4321',
+            client_type='owner',
+            assigned_agent=self.agent_a,
+        )
+        prop_a = Property.objects.create(
+            code='P8SEC01',
+            title='Imóvel Compartilhado com Flag Legada',
+            neighborhood='Calhau',
+            sale_price=Decimal('900000.00'),
+            owner=owner_a,
+            captured_by=self.agent_a,
+            share_with_team=True,
+            share_owner_contact=True,
+        )
+        prop_col = Property.objects.create(
+            code='P8COL01',
+            title='Imóvel Próprio Colega',
+            neighborhood='Turu',
+            sale_price=Decimal('400000.00'),
+            captured_by=self.agent_colleague,
+            share_with_team=False,
+        )
+
+        # Colega da mesma equipe NÃO vê proprietário/telefone/WhatsApp mesmo com share_owner_contact=True
+        self.assertFalse(prop_a.can_view_owner(self.agent_colleague))
+        self.assertTrue(prop_a.can_view_owner(self.agent_a))
+        self.assertTrue(prop_a.can_view_owner(self.manager))
+
+        self.client.force_login(self.agent_colleague)
+        res_det = self.client.get(reverse('property_detail', kwargs={'pk': prop_a.id}))
+        self.assertEqual(res_det.status_code, 200)
+        self.assertFalse(res_det.context['can_view_owner'])
+        self.assertNotContains(res_det, owner_a.name)
+        self.assertNotContains(res_det, '98765-4321')
+        self.assertNotContains(res_det, 'wa.me/5598987654321')
+
+        # Listagem REST padrão retorna apenas 'mine'; ?scope=mine_and_team libera compartilhados
+        res_list_default = self.client.get('/api/properties/')
+        self.assertEqual(res_list_default.status_code, 200)
+        self.assertEqual([item['code'] for item in res_list_default.json()['results']], ['P8COL01'])
+
+        res_list_team = self.client.get('/api/properties/?scope=mine_and_team')
+        self.assertEqual(res_list_team.status_code, 200)
+        self.assertEqual({item['code'] for item in res_list_team.json()['results']}, {'P8COL01', 'P8SEC01'})
+
+        # Retrieve por PK de imóvel compartilhado oculta owner e owner_name mesmo com share_owner_contact=True
+        res_api_det = self.client.get(f'/api/properties/{prop_a.id}/')
+        self.assertEqual(res_api_det.status_code, 200)
+        payload = res_api_det.json()
+        self.assertIsNone(payload['owner'])
+        self.assertIsNone(payload['owner_name'])
+
+        # Lock concorrente em perform_update / perform_destroy após transferência de carteira
+        self.client.force_login(self.agent_a)
+        orig_update = PropertyViewSet.perform_update
+
+        def transfer_before_update(view_self, serializer):
+            Property.objects.filter(pk=prop_a.pk).update(captured_by=self.agent_outsider)
+            return orig_update(view_self, serializer)
+
+        with patch.object(PropertyViewSet, 'perform_update', new=transfer_before_update):
+            res_patch_raced = self.client.patch(
+                f'/api/properties/{prop_a.id}/',
+                data=json.dumps({'title': 'Tentativa Após Transferência'}),
+                content_type='application/json',
+            )
+        self.assertEqual(res_patch_raced.status_code, 403)
+        prop_a.refresh_from_db()
+        self.assertEqual(prop_a.title, 'Imóvel Compartilhado com Flag Legada')
+
+        # Devolvemos para agent_a e simulamos transferência concorrente antes de perform_destroy
+        Property.objects.filter(pk=prop_a.pk).update(captured_by=self.agent_a)
+        orig_destroy = PropertyViewSet.perform_destroy
+
+        def transfer_before_destroy(view_self, instance):
+            Property.objects.filter(pk=prop_a.pk).update(captured_by=self.agent_outsider)
+            return orig_destroy(view_self, instance)
+
+        with patch.object(PropertyViewSet, 'perform_destroy', new=transfer_before_destroy):
+            res_del_raced = self.client.delete(f'/api/properties/{prop_a.id}/')
+        self.assertEqual(res_del_raced.status_code, 403)
+        self.assertTrue(Property.objects.filter(pk=prop_a.pk).exists())
+
+    def test_3_alphanumeric_cnpj_jul2026_crypto_mask_blind_index_and_ui_form(self):
+        from core.crypto import compute_blind_index, decrypt_value as orig_decrypt, is_valid_cnpj_alphanumeric, mask_document
+
+        # Validador módulo-11 RFB jul/2026
+        self.assertTrue(is_valid_cnpj_alphanumeric('12ABC34501DE35'))
+        self.assertFalse(is_valid_cnpj_alphanumeric('12ABC34501DE99'))
+        self.assertFalse(is_valid_cnpj_alphanumeric('00000000000000'))
+        self.assertEqual(mask_document('12.ABC.345/01DE-35'), '**.ABC.345/01DE-**')
+
+        self.client.force_login(self.agent_a)
+
+        # Formulário aceita caracteres alfanuméricos
+        res_form = self.client.get(reverse('contact_create'))
+        self.assertEqual(res_form.status_code, 200)
+        form_html = res_form.content.decode('utf-8')
+        self.assertIn('autocapitalize="characters"', form_html)
+        self.assertIn('replace(/[^0-9A-Z]/g', form_html)
+
+        # Rejeita CNPJ alfanumérico com DV inválido
+        res_bad = self.client.post(reverse('contact_create'), {
+            'name': 'Empresa DV Errado',
+            'phone': '(98) 99100-0001',
+            'document': '12.ABC.345/01DE-99',
+        })
+        self.assertEqual(res_bad.status_code, 302)
+        self.assertFalse(Person.objects.filter(name='Empresa DV Errado').exists())
+
+        # Aceita CNPJ alfanumérico válido em minúsculas/sem máscara -> normaliza, cifra e gera blind index
+        res_ok = self.client.post(reverse('contact_create'), {
+            'name': 'Construtora Alfa 2026',
+            'phone': '(98) 99100-0002',
+            'document': '12abc34501de35',
+        })
+        self.assertEqual(res_ok.status_code, 302)
+        empresa = Person.objects.get(name='Construtora Alfa 2026')
+        self.assertEqual(empresa.document, '12.ABC.345/01DE-35')
+        self.assertIsNone(empresa.cpf)
+        self.assertEqual(empresa.document_hash, compute_blind_index('12.ABC.345/01DE-35'))
+
+        with connection.cursor() as cur:
+            cur.execute('SELECT document FROM core_person WHERE id = %s', [empresa.id])
+            raw_cipher = cur.fetchone()[0]
+        self.assertTrue(raw_cipher.startswith('enc::'))
+        self.assertNotIn('12.ABC.345/01DE-35', raw_cipher)
+
+        # Ficha exibe mascaramento alfanumérico
+        res_detail = self.client.get(reverse('contact_detail', kwargs={'pk': empresa.id}))
+        self.assertEqual(res_detail.status_code, 200)
+        self.assertContains(res_detail, '**.ABC.345/01DE-**')
+        self.assertNotContains(res_detail, '12.ABC.345/01DE-35')
+
+        # Busca via blind index HMAC sem decifrar demais contatos
+        for i in range(4):
+            Person.objects.create(
+                name=f'Outro Contato P8 {i}',
+                phone=f'(98) 99999-10{i:02d}',
+                document=f'123.456.789-0{i}',
+                assigned_agent=self.agent_a,
+            )
+
+        with patch('core.crypto.decrypt_value', wraps=orig_decrypt) as spy_dec:
+            res_search = self.client.get(reverse('contact_list'), {'q': '12abc34501de35'})
+        self.assertEqual(res_search.status_code, 200)
+        self.assertContains(res_search, 'Construtora Alfa 2026')
+        self.assertNotContains(res_search, 'Outro Contato P8 0')
+        self.assertLessEqual(spy_dec.call_count, 2)
+
+    def test_4_postgres_ddl_0023_0024_and_custody_convergence(self):
+        import importlib
+        from types import SimpleNamespace
+        from django.apps import apps as django_apps
+        from django.db import connections
+        from django.db.backends.base.schema import BaseDatabaseSchemaEditor
+        from django.db.migrations.state import ProjectState
+
+        mod_0021 = importlib.import_module('core.migrations.0021_fase4a_document_textfield_and_key_custody_backfill')
+        mod_0023 = importlib.import_module('core.migrations.0023_fase6_pending_calendar_unique_and_idempotent_backfill')
+        mod_0024 = importlib.import_module('core.migrations.0024_fase7_properties_teams_features_and_cep')
+
+        # 1. 0023 atomic=False e DDL real de 0024 no backend PostgreSQL (DEFAULT ... NOT NULL sem DROP DEFAULT)
+        self.assertFalse(getattr(mod_0023.Migration, 'atomic', True))
+        from django.db.backends.postgresql.base import DatabaseWrapper as PgDatabaseWrapper
+        from django.db.migrations.loader import MigrationLoader
+
+        pg_fake_wrapper = PgDatabaseWrapper(
+            {
+                'ENGINE': 'django.db.backends.postgresql',
+                'NAME': 'imobicrm',
+                'USER': 'postgres',
+                'PASSWORD': '',
+                'HOST': 'localhost',
+                'PORT': '5432',
+                'TIME_ZONE': active_settings.TIME_ZONE,
+                'CONN_HEALTH_CHECKS': False,
+                'CONN_MAX_AGE': 0,
+                'AUTOCOMMIT': True,
+                'ATOMIC_REQUESTS': False,
+                'OPTIONS': {},
+            },
+            alias='default',
+        )
+        pg_fake_wrapper.ops.compose_sql = (
+            lambda sql, params: f'{sql} -- params={params}' if params else str(sql)
+        )
+        loader = MigrationLoader(None, ignore_no_migrations=True)
+        proj_state = loader.project_state(
+            ('core', '0023_fase6_pending_calendar_unique_and_idempotent_backfill')
+        )
+        with pg_fake_wrapper.schema_editor(collect_sql=True, atomic=False) as pg_editor:
+            for op in mod_0024.Migration.operations:
+                if op.__class__.__name__ == 'RunPython':
+                    continue
+                next_state = proj_state.clone()
+                op.state_forwards('core', next_state)
+                op.database_forwards('core', pg_editor, proj_state, next_state)
+                proj_state = next_state
+
+            collected_sql = '\n'.join(str(s) for s in pg_editor.collected_sql)
+            self.assertIn('DEFAULT', collected_sql)
+            self.assertNotIn('DROP DEFAULT', collected_sql)
+            for col in ('cep', 'external_features', 'observations', 'share_with_team', 'sun_position'):
+                self.assertRegex(
+                    collected_sql,
+                    rf'ADD COLUMN "{col}" .*DEFAULT .* NOT NULL',
+                )
+
+        # 2. Backfill idempotente da 0024 (zip_code -> cep e morning_sun -> sun_position)
+        prop_legacy_bf = Property.objects.create(
+            code='P8BF01',
+            title='Imóvel Legado Backfill 0024',
+            neighborhood='Renascença',
+            captured_by=self.agent_a,
+            zip_code='65075441',
+            cep='',
+            morning_sun=True,
+            sun_position='',
+        )
+        prop_already_set = Property.objects.create(
+            code='P8BF02',
+            title='Imóvel Já Preenchido 0024',
+            neighborhood='Calhau',
+            captured_by=self.agent_a,
+            zip_code='65075999',
+            cep='65075-000',
+            morning_sun=True,
+            sun_position='afternoon_sun',
+        )
+        Property.objects.filter(pk=prop_legacy_bf.pk).update(cep='', sun_position='')
+        mod_0024.backfill_property_cep_and_sun_position(django_apps, None)
+        mod_0024.backfill_property_cep_and_sun_position(django_apps, None)
+
+        prop_legacy_bf.refresh_from_db()
+        prop_already_set.refresh_from_db()
+        self.assertEqual(prop_legacy_bf.cep, '65075-441')
+        self.assertEqual(prop_legacy_bf.sun_position, 'morning_sun')
+        self.assertEqual(prop_already_set.cep, '65075-000')
+        self.assertEqual(prop_already_set.sun_position, 'afternoon_sun')
+
+        # 3. Custódia sem visita (holder != visita) e histórico com devolução não reabre
+        now = timezone.now()
+        buyer = Person.objects.create(name='Cliente Custódia P8', phone='98991003000', assigned_agent=self.agent_a)
+        lead = PropertyLead.objects.create(
+            title='Lead Custódia P8',
+            client=buyer,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+
+        # Caso A: custódia ativa com holder agent_a e current_visit=None, com visita de agent_outsider vs agent_a
+        prop_c1 = Property.objects.create(code='P8CUST1', title='Custódia Sem Visita', neighborhood='Calhau', captured_by=self.agent_a)
+        v_outsider = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop_c1,
+            agent=self.agent_outsider,
+            scheduled_date=now,
+            key_status='with_agent',
+            key_withdrawn_at=now,
+        )
+        v_holder = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop_c1,
+            agent=self.agent_a,
+            scheduled_date=now - timedelta(hours=1),
+            key_status='with_agent',
+            key_withdrawn_at=now - timedelta(hours=1),
+        )
+        custody_c1 = PropertyKeyCustody.objects.create(
+            property=prop_c1,
+            status='with_agent',
+            current_holder=self.agent_a,
+            current_visit=None,
+            withdrawn_at=now,
+        )
+        fake_sqlite_editor = SimpleNamespace(connection=connection, quote_name=connection.ops.quote_name)
+        mod_0021._backfill_legacy_key_custody(django_apps)
+        custody_c1.refresh_from_db()
+        v_outsider.refresh_from_db()
+        v_holder.refresh_from_db()
+        self.assertEqual(custody_c1.current_visit_id, v_holder.id)
+        self.assertEqual(v_outsider.key_status, 'returned')
+
+        # Caso B: histórico de devolução já registrado -> 0023 NÃO reabre visita para with_agent
+        prop_c2 = Property.objects.create(code='P8CUST2', title='Custódia Já Devolvida', neighborhood='Turu', captured_by=self.agent_a)
+        v_returned_hist = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop_c2,
+            agent=self.agent_a,
+            scheduled_date=now,
+            key_status='with_agent',
+            key_withdrawn_at=now - timedelta(hours=2),
+        )
+        custody_c2 = PropertyKeyCustody.objects.create(
+            property=prop_c2,
+            status='with_agent',
+            current_holder=self.agent_a,
+            current_visit=v_returned_hist,
+            withdrawn_at=now - timedelta(hours=2),
+        )
+        PropertyKeyMovement.objects.create(
+            custody=custody_c2,
+            property=prop_c2,
+            visit=v_returned_hist,
+            action='return',
+            actor=self.agent_a,
+            holder=self.agent_a,
+            notes='Devolução prévia registrada',
+        )
+        mod_0023.ensure_webhook_default_and_reconcile_custody(django_apps, fake_sqlite_editor)
+        custody_c2.refresh_from_db()
+        v_returned_hist.refresh_from_db()
+        self.assertEqual(custody_c2.status, 'available')
+        self.assertIsNone(custody_c2.current_visit_id)
+        self.assertEqual(v_returned_hist.key_status, 'returned')
+
+    def test_5_resolve_pending_calendar_deletions_checks_active_calendar_id_and_agent(self):
+        from core.calendar_sync import resolve_pending_calendar_deletions
+
+        buyer = Person.objects.create(name='Cliente Cal P8', phone='98991004000', assigned_agent=self.agent_a)
+        lead = PropertyLead.objects.create(
+            title='Lead Cal P8',
+            client=buyer,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+        prop = Property.objects.create(code='P8CAL01', title='Imóvel Cal P8', neighborhood='Calhau', captured_by=self.agent_a)
+
+        CalendarIntegration.objects.create(
+            user=self.agent_a,
+            google_connected=True,
+            google_access_token='tok-a',
+            google_refresh_token='ref-a',
+            google_calendar_id='cal-B',
+        )
+        visit_b = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop,
+            agent=self.agent_a,
+            scheduled_date=timezone.now() + timedelta(days=1),
+            google_event_id='shared-evt-id-123',
+        )
+        pend_cal_a = PendingCalendarDeletion.objects.create(
+            user=self.agent_a,
+            visit=visit_b,
+            google_event_id='shared-evt-id-123',
+            calendar_id='cal-A',
+            reason='calendar_switch',
+            resolved=False,
+        )
+
+        mock_events = MagicMock()
+        mock_events.delete.return_value.execute.return_value = None
+        mock_service = MagicMock()
+        mock_service.events.return_value = mock_events
+
+        with patch('core.calendar_sync.get_calendar_service_for_user', return_value=(mock_service, CalendarIntegration.objects.get(user=self.agent_a))):
+            resolved = resolve_pending_calendar_deletions(user=self.agent_a)
+
+        self.assertEqual(resolved, 1)
+        pend_cal_a.refresh_from_db()
+        visit_b.refresh_from_db()
+        self.assertTrue(pend_cal_a.resolved)
+        # Visita ativa no calendário B preserva google_event_id!
+        self.assertEqual(visit_b.google_event_id, 'shared-evt-id-123')
+
+    def test_6_property_image_insert_failure_cleans_storage_and_auto_code_collision_retries(self):
+        from io import BytesIO
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        def make_valid_png(name='foto_p8.png'):
+            buf = BytesIO()
+            Image.new('RGB', (640, 360), color=(30, 80, 140)).save(buf, format='PNG')
+            buf.seek(0)
+            return SimpleUploadedFile(name, buf.read(), content_type='image/png')
+
+        prop_existing = Property.objects.create(
+            code='AP0001',
+            title='Existente Colisão Auto',
+            neighborhood='Renascença',
+            captured_by=self.agent_a,
+        )
+
+        # 1. Falha simulada no INSERT de PropertyImage remove arquivo recém-escrito do storage
+        pimg = PropertyImage(property=prop_existing, image=make_valid_png('orphan_insert.png'), is_featured=True)
+        orig_model_save = models.Model.save
+        deleted_paths = []
+
+        def fail_only_property_image_insert(self_obj, *args, **kwargs):
+            if isinstance(self_obj, PropertyImage):
+                raise IntegrityError('Erro simulado no INSERT da foto')
+            return orig_model_save(self_obj, *args, **kwargs)
+
+        with patch('core.models.properties._safe_delete_storage_file', side_effect=lambda st, fn: deleted_paths.append(fn) or (st.delete(fn) if st and fn else None)):
+            with patch.object(models.Model, 'save', new=fail_only_property_image_insert):
+                with self.assertRaises(IntegrityError):
+                    pimg.save()
+
+        self.assertEqual(len(deleted_paths), 1)
+        self.assertTrue(deleted_paths[0].endswith('.jpg'))
+
+        # 2. Colisão de código automático no form cria segundo imóvel com próximo código livre
+        self.client.force_login(self.agent_a)
+        res_create_auto = self.client.post(reverse('property_create'), {
+            'code': 'AP0001',
+            'code_mode': 'auto',
+            'code_prefix': 'AP',
+            'title': 'Segundo Imóvel Auto Colisão',
+            'property_type': 'apartment',
+            'transaction_type': 'sale',
+            'status': 'available',
+            'neighborhood': 'Calhau',
+            'sale_price': '450000',
+        })
+        self.assertEqual(res_create_auto.status_code, 302)
+        prop_second = Property.objects.get(title='Segundo Imóvel Auto Colisão')
+        self.assertEqual(prop_second.code, 'AP0002')
+
+        # 3. API POST /api/properties/ gera código quando omitido e retorna 409 em colisão manual
+        res_api_auto = self.client.post(
+            '/api/properties/',
+            data=json.dumps({
+                'title': 'API Auto Code P8',
+                'property_type': 'apartment',
+                'transaction_type': 'sale',
+                'neighborhood': 'Ponta d Areia',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_api_auto.status_code, 201)
+        self.assertEqual(res_api_auto.json()['code'], 'AP0003')
+
+        res_api_dup = self.client.post(
+            '/api/properties/',
+            data=json.dumps({
+                'code': 'AP0001',
+                'title': 'API Colisão Manual P8',
+                'property_type': 'apartment',
+                'transaction_type': 'sale',
+                'neighborhood': 'Calhau',
+            }),
+            content_type='application/json',
+        )
+        self.assertIn(res_api_dup.status_code, (400, 409))
+
+        # 4. Verificação dos guards do cropper JS (tamanho/MIME antes de objectURL e fallback sem DataTransfer)
+        cropper_js = (Path(active_settings.BASE_DIR) / 'static' / 'js' / 'property_image_cropper.js').read_text(encoding='utf-8')
+        self.assertIn('MAX_IMAGE_FILE_SIZE = 10 * 1024 * 1024', cropper_js)
+        self.assertIn('ALLOWED_MIME_TYPES', cropper_js)
+        self.assertIn('new FormData(form)', cropper_js)
+
+    def test_7_database_cache_contention_preserves_counter_and_middleware_regexes(self):
+        import uuid
+        from datetime import datetime, timezone as dt_timezone
+        from django.core.management import call_command
+        from django.test import RequestFactory
+        from core.security import _increment_database_cache_counter
+
+        # 1. DatabaseCache sob contenção não sobrescreve contador maior com '1' nem muda expires
+        table_name = f'test_p8_cache_{uuid.uuid4().hex[:8]}'
+        with override_settings(
+            CACHES={
+                'default': {
+                    'BACKEND': 'django.core.cache.backends.db.DatabaseCache',
+                    'LOCATION': table_name,
+                }
+            }
+        ):
+            caches.close_all()
+            call_command('createcachetable', table_name)
+            try:
+                backend = caches['default']
+                q_table = connection.ops.quote_name(table_name)
+                key = 'p8_contention_key'
+                full_key = backend.make_and_validate_key(key)
+                fixed_end_ts = 2_000_000_000.0
+                expected_exp = datetime.fromtimestamp(int(fixed_end_ts), tz=dt_timezone.utc if active_settings.USE_TZ else None)
+                encoded_existing = __import__('base64').b64encode(__import__('pickle').dumps(4, backend.pickle_protocol)).decode('latin1')
+
+                with connection.cursor() as cur:
+                    cur.execute(
+                        f"INSERT INTO {q_table} ({connection.ops.quote_name('cache_key')}, {connection.ops.quote_name('value')}, {connection.ops.quote_name('expires')}) "
+                        f'VALUES (%s, %s, %s)',
+                        [full_key, encoded_existing, connection.ops.adapt_datetimefield_value(expected_exp)],
+                    )
+
+                orig_cursor_fn = connection.cursor
+
+                class _ContentionCursorProxy:
+                    def __init__(self, inner, state):
+                        self._inner = inner
+                        self._state = state
+
+                    def __enter__(self):
+                        self._inner.__enter__()
+                        return self
+
+                    def __exit__(self, exc_type, exc_val, exc_tb):
+                        return self._inner.__exit__(exc_type, exc_val, exc_tb)
+
+                    def execute(self, sql, params=None):
+                        if 'UPDATE' in sql and self._state['updates'] < 5:
+                            self._state['updates'] += 1
+                            raise IntegrityError('simulação de contenção extrema')
+                        return self._inner.execute(sql, params)
+
+                    def fetchone(self):
+                        return self._inner.fetchone()
+
+                    def __getattr__(self, name):
+                        return getattr(self._inner, name)
+
+                state = {'updates': 0}
+                with patch.object(
+                    connection,
+                    'cursor',
+                    side_effect=lambda: _ContentionCursorProxy(orig_cursor_fn(), state),
+                ):
+                    result = _increment_database_cache_counter(backend, key, 60, window_end_ts=fixed_end_ts)
+
+                self.assertEqual(result, 4)
+                self.assertEqual(backend.get(key), 4)
+                with connection.cursor() as cur:
+                    cur.execute(f"SELECT expires FROM {q_table} WHERE cache_key = %s", [full_key])
+                    raw_exp = cur.fetchone()[0]
+                parsed_exp = datetime.fromisoformat(raw_exp) if isinstance(raw_exp, str) else raw_exp
+                if active_settings.USE_TZ and parsed_exp.tzinfo is None:
+                    parsed_exp = parsed_exp.replace(tzinfo=dt_timezone.utc)
+                self.assertEqual(parsed_exp, expected_exp)
+            finally:
+                caches.close_all()
+                with connection.cursor() as cur:
+                    cur.execute(f'DROP TABLE IF EXISTS {connection.ops.quote_name(table_name)}')
+
+        # 2. Regex estrita do ApprovedUserMiddleware (UUID no feed e inteiro exato em portal-media)
+        unapproved = User.objects.create_user(username='p8_unapproved', password='StrongPassword!123')
+        UserProfile.objects.create(user=unapproved, role='agent', is_approved=False)
+        self.client.force_login(unapproved)
+
+        # Caminhos malformados devem acionar o middleware e revogar a sessão (302 para /login/)
+        self.assertEqual(self.client.get('/visits/feed/not-a-uuid.ics').status_code, 302)
+        self.client.force_login(unapproved)
+        self.assertEqual(self.client.get('/integrations/portal-media/abc/').status_code, 302)
+
+        # Caminhos no formato oficial (UUID válido e ID numérico) permanecem isentos
+        from core.middleware import ApprovedUserMiddleware
+        valid_uuid = str(uuid.uuid4())
+        self.assertTrue(ApprovedUserMiddleware._is_exempt_path(f'/visits/feed/{valid_uuid}.ics'))
+        self.assertTrue(ApprovedUserMiddleware._is_exempt_path('/integrations/portal-media/123/'))
+        self.assertFalse(ApprovedUserMiddleware._is_exempt_path('/integrations/portal-media/extra/123/'))
+        self.assertFalse(ApprovedUserMiddleware._is_exempt_path('/visits/feed/1234.ics'))
+
 
 
 

@@ -12,7 +12,7 @@ from datetime import datetime, timezone as dt_timezone
 from django.conf import settings
 from django.core.cache import cache, caches
 from django.core.cache.backends.db import DatabaseCache
-from django.db import IntegrityError, connections, models, router, transaction
+from django.db import IntegrityError, OperationalError, connections, models, router, transaction
 from django.db.models import Case, IntegerField, Q, When
 from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
@@ -587,6 +587,20 @@ def get_accessible_properties_qs(user, scope: str = 'mine'):
     return Property.objects.filter(captured_by=user)
 
 
+def get_visible_properties_for_user(user):
+    """
+    Retorna QuerySet de Property visíveis ao usuário:
+    - Não autenticado: vazio;
+    - Gestor/superuser: todos os imóveis;
+    - Corretor: próprios + compartilhados da mesma equipe ativa.
+    """
+    if not user or not getattr(user, 'is_authenticated', False):
+        return Property.objects.none()
+    if is_user_manager(user):
+        return get_accessible_properties_qs(user, scope='all')
+    return get_accessible_properties_qs(user, scope='mine_and_team')
+
+
 def can_view_property(user, prop: Property) -> bool:
     """Permite visualizar imóvel próprio, de equipe compartilhada ativa, ou se gestor."""
     if not user or not getattr(user, 'is_authenticated', False) or prop is None:
@@ -789,6 +803,10 @@ def _increment_database_cache_counter(
     def _encode_val(v):
         return base64.b64encode(pickle.dumps(v, backend.pickle_protocol)).decode('latin1')
 
+    def _decode_val(raw_val) -> int:
+        processed_val = connection.ops.process_clob(raw_val)
+        return int(pickle.loads(base64.b64decode(processed_val.encode())) or 0)
+
     def _decode_expires(raw_exp):
         expr = models.Expression(output_field=models.DateTimeField())
         converters = connection.ops.get_db_converters(expr) + expr.get_db_converters(connection)
@@ -807,50 +825,85 @@ def _increment_database_cache_counter(
         f"FROM {table} WHERE {quote_name('cache_key')} = %s{for_update_clause}"
     )
 
-    with _DB_CACHE_RL_LOCK:
-        for _attempt in range(3):
-            with transaction.atomic(using=db):
-                with connection.cursor() as cursor:
-                    cursor.execute(select_sql, [full_key])
-                    row = cursor.fetchone()
+    def _try_insert_initial(cursor):
+        if connection.vendor == 'postgresql':
+            cursor.execute(
+                f"INSERT INTO {table} ({quote_name('cache_key')}, {quote_name('value')}, {quote_name('expires')}) "
+                f"VALUES (%s, %s, %s) ON CONFLICT ({quote_name('cache_key')}) DO NOTHING RETURNING 1",
+                [full_key, _encode_val(1), adapted_new_exp],
+            )
+            if cursor.fetchone() is not None:
+                return True, None
+        else:
+            try:
+                with transaction.atomic(using=db):
+                    cursor.execute(
+                        f"INSERT INTO {table} ({quote_name('cache_key')}, {quote_name('value')}, {quote_name('expires')}) "
+                        f'VALUES (%s, %s, %s)',
+                        [full_key, _encode_val(1), adapted_new_exp],
+                    )
+                return True, None
+            except IntegrityError:
+                pass
+        cursor.execute(select_sql, [full_key])
+        return False, cursor.fetchone()
 
-                    if row is None:
-                        try:
-                            with transaction.atomic(using=db):
-                                cursor.execute(
-                                    f"INSERT INTO {table} ({quote_name('cache_key')}, {quote_name('value')}, {quote_name('expires')}) "
-                                    f'VALUES (%s, %s, %s)',
-                                    [full_key, _encode_val(1), adapted_new_exp],
-                                )
-                            return 1
-                        except IntegrityError:
-                            cursor.execute(select_sql, [full_key])
-                            row = cursor.fetchone()
+    def _reset_expired_row(cursor) -> int:
+        cursor.execute(
+            f"UPDATE {table} SET {quote_name('value')} = %s, {quote_name('expires')} = %s "
+            f"WHERE {quote_name('cache_key')} = %s",
+            [_encode_val(1), adapted_new_exp, full_key],
+        )
+        return 1
+
+    with _DB_CACHE_RL_LOCK:
+        for _attempt in range(5):
+            try:
+                with transaction.atomic(using=db):
+                    with connection.cursor() as cursor:
+                        cursor.execute(select_sql, [full_key])
+                        row = cursor.fetchone()
+
+                        if row is None:
+                            inserted, row = _try_insert_initial(cursor)
+                            if inserted:
+                                return 1
                             if row is None:
                                 continue
 
-                    raw_val, raw_exp = row
-                    current_exp = _decode_expires(raw_exp)
-                    if current_exp <= now:
-                        new_count = 1
-                        cursor.execute(
-                            f"UPDATE {table} SET {quote_name('value')} = %s, {quote_name('expires')} = %s "
-                            f"WHERE {quote_name('cache_key')} = %s",
-                            [_encode_val(1), adapted_new_exp, full_key],
-                        )
-                    else:
-                        processed_val = connection.ops.process_clob(raw_val)
-                        current_val = pickle.loads(base64.b64decode(processed_val.encode()))
-                        new_count = int(current_val or 0) + 1
+                        raw_val, raw_exp = row
+                        current_exp = _decode_expires(raw_exp)
+                        if current_exp <= now:
+                            return _reset_expired_row(cursor)
+
+                        new_count = _decode_val(raw_val) + 1
                         cursor.execute(
                             f"UPDATE {table} SET {quote_name('value')} = %s "
                             f"WHERE {quote_name('cache_key')} = %s",
                             [_encode_val(new_count), full_key],
                         )
+                        return new_count
+            except (IntegrityError, OperationalError):
+                continue
 
-                    return new_count
+        logger.warning(
+            'Contenção extrema no DatabaseCache para chave de rate limit; preservando valor existente.',
+            extra={'cache_key': cache_key},
+        )
+        with transaction.atomic(using=db):
+            with connection.cursor() as cursor:
+                cursor.execute(select_sql, [full_key])
+                row = cursor.fetchone()
+                if row is None:
+                    inserted, row = _try_insert_initial(cursor)
+                    if inserted:
+                        return 1
+                if row is not None:
+                    raw_val, raw_exp = row
+                    if _decode_expires(raw_exp) > now:
+                        return _decode_val(raw_val) or 1
+                    return _reset_expired_row(cursor)
 
-        backend.set(cache_key, 1, timeout=remaining_ttl)
         return 1
 
 

@@ -349,7 +349,7 @@ def resolve_pending_calendar_deletions(user=None) -> int:
     Reprocessa exclusões pendentes de eventos no Google Calendar.
     Retorna a quantidade de pendências resolvidas.
     """
-    qs = PendingCalendarDeletion.objects.filter(resolved=False).select_related('user', 'visit')
+    qs = PendingCalendarDeletion.objects.filter(resolved=False).select_related('user', 'visit', 'visit__agent')
     if user is not None:
         qs = qs.filter(user=user)
 
@@ -381,17 +381,30 @@ def resolve_pending_calendar_deletions(user=None) -> int:
         if (
             item.visit_id
             and item.visit
+            and item.visit.agent_id == item.user_id
             and item.visit.google_event_id == item.google_event_id
-            and not PendingCalendarDeletion.objects.filter(
-                visit_id=item.visit_id,
-                google_event_id=item.google_event_id,
-                resolved=False,
-            ).exists()
         ):
-            PropertyVisit.objects.filter(
-                pk=item.visit_id,
-                google_event_id=item.google_event_id,
-            ).update(google_event_id=None)
+            visit_cal_id = (
+                (getattr(item.visit, 'google_calendar_id', None) or '').strip()
+                or _resolve_user_calendar_id(item.visit.agent)
+            )
+            if (
+                visit_cal_id == cal_id
+                and not PendingCalendarDeletion.objects.filter(
+                    visit_id=item.visit_id,
+                    google_event_id=item.google_event_id,
+                    calendar_id=cal_id,
+                    resolved=False,
+                ).exists()
+            ):
+                update_fields = {'google_event_id': None}
+                if hasattr(PropertyVisit, 'google_calendar_id'):
+                    update_fields['google_calendar_id'] = None
+                PropertyVisit.objects.filter(
+                    pk=item.visit_id,
+                    agent_id=item.user_id,
+                    google_event_id=item.google_event_id,
+                ).update(**update_fields)
         resolved_count += 1
 
     return resolved_count

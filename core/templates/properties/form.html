@@ -11,7 +11,7 @@
 <div class="max-w-4xl mx-auto"
      x-data="propertyFormController({
          initialTab: '{{ active_tab|default:"basic"|escapejs }}',
-         initialAutoCode: {% if form_values %}{% if form_values.auto_code == '1' %}true{% else %}false{% endif %}{% elif not property %}true{% else %}false{% endif %},
+         initialAutoCode: {% if not property %}{% if form_values %}{% if form_values.code_mode == 'manual' %}false{% elif not form_values.code_mode and form_values.auto_code == '0' %}false{% else %}true{% endif %}{% else %}true{% endif %}{% elif form_values %}{% if form_values.code_mode == 'auto' or form_values.auto_code == '1' %}true{% else %}false{% endif %}{% else %}false{% endif %},
          nextCodeUrl: '{% url "property_next_code" %}'
      })">
     <div class="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 sm:p-8">
@@ -60,6 +60,7 @@
             {% csrf_token %}
             <input type="hidden" name="active_tab" :value="activeTab">
             <input type="hidden" name="auto_code" :value="autoCode ? '1' : '0'">
+            <input type="hidden" name="code_mode" :value="autoCode ? 'auto' : 'manual'">
 
             {% if form_errors %}
             <div class="p-4 bg-red-50 border border-red-200 rounded-xl text-red-800 space-y-1.5" role="alert">

@@ -227,7 +227,7 @@ class Property(models.Model):
     code = models.CharField(max_length=50, unique=True, verbose_name='Código de Referência (ex: AP0102)')
     title = models.CharField(max_length=255, verbose_name='Título do Anúncio')
     description = models.TextField(blank=True, null=True, verbose_name='Descrição Completa')
-    observations = models.TextField(blank=True, default='', verbose_name='Observações')
+    observations = models.TextField(blank=True, default='', db_default='', verbose_name='Observações')
     property_type = models.CharField(max_length=20, choices=PROPERTY_TYPES, default='apartment', verbose_name='Tipo de Imóvel')
     transaction_type = models.CharField(max_length=10, choices=TRANSACTION_TYPES, default='sale', verbose_name='Finalidade')
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='available', verbose_name='Status')
@@ -246,7 +246,7 @@ class Property(models.Model):
     neighborhood = models.CharField(max_length=100, verbose_name='Bairro')
     city = models.CharField(max_length=100, default='São Luís', verbose_name='Cidade')
     state = models.CharField(max_length=2, default='MA', verbose_name='UF')
-    cep = models.CharField(max_length=9, blank=True, default='', verbose_name='CEP')
+    cep = models.CharField(max_length=9, blank=True, default='', db_default='', verbose_name='CEP')
     zip_code = models.CharField(max_length=20, blank=True, null=True, verbose_name='CEP')
 
     # Dimensões e Distribuição
@@ -265,10 +265,10 @@ class Property(models.Model):
     gym = models.BooleanField(default=False, verbose_name='Academia')
     elevator = models.BooleanField(default=False, verbose_name='Elevador')
     morning_sun = models.BooleanField(default=False, verbose_name='Sol da Manhã (Nascente)')
-    sun_position = models.CharField(max_length=20, choices=SUN_POSITION_CHOICES, blank=True, default='', verbose_name='Vista do Sol')
+    sun_position = models.CharField(max_length=20, choices=SUN_POSITION_CHOICES, blank=True, default='', db_default='', verbose_name='Vista do Sol')
     furnished = models.BooleanField(default=False, verbose_name='Mobiliado / Semi-mobiliado')
     extra_features = models.JSONField(default=list, blank=True, verbose_name='Diferenciais Extras')
-    external_features = models.JSONField(default=list, blank=True, verbose_name='Características Externas')
+    external_features = models.JSONField(default=list, db_default=[], blank=True, verbose_name='Características Externas')
 
     # Controle de Captação & Proprietário
     owner = models.ForeignKey(
@@ -279,7 +279,7 @@ class Property(models.Model):
         User, on_delete=models.SET_NULL, null=True, blank=True,
         related_name='captured_properties', verbose_name='Corretor Captador'
     )
-    share_with_team = models.BooleanField(default=False, verbose_name='Compartilhar com a equipe')
+    share_with_team = models.BooleanField(default=False, db_default=False, verbose_name='Compartilhar com a equipe')
     is_exclusive = models.BooleanField(default=False, verbose_name='Contrato de Exclusividade')
     exclusivity_start = models.DateField(blank=True, null=True, verbose_name='Início da Exclusividade')
     exclusivity_end = models.DateField(blank=True, null=True, verbose_name='Fim da Exclusividade')
@@ -452,9 +452,9 @@ class Property(models.Model):
             return True
         if hasattr(user, 'profile') and user.profile.is_manager:
             return True
-        if self.captured_by == user:
+        if self.captured_by_id is not None and self.captured_by_id == user.id:
             return True
-        return self.share_owner_contact
+        return False
 
     @property
     def cover_image(self):
@@ -493,11 +493,20 @@ class PropertyImage(models.Model):
             old_image_name = PropertyImage.objects.filter(pk=self.pk).values_list('image', flat=True).first()
             old_storage = self.image.storage
 
+        written_storage = None
+        written_name = None
         if should_process_image:
             normalized_name, processed_file = validate_and_process_property_image(self.image)
             self.image.save(normalized_name, processed_file, save=False)
+            written_storage = self.image.storage
+            written_name = self.image.name
 
-        super().save(*args, **kwargs)
+        try:
+            super().save(*args, **kwargs)
+        except Exception:
+            if should_process_image and written_storage and written_name:
+                _safe_delete_storage_file(written_storage, written_name)
+            raise
 
         if old_image_name and old_image_name != self.image.name:
             transaction.on_commit(lambda: _safe_delete_storage_file(old_storage, old_image_name))

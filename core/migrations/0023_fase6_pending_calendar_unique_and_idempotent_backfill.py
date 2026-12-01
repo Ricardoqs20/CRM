@@ -1,8 +1,20 @@
+import contextlib
 from collections import defaultdict
 
-from django.db import migrations, models
+from django.db import connections, migrations, models, transaction
 from django.db.models import F
 from django.utils import timezone
+
+
+def _get_real_db_alias(schema_editor) -> str | None:
+    """Retorna o alias real do banco se presente em django.db.connections; None para mocks."""
+    if schema_editor is None:
+        return None
+    conn = getattr(schema_editor, 'connection', None)
+    alias = getattr(conn, 'alias', None)
+    if isinstance(alias, str) and alias in connections:
+        return alias
+    return None
 
 
 def deduplicate_pending_calendar_deletions(apps, schema_editor):
@@ -12,47 +24,50 @@ def deduplicate_pending_calendar_deletions(apps, schema_editor):
     aplicação da UniqueConstraint parcial.
     """
     PendingCalendarDeletion = apps.get_model('core', 'PendingCalendarDeletion')
+    db_alias = _get_real_db_alias(schema_editor)
+    ctx = transaction.atomic(using=db_alias) if db_alias is not None else contextlib.nullcontext()
 
-    grouped = defaultdict(list)
-    pending_rows = (
-        PendingCalendarDeletion.objects
-        .filter(resolved=False)
-        .order_by('-updated_at', '-id')
-    )
-    for row in pending_rows:
-        key = (row.user_id, row.google_event_id, row.calendar_id)
-        grouped[key].append(row)
+    with ctx:
+        grouped = defaultdict(list)
+        pending_rows = (
+            PendingCalendarDeletion.objects
+            .filter(resolved=False)
+            .order_by('-updated_at', '-id')
+        )
+        for row in pending_rows:
+            key = (row.user_id, row.google_event_id, row.calendar_id)
+            grouped[key].append(row)
 
-    for rows in grouped.values():
-        if len(rows) <= 1:
-            continue
+        for rows in grouped.values():
+            if len(rows) <= 1:
+                continue
 
-        keeper = rows[0]
-        duplicates = rows[1:]
+            keeper = rows[0]
+            duplicates = rows[1:]
 
-        total_attempts = sum((item.attempts or 0) for item in rows)
-        keeper_visit_id = keeper.visit_id
-        if keeper_visit_id is None:
-            for item in duplicates:
-                if item.visit_id is not None:
-                    keeper_visit_id = item.visit_id
-                    break
+            total_attempts = sum((item.attempts or 0) for item in rows)
+            keeper_visit_id = keeper.visit_id
+            if keeper_visit_id is None:
+                for item in duplicates:
+                    if item.visit_id is not None:
+                        keeper_visit_id = item.visit_id
+                        break
 
-        keeper_last_error = keeper.last_error or ''
-        if not keeper_last_error:
-            for item in duplicates:
-                if item.last_error:
-                    keeper_last_error = item.last_error
-                    break
+            keeper_last_error = keeper.last_error or ''
+            if not keeper_last_error:
+                for item in duplicates:
+                    if item.last_error:
+                        keeper_last_error = item.last_error
+                        break
 
-        keeper.attempts = total_attempts
-        keeper.visit_id = keeper_visit_id
-        keeper.last_error = keeper_last_error
-        keeper.save(update_fields=['attempts', 'visit', 'last_error'])
+            keeper.attempts = total_attempts
+            keeper.visit_id = keeper_visit_id
+            keeper.last_error = keeper_last_error
+            keeper.save(update_fields=['attempts', 'visit', 'last_error'])
 
-        PendingCalendarDeletion.objects.filter(
-            pk__in=[item.pk for item in duplicates]
-        ).delete()
+            PendingCalendarDeletion.objects.filter(
+                pk__in=[item.pk for item in duplicates]
+            ).delete()
 
 
 def _append_key_note(visit, note_text: str) -> None:
@@ -69,69 +84,156 @@ def ensure_webhook_default_and_reconcile_custody(apps, schema_editor):
     - Reconcilia PropertyKeyCustody / PropertyVisit preservando a visita oficial da custódia.
     """
     WebhookDelivery = apps.get_model('core', 'WebhookDelivery')
-    if schema_editor is not None and getattr(schema_editor.connection, 'vendor', '') == 'postgresql':
-        table = schema_editor.quote_name(WebhookDelivery._meta.db_table)
-        col = schema_editor.quote_name('status')
-        with schema_editor.connection.cursor() as cursor:
-            cursor.execute(f"ALTER TABLE {table} ALTER COLUMN {col} SET DEFAULT 'processed'")
-            cursor.execute(f"ALTER TABLE {table} ALTER COLUMN {col} SET NOT NULL")
-
-    WebhookDelivery.objects.filter(
-        lead_id__isnull=False,
-        lead_id_snapshot__isnull=True,
-    ).update(
-        lead_id_snapshot=F('lead_id'),
-        status='processed',
-    )
-    WebhookDelivery.objects.exclude(status='processed').update(status='processed')
-
     PropertyVisit = apps.get_model('core', 'PropertyVisit')
     PropertyKeyCustody = apps.get_model('core', 'PropertyKeyCustody')
+    PropertyKeyMovement = apps.get_model('core', 'PropertyKeyMovement')
     now = timezone.now()
 
-    for custody in PropertyKeyCustody.objects.filter(status='with_agent', current_visit_id__isnull=False):
-        visit = PropertyVisit.objects.filter(pk=custody.current_visit_id).first()
-        if visit is not None and visit.key_status == 'returned':
-            visit.key_status = 'with_agent'
-            visit.key_returned_at = None
-            visit.key_withdrawn_at = (
-                visit.key_withdrawn_at
-                or custody.withdrawn_at
-                or visit.scheduled_date
-                or now
-            )
-            visit.save(update_fields=['key_status', 'key_returned_at', 'key_withdrawn_at'])
-
-        other_active_visits = (
-            PropertyVisit.objects
-            .filter(visit_property_id=custody.property_id, key_status='with_agent')
-            .exclude(pk=custody.current_visit_id)
-        )
-        for other_visit in other_active_visits:
-            other_visit.key_status = 'returned'
-            other_visit.key_returned_at = other_visit.key_returned_at or now
-            _append_key_note(
-                other_visit,
-                '[Reconciliação automática 0023] Custódia ativa vinculada à visita oficial do imóvel.',
-            )
-            other_visit.save(update_fields=['key_status', 'key_returned_at', 'key_notes'])
-
-    for custody in PropertyKeyCustody.objects.exclude(status='with_agent'):
-        stale_visits = PropertyVisit.objects.filter(
-            visit_property_id=custody.property_id,
-            key_status='with_agent',
-        )
-        for stale_visit in stale_visits:
+    def _mark_visits_returned(property_id, returned_at, note_text: str, *, exclude_visit_id=None) -> None:
+        qs = PropertyVisit.objects.filter(visit_property_id=property_id, key_status='with_agent')
+        if exclude_visit_id is not None:
+            qs = qs.exclude(pk=exclude_visit_id)
+        for stale_visit in qs:
             stale_visit.key_status = 'returned'
-            stale_visit.key_returned_at = stale_visit.key_returned_at or custody.updated_at or now
-            _append_key_note(
-                stale_visit,
+            stale_visit.key_returned_at = stale_visit.key_returned_at or returned_at
+            _append_key_note(stale_visit, note_text)
+            stale_visit.save(update_fields=['key_status', 'key_returned_at', 'key_notes'])
+
+    db_alias = _get_real_db_alias(schema_editor)
+    ctx = transaction.atomic(using=db_alias) if db_alias is not None else contextlib.nullcontext()
+
+    with ctx:
+        if schema_editor is not None and getattr(schema_editor.connection, 'vendor', '') == 'postgresql':
+            table = schema_editor.quote_name(WebhookDelivery._meta.db_table)
+            col = schema_editor.quote_name('status')
+            with schema_editor.connection.cursor() as cursor:
+                cursor.execute(f"ALTER TABLE {table} ALTER COLUMN {col} SET DEFAULT 'processed'")
+                cursor.execute(f"ALTER TABLE {table} ALTER COLUMN {col} SET NOT NULL")
+
+        WebhookDelivery.objects.filter(
+            lead_id__isnull=False,
+            lead_id_snapshot__isnull=True,
+        ).update(
+            lead_id_snapshot=F('lead_id'),
+            status='processed',
+        )
+        WebhookDelivery.objects.exclude(status='processed').update(status='processed')
+
+        for custody in PropertyKeyCustody.objects.filter(status='with_agent'):
+            last_mov = (
+                PropertyKeyMovement.objects
+                .filter(custody_id=custody.pk)
+                .order_by('-created_at', '-id')
+                .first()
+            )
+            returned_after_withdraw = bool(
+                custody.returned_at
+                and (not custody.withdrawn_at or custody.returned_at >= custody.withdrawn_at)
+            )
+            if (last_mov and last_mov.action == 'return') or returned_after_withdraw:
+                resolved_returned_at = custody.returned_at or (last_mov.created_at if last_mov else now)
+                custody.status = 'available'
+                custody.current_holder_id = None
+                custody.current_visit_id = None
+                custody.returned_at = resolved_returned_at
+                custody.save(update_fields=['status', 'current_holder', 'current_visit', 'returned_at'])
+                _mark_visits_returned(
+                    custody.property_id,
+                    resolved_returned_at,
+                    '[Reconciliação automática 0023] Custódia já devolvida segundo histórico de chaves.',
+                )
+                continue
+
+            if custody.current_visit_id is None:
+                candidate_visits = list(
+                    PropertyVisit.objects
+                    .filter(visit_property_id=custody.property_id, key_status='with_agent')
+                    .order_by(F('key_withdrawn_at').desc(nulls_last=True), '-scheduled_date', '-id')
+                )
+                chosen = None
+                if custody.current_holder_id is not None:
+                    for candidate in candidate_visits:
+                        if candidate.agent_id != custody.current_holder_id:
+                            continue
+                        last_candidate_mov = (
+                            PropertyKeyMovement.objects
+                            .filter(visit_id=candidate.id)
+                            .order_by('-created_at', '-id')
+                            .first()
+                        )
+                        if last_candidate_mov and last_candidate_mov.action == 'return':
+                            continue
+                        chosen = candidate
+                        break
+
+                if chosen is not None:
+                    custody.current_visit_id = chosen.id
+                    custody.save(update_fields=['current_visit'])
+                    _mark_visits_returned(
+                        custody.property_id,
+                        now,
+                        '[Reconciliação automática 0023] Custódia ativa vinculada à visita oficial do imóvel.',
+                        exclude_visit_id=chosen.id,
+                    )
+                else:
+                    _mark_visits_returned(
+                        custody.property_id,
+                        now,
+                        '[Reconciliação automática 0023] Visita divergente ou já devolvida para custódia sem visita vinculada.',
+                    )
+                continue
+
+            visit = PropertyVisit.objects.filter(pk=custody.current_visit_id).first()
+            if visit is not None:
+                last_visit_mov = (
+                    PropertyKeyMovement.objects
+                    .filter(visit_id=visit.id)
+                    .order_by('-created_at', '-id')
+                    .first()
+                )
+                if last_visit_mov and last_visit_mov.action == 'return':
+                    resolved_returned_at = custody.returned_at or last_visit_mov.created_at or now
+                    custody.status = 'available'
+                    custody.current_holder_id = None
+                    custody.current_visit_id = None
+                    custody.returned_at = resolved_returned_at
+                    custody.save(update_fields=['status', 'current_holder', 'current_visit', 'returned_at'])
+                    _mark_visits_returned(
+                        custody.property_id,
+                        resolved_returned_at,
+                        '[Reconciliação automática 0023] Visita oficial já possui devolução registrada no histórico de chaves.',
+                    )
+                    continue
+
+                if visit.key_status == 'returned':
+                    visit.key_status = 'with_agent'
+                    visit.key_returned_at = None
+                    visit.key_withdrawn_at = (
+                        visit.key_withdrawn_at
+                        or custody.withdrawn_at
+                        or visit.scheduled_date
+                        or now
+                    )
+                    visit.save(update_fields=['key_status', 'key_returned_at', 'key_withdrawn_at'])
+
+            _mark_visits_returned(
+                custody.property_id,
+                now,
+                '[Reconciliação automática 0023] Custódia ativa vinculada à visita oficial do imóvel.',
+                exclude_visit_id=custody.current_visit_id,
+            )
+
+        for custody in PropertyKeyCustody.objects.exclude(status='with_agent'):
+            _mark_visits_returned(
+                custody.property_id,
+                custody.returned_at or custody.updated_at or now,
                 '[Reconciliação automática 0023] Custódia já registrada em estado posterior no imóvel.',
             )
-            stale_visit.save(update_fields=['key_status', 'key_returned_at', 'key_notes'])
 
 
 class Migration(migrations.Migration):
+
+    atomic = False
 
     dependencies = [
         ('core', '0022_fase4b_pending_calendar_and_webhook_terminal'),

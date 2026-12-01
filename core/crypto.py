@@ -255,12 +255,43 @@ def reencrypt_value(raw_val) -> tuple[str | None, bool]:
     return new_cipher, True
 
 
+def normalize_document_chars(val) -> str:
+    """Normaliza caracteres de CPF/CNPJ preservando apenas dígitos e letras maiúsculas A-Z."""
+    return re.sub(r'[^0-9A-Z]', '', str(val or '').upper())
+
+
+def is_valid_cpf_format(clean: str) -> bool:
+    """Valida formato limpo de CPF (11 dígitos numéricos)."""
+    return bool(re.fullmatch(r'[0-9]{11}', clean or ''))
+
+
+def is_valid_cnpj_alphanumeric(clean: str) -> bool:
+    """
+    Valida CNPJ numérico ou alfanumérico (RFB jul/2026) aplicando a regra
+    oficial módulo-11 com valor ASCII (ord(ch) - 48) nos 12 primeiros caracteres.
+    """
+    if not re.fullmatch(r'[0-9A-Z]{12}[0-9]{2}', clean or '') or clean == '0' * 14:
+        return False
+
+    weights_dv1 = (5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2)
+    total1 = sum((ord(ch) - 48) * weight for ch, weight in zip(clean[:12], weights_dv1))
+    rem1 = total1 % 11
+    dv1 = 0 if rem1 < 2 else 11 - rem1
+
+    weights_dv2 = (6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2)
+    total2 = sum((ord(ch) - 48) * weight for ch, weight in zip(clean[:12] + str(dv1), weights_dv2))
+    rem2 = total2 % 11
+    dv2 = 0 if rem2 < 2 else 11 - rem2
+
+    return int(clean[12]) == dv1 and int(clean[13]) == dv2
+
+
 def mask_document(val) -> str:
     """
-    Mascara CPF/CNPJ ou documento pessoal para exibição segura em tela (LGPD).
+    Mascara CPF/CNPJ (numérico ou alfanumérico) ou documento pessoal para exibição segura em tela (LGPD).
     Exemplos:
       - CPF (11 dígitos): ***.456.789-**
-      - CNPJ (14 dígitos): **.345.678/0001-**
+      - CNPJ (14 caracteres): **.345.678/0001-**
     """
     plain = decrypt_value(val)
     if not plain:
@@ -269,11 +300,11 @@ def mask_document(val) -> str:
     if not plain_str:
         return ''
 
-    digits = re.sub(r'\D', '', plain_str)
-    if len(digits) == 11:
-        return f'***.{digits[3:6]}.{digits[6:9]}-**'
-    if len(digits) == 14:
-        return f'**.{digits[2:5]}.{digits[5:8]}/{digits[8:12]}-**'
+    clean = normalize_document_chars(plain_str)
+    if re.fullmatch(r'[0-9]{11}', clean):
+        return f'***.{clean[3:6]}.{clean[6:9]}-**'
+    if re.fullmatch(r'[0-9A-Z]{12}[0-9]{2}', clean):
+        return f'**.{clean[2:5]}.{clean[5:8]}/{clean[8:12]}-**'
 
     if len(plain_str) <= 4:
         return '*' * len(plain_str)
@@ -308,14 +339,14 @@ def _get_blind_index_key() -> str:
 
 
 def compute_blind_index(val) -> str:
-    """Calcula blind index determinístico (HMAC-SHA256) sobre dígitos de CPF/CNPJ."""
-    digits = re.sub(r'\D', '', str(val or ''))
-    if not digits:
+    """Calcula blind index determinístico (HMAC-SHA256) sobre caracteres normalizados de CPF/CNPJ."""
+    clean = normalize_document_chars(val)
+    if not clean:
         return ''
     key_material = _get_blind_index_key()
     return hmac.new(
         key_material.encode('utf-8'),
-        b'imobicrm-doc-bidx-v1:' + digits.encode('utf-8'),
+        b'imobicrm-doc-bidx-v1:' + clean.encode('utf-8'),
         hashlib.sha256,
     ).hexdigest()
 

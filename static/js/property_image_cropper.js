@@ -6,6 +6,8 @@
     const EXPORT_MAX_WIDTH = 1600;
     const EXPORT_MIN_WIDTH = 640;
     const EXPORT_QUALITY = 0.88;
+    const MAX_IMAGE_FILE_SIZE = 10 * 1024 * 1024;
+    const ALLOWED_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 
     function initPropertyImageCropper() {
         const form = document.getElementById('property-form');
@@ -29,6 +31,10 @@
         /** @type {Array<{id: string, file: File, objectUrl: string, width: number, height: number, needsCrop: boolean, cropped: boolean}>} */
         let queuedItems = [];
         let idCounter = 0;
+        let canSyncInputFiles = true;
+        let queueModified = false;
+        let lastValidationWarning = '';
+        let isSubmittingFallback = false;
 
         // Estado do modal de recorte
         let activeItemId = null;
@@ -49,7 +55,10 @@
         }
 
         function syncInputFiles() {
-            if (typeof DataTransfer === 'undefined') return;
+            if (typeof DataTransfer === 'undefined') {
+                canSyncInputFiles = false;
+                return false;
+            }
             try {
                 const dt = new DataTransfer();
                 queuedItems.forEach(function (item) {
@@ -58,25 +67,42 @@
                     }
                 });
                 input.files = dt.files;
+                canSyncInputFiles = true;
+                return true;
             } catch (err) {
                 // Fallback silencioso caso o navegador bloqueie escrita programática em input.files
+                canSyncInputFiles = false;
+                return false;
             }
         }
 
         function updateStatusText() {
+            let statusText = '';
             if (queuedItems.length === 0) {
-                statusEl.textContent = 'Nenhuma imagem selecionada';
-                return;
+                statusText = 'Nenhuma imagem selecionada';
+            } else {
+                const pendingAdjust = queuedItems.filter(function (item) {
+                    return item.needsCrop && !item.cropped;
+                }).length;
+                const baseText = queuedItems.length === 1
+                    ? '1 imagem selecionada'
+                    : queuedItems.length + ' imagens selecionadas';
+                statusText = pendingAdjust > 0
+                    ? baseText + ' (' + pendingAdjust + ' fora de 16:9)'
+                    : baseText;
             }
-            const pendingAdjust = queuedItems.filter(function (item) {
-                return item.needsCrop && !item.cropped;
-            }).length;
-            const baseText = queuedItems.length === 1
-                ? '1 imagem selecionada'
-                : queuedItems.length + ' imagens selecionadas';
-            statusEl.textContent = pendingAdjust > 0
-                ? baseText + ' (' + pendingAdjust + ' fora de 16:9)'
-                : baseText;
+
+            if (lastValidationWarning) {
+                statusEl.textContent = queuedItems.length > 0
+                    ? statusText + ' — ' + lastValidationWarning
+                    : lastValidationWarning;
+                statusEl.classList.add('text-amber-700');
+                statusEl.classList.remove('text-slate-500');
+            } else {
+                statusEl.textContent = statusText;
+                statusEl.classList.remove('text-amber-700');
+                statusEl.classList.add('text-slate-500');
+            }
         }
 
         function checkNeedsCrop(width, height) {
@@ -179,20 +205,59 @@
             if (activeItemId === itemId) {
                 closeCropModal();
             }
+            queueModified = true;
+            lastValidationWarning = '';
             syncInputFiles();
             renderPreview();
         }
 
         function enqueueFiles(fileList) {
-            const files = Array.from(fileList || []).filter(function (file) {
-                return file && file.type && file.type.startsWith('image/');
+            const rawFiles = Array.from(fileList || []);
+            const hadPreviousItems = queuedItems.length > 0;
+            let rejectedByType = 0;
+            let rejectedBySize = 0;
+
+            const validFiles = rawFiles.filter(function (file) {
+                if (!file) return false;
+                if (!ALLOWED_MIME_TYPES.includes(file.type)) {
+                    rejectedByType += 1;
+                    return false;
+                }
+                if (!(file.size > 0 && file.size <= MAX_IMAGE_FILE_SIZE)) {
+                    rejectedBySize += 1;
+                    return false;
+                }
+                return true;
             });
-            if (files.length === 0) {
+
+            if (rejectedByType > 0 || rejectedBySize > 0) {
+                queueModified = true;
+                if (rejectedByType > 0 && rejectedBySize > 0) {
+                    lastValidationWarning = 'Alguns arquivos foram rejeitados: envie apenas JPEG, PNG ou WEBP de até 10 MB.';
+                } else if (rejectedBySize > 0) {
+                    lastValidationWarning = rejectedBySize === 1
+                        ? 'Arquivo rejeitado: a imagem deve ter entre 1 byte e 10 MB.'
+                        : rejectedBySize + ' arquivos rejeitados: cada imagem deve ter entre 1 byte e 10 MB.';
+                } else {
+                    lastValidationWarning = rejectedByType === 1
+                        ? 'Formato inválido: envie apenas imagens JPEG, PNG ou WEBP.'
+                        : rejectedByType + ' arquivos rejeitados: envie apenas imagens JPEG, PNG ou WEBP.';
+                }
+            } else {
+                lastValidationWarning = '';
+            }
+
+            if (validFiles.length === 0) {
                 syncInputFiles();
+                renderPreview();
                 return;
             }
 
-            files.forEach(function (file) {
+            if (hadPreviousItems) {
+                queueModified = true;
+            }
+
+            validFiles.forEach(function (file) {
                 const objectUrl = URL.createObjectURL(file);
                 const item = {
                     id: 'prop-img-' + (++idCounter),
@@ -411,6 +476,8 @@
                     URL.revokeObjectURL(oldUrl);
                 }
 
+                queueModified = true;
+                lastValidationWarning = '';
                 syncInputFiles();
                 renderPreview();
                 closeCropModal();
@@ -422,8 +489,48 @@
             enqueueFiles(input.files);
         });
 
-        form.addEventListener('submit', function () {
+        form.addEventListener('submit', async function (event) {
+            if (isSubmittingFallback) return;
+
             syncInputFiles();
+
+            if (!canSyncInputFiles && (queueModified || queuedItems.length > 0) && !event.defaultPrevented) {
+                event.preventDefault();
+                isSubmittingFallback = true;
+                const previousDisabled = input.disabled;
+                input.disabled = true;
+
+                try {
+                    const fd = new FormData(form);
+                    const fieldName = input.name || 'images';
+                    queuedItems.forEach(function (item) {
+                        if (item && item.file) {
+                            fd.append(fieldName, item.file, item.file.name);
+                        }
+                    });
+
+                    const resp = await fetch(form.action || window.location.href, {
+                        method: (form.method || 'POST').toUpperCase(),
+                        body: fd,
+                        credentials: 'same-origin',
+                    });
+
+                    if (resp.redirected && resp.url) {
+                        window.location.href = resp.url;
+                        return;
+                    }
+
+                    const html = await resp.text();
+                    document.open();
+                    document.write(html);
+                    document.close();
+                } catch (err) {
+                    input.disabled = previousDisabled;
+                    isSubmittingFallback = false;
+                    lastValidationWarning = 'Erro ao enviar imagens. Tente novamente.';
+                    updateStatusText();
+                }
+            }
         });
 
         // Eventos do modal de recorte (arrastar + zoom + botões)

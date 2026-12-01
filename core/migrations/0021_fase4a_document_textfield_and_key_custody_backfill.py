@@ -112,6 +112,19 @@ def _backfill_legacy_key_custody(apps) -> None:
     existing_custody_by_prop = {
         c.property_id: c for c in PropertyKeyCustody.objects.all()
     }
+    latest_action_by_visit: dict[int, str] = {}
+    for mov_visit_id, mov_action in (
+        PropertyKeyMovement.objects
+        .filter(visit_id__isnull=False)
+        .order_by('visit_id', '-created_at', '-id')
+        .values_list('visit_id', 'action')
+    ):
+        if mov_visit_id not in latest_action_by_visit:
+            latest_action_by_visit[mov_visit_id] = mov_action
+
+    def _visit_has_recorded_return(visit_id: int) -> bool:
+        return latest_action_by_visit.get(visit_id) == 'return'
+
     now = timezone.now()
     handled_properties: set[int] = set()
 
@@ -151,22 +164,37 @@ def _backfill_legacy_key_custody(apps) -> None:
                     )
                     continue
 
-                if visit.visit_property_id not in handled_properties:
+                if (
+                    visit.visit_property_id not in handled_properties
+                    and existing.current_holder_id is not None
+                    and visit.agent_id == existing.current_holder_id
+                    and not _visit_has_recorded_return(visit.id)
+                ):
                     handled_properties.add(visit.visit_property_id)
                     existing.current_visit_id = visit.id
                     existing.save(update_fields=['current_visit'])
                 else:
-                    _reconcile_stale_visit(
-                        visit,
-                        '[Reconciliação automática 0021] Custódia ativa consolidada na visita mais recente.',
-                        now,
-                    )
+                    if _visit_has_recorded_return(visit.id):
+                        note = '[Reconciliação automática 0021] Visita já possui devolução registrada no histórico de chaves.'
+                    elif existing.current_holder_id is None or visit.agent_id != existing.current_holder_id:
+                        note = '[Reconciliação automática 0021] Visita de corretor divergente da custódia ativa atual.'
+                    else:
+                        note = '[Reconciliação automática 0021] Custódia ativa consolidada na visita mais recente.'
+                    _reconcile_stale_visit(visit, note, now)
             else:
                 _reconcile_stale_visit(
                     visit,
                     '[Reconciliação automática 0021] Custódia já registrada em estado posterior no imóvel.',
                     existing.updated_at or now,
                 )
+            continue
+
+        if _visit_has_recorded_return(visit.id):
+            _reconcile_stale_visit(
+                visit,
+                '[Reconciliação automática 0021] Visita já possui devolução registrada no histórico de chaves.',
+                now,
+            )
             continue
 
         if visit.visit_property_id in handled_properties:

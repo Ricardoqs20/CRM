@@ -72,6 +72,7 @@ class PropertyImageSerializer(serializers.ModelSerializer):
 
 
 class PropertySerializer(serializers.ModelSerializer):
+    code = serializers.CharField(required=False, allow_blank=True, max_length=50, validators=[])
     images = PropertyImageSerializer(many=True, read_only=True)
     property_type_display = serializers.CharField(source='get_property_type_display', read_only=True)
     transaction_type_display = serializers.CharField(source='get_transaction_type_display', read_only=True)

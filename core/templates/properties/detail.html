@@ -315,7 +315,7 @@
                         <span class="font-bold text-slate-800 text-sm">{{ property.owner.name|default:"Não informado" }}</span>
                     </div>
 
-                    {% if property.owner.phone %}
+                    {% if can_view_owner and property.owner.phone %}
                     <div class="flex items-center justify-between pb-2 border-b border-slate-200">
                         <span class="text-slate-500 font-medium">Telefone / WhatsApp:</span>
                         <a href="https://wa.me/55{{ property.owner.phone|cut:' '|cut:'-'|cut:'('|cut:')' }}" target="_blank" 

@@ -44,7 +44,7 @@
           {% if contact and contact.document or contact and contact.cpf %}
           <input type="hidden" name="document_masked_present" value="1">
           <input id="contact-document" type="text" name="document" value="{{ contact.masked_document }}"
-                 inputmode="numeric" maxlength="18" autocomplete="off"
+                 inputmode="text" autocapitalize="characters" maxlength="18" autocomplete="off"
                  class="w-full px-3 py-2 text-sm border border-slate-300 rounded-md outline-none tabular-nums"
                  placeholder="000.000.000-00 ou 00.000.000/0000-00">
           <label for="contact-clear-document" class="inline-flex items-center gap-1.5 mt-1.5 text-[11px] text-slate-500 cursor-pointer">
@@ -53,7 +53,7 @@
           </label>
           {% else %}
           <input id="contact-document" type="text" name="document" value=""
-                 inputmode="numeric" maxlength="18" autocomplete="off"
+                 inputmode="text" autocapitalize="characters" maxlength="18" autocomplete="off"
                  class="w-full px-3 py-2 text-sm border border-slate-300 rounded-md outline-none tabular-nums"
                  placeholder="000.000.000-00 ou 00.000.000/0000-00">
           {% endif %}
@@ -150,18 +150,19 @@
 <script>
   (function () {
     function formatCpfCnpj(raw) {
-      const digits = String(raw || '').replace(/\D/g, '').slice(0, 14);
-      if (!digits) return '';
-      if (digits.length <= 11) {
-        if (digits.length <= 3) return digits;
-        if (digits.length <= 6) return digits.slice(0, 3) + '.' + digits.slice(3);
-        if (digits.length <= 9) return digits.slice(0, 3) + '.' + digits.slice(3, 6) + '.' + digits.slice(6);
-        return digits.slice(0, 3) + '.' + digits.slice(3, 6) + '.' + digits.slice(6, 9) + '-' + digits.slice(9);
+      const clean = String(raw || '').toUpperCase().replace(/[^0-9A-Z]/g, '').slice(0, 14);
+      if (!clean) return '';
+      if (/^[0-9]+$/.test(clean) && clean.length <= 11) {
+        if (clean.length <= 3) return clean;
+        if (clean.length <= 6) return clean.slice(0, 3) + '.' + clean.slice(3);
+        if (clean.length <= 9) return clean.slice(0, 3) + '.' + clean.slice(3, 6) + '.' + clean.slice(6);
+        return clean.slice(0, 3) + '.' + clean.slice(3, 6) + '.' + clean.slice(6, 9) + '-' + clean.slice(9);
       }
-      if (digits.length <= 12) {
-        return digits.slice(0, 2) + '.' + digits.slice(2, 5) + '.' + digits.slice(5, 8) + '/' + digits.slice(8);
-      }
-      return digits.slice(0, 2) + '.' + digits.slice(2, 5) + '.' + digits.slice(5, 8) + '/' + digits.slice(8, 12) + '-' + digits.slice(12);
+      if (clean.length <= 2) return clean;
+      if (clean.length <= 5) return clean.slice(0, 2) + '.' + clean.slice(2);
+      if (clean.length <= 8) return clean.slice(0, 2) + '.' + clean.slice(2, 5) + '.' + clean.slice(5);
+      if (clean.length <= 12) return clean.slice(0, 2) + '.' + clean.slice(2, 5) + '.' + clean.slice(5, 8) + '/' + clean.slice(8);
+      return clean.slice(0, 2) + '.' + clean.slice(2, 5) + '.' + clean.slice(5, 8) + '/' + clean.slice(8, 12) + '-' + clean.slice(12);
     }
 
     const docInput = document.getElementById('contact-document');
@@ -173,7 +174,7 @@
 
     docInput.addEventListener('keydown', function (e) {
       if (hadMaskedValue && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (/^\d$/.test(e.key)) {
+        if (/^[0-9A-Za-z]$/.test(e.key)) {
           docInput.value = '';
           hadMaskedValue = false;
         }
@@ -185,7 +186,7 @@
         clearCheckbox.checked = false;
       }
       if (docInput.value.includes('*')) {
-        if (hadMaskedValue && e.inputType === 'insertText' && e.data && /\d/.test(e.data)) {
+        if (hadMaskedValue && e.inputType === 'insertText' && e.data && /[0-9A-Za-z]/.test(e.data)) {
           hadMaskedValue = false;
           docInput.value = formatCpfCnpj(e.data);
           return;
