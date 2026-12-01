@@ -28,7 +28,7 @@ def brl_filter(value):
 @register.filter(name='brl_int')
 def brl_int_filter(value):
     """Formata valor monetário inteiro com pontos de milhar (ex: 500000.00 -> 500.000)."""
-    dec = parse_brl_decimal(value, default=Decimal('0.00'))
+    dec = parse_brl_decimal(value, default=Decimal('0.00'), strict=False, allow_negative=True)
     int_val = int(dec.quantize(Decimal('1')))
     return f"{int_val:,}".replace(',', '.')
 
@@ -38,7 +38,7 @@ def brl_input_filter(value):
     """Formata valor para inputs com máscara data-money-input (retorna vazio se <= 0 ou None/'')."""
     if value in (None, ''):
         return ''
-    dec = parse_brl_decimal(value, default=Decimal('0.00'))
+    dec = parse_brl_decimal(value, default=Decimal('0.00'), strict=False, allow_negative=True)
     if dec <= 0:
         return ''
     return format_brl(dec, force_cents=False)

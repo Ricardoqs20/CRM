@@ -61,6 +61,7 @@
             <div class="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
                 <!-- Botão de Vincular / Desvincular via HTMX -->
                 <button hx-post="{% url 'lead_toggle_property_link' lead.id item.property.id %}" 
+                        hx-vals='{"action": "{% if item.is_linked %}unlink{% else %}link{% endif %}"}'
                         hx-target="#lead-matches-container" 
                         hx-swap="outerHTML" 
                         class="text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border transition flex items-center gap-1

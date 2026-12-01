@@ -796,15 +796,16 @@ class IntegrationsTestCase(TestCase):
         self.assertIsNotNone(lead.agent)
 
     def test_portal_xml_feed_structure_and_blindness(self):
-        """O feed XML deve gerar XML válido de imóveis disponíveis e omitir dados do proprietário/comissão"""
+        """O feed XML deve gerar XML VRSync válido de imóveis disponíveis e omitir dados do proprietário/comissão"""
         response = self.client.get(reverse('portal_xml_feed'))
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response['Content-Type'], 'application/xml; charset=utf-8')
 
         content = response.content.decode('utf-8')
-        self.assertIn('<CodigoImovel>INT001</CodigoImovel>', content)
-        self.assertIn('<Bairro><![CDATA[Renascença]]></Bairro>', content)
-        self.assertIn('<PrecoVenda>750000.00</PrecoVenda>', content)
+        self.assertIn('<ListingDataFeed xmlns="http://www.vivareal.com/schemas/1.0/VRSync"', content)
+        self.assertIn('<ListingID>INT001</ListingID>', content)
+        self.assertIn('<Neighborhood><![CDATA[Renascença]]></Neighborhood>', content)
+        self.assertIn('<ListPrice currency="BRL">750000</ListPrice>', content)
 
         # BLINDAGEM DE PRIVACIDADE:
         self.assertNotIn('Seu Antenor', content)
@@ -1019,12 +1020,12 @@ class PortalImporterAndEmptyFeedTestCase(TestCase):
         self.assertContains(res_html, 'Cadastrar Imóvel')
         self.assertNotContains(res_html, 'Visualizar XML bruto')
 
-        # Com ?format=xml ou ?raw=1, retorna XML válido vazio
+        # Com ?format=xml ou ?raw=1, retorna XML VRSync válido vazio
         res_xml = self.client.get(reverse('portal_xml_feed') + '?format=xml', HTTP_ACCEPT='text/html')
         self.assertEqual(res_xml.status_code, 200)
         self.assertEqual(res_xml['Content-Type'], 'application/xml; charset=utf-8')
-        self.assertIn('<Carga', res_xml.content.decode('utf-8'))
-        self.assertIn('<Imoveis>', res_xml.content.decode('utf-8'))
+        self.assertIn('<ListingDataFeed', res_xml.content.decode('utf-8'))
+        self.assertIn('<Listings>', res_xml.content.decode('utf-8'))
 
         # Acesso programático sem Accept: text/html também recebe XML válido
         res_bot = self.client.get(reverse('portal_xml_feed'))
@@ -1056,23 +1057,23 @@ class PortalImporterAndEmptyFeedTestCase(TestCase):
         self.assertContains(res_html, '/integrations/feed-portais.xml')
         self.assertContains(res_html, prop.code)
         self.assertContains(res_html, prop.title)
-        self.assertNotContains(res_html, '<Carga')
+        self.assertNotContains(res_html, '<ListingDataFeed')
         self.assertNotContains(res_html, 'Visualizar XML bruto')
 
-        # Com ?format=xml ou ?raw=1 mesmo em navegador retorna XML válido
+        # Com ?format=xml ou ?raw=1 mesmo em navegador retorna XML VRSync válido
         for qs in ('?format=xml', '?raw=1'):
             res_xml = self.client.get(reverse('portal_xml_feed') + qs, HTTP_ACCEPT='text/html')
             self.assertEqual(res_xml.status_code, 200)
             self.assertEqual(res_xml['Content-Type'], 'application/xml; charset=utf-8')
             xml_body = res_xml.content.decode('utf-8')
-            self.assertIn('<Carga', xml_body)
+            self.assertIn('<ListingDataFeed', xml_body)
             self.assertIn('FEED01', xml_body)
 
-        # Acesso sem Accept text/html (portais ZAP/VivaReal/OLX) retorna XML válido
+        # Acesso sem Accept text/html (portais ZAP/VivaReal/OLX) retorna XML VRSync válido
         res_portal = self.client.get(reverse('portal_xml_feed'))
         self.assertEqual(res_portal.status_code, 200)
         self.assertEqual(res_portal['Content-Type'], 'application/xml; charset=utf-8')
-        self.assertIn('<Carga', res_portal.content.decode('utf-8'))
+        self.assertIn('<ListingDataFeed', res_portal.content.decode('utf-8'))
 
 
 class NavigationRoleVisibilityTestCase(TestCase):

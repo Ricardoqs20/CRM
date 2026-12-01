@@ -49,14 +49,15 @@ class CalendarSyncTests(TestCase):
         mock_events.insert.return_value = mock_insert
         mock_insert.execute.return_value = {'id': 'google_evt_12345'}
 
-        # Criar visita dispara o post_save signal
-        visit = PropertyVisit.objects.create(
-            lead=self.lead,
-            visit_property=self.property_obj,
-            agent=self.user,
-            scheduled_date=timezone.now() + timedelta(days=1),
-            status='confirmed'
-        )
+        # Criar visita dispara o post_save signal no commit
+        with self.captureOnCommitCallbacks(execute=True):
+            visit = PropertyVisit.objects.create(
+                lead=self.lead,
+                visit_property=self.property_obj,
+                agent=self.user,
+                scheduled_date=timezone.now() + timedelta(days=1),
+                status='confirmed'
+            )
 
         # Recarrega visita do banco e confirma id do evento
         visit.refresh_from_db()
@@ -82,8 +83,9 @@ class CalendarSyncTests(TestCase):
             google_event_id='google_evt_existing'
         )
 
-        visit.meeting_point = 'Portaria Torre B'
-        visit.save()
+        with self.captureOnCommitCallbacks(execute=True):
+            visit.meeting_point = 'Portaria Torre B'
+            visit.save()
 
         mock_events.patch.assert_called()
 
@@ -106,7 +108,8 @@ class CalendarSyncTests(TestCase):
             google_event_id='evt_to_delete_999'
         )
 
-        visit.delete()
+        with self.captureOnCommitCallbacks(execute=True):
+            visit.delete()
         mock_events.delete.assert_called_with(calendarId='primary', eventId='evt_to_delete_999')
 
     @patch('core.calendar_sync.get_calendar_service_for_user')

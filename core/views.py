@@ -1,6 +1,6 @@
+import hashlib
 import hmac
 import json
-import random
 import re
 import secrets
 import urllib.parse
@@ -17,10 +17,11 @@ from django.contrib.auth.decorators import login_required
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.paginator import Paginator
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Avg, Case, Count, Prefetch, Q, Sum, When
 from django.db.models.functions import Coalesce
 from django.http import (
+    FileResponse,
     Http404,
     HttpResponse,
     HttpResponseForbidden,
@@ -31,6 +32,7 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_POST
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError as DRFValidationError
@@ -41,15 +43,20 @@ from .models import (
     CalendarIntegration,
     ClientPreference,
     InteractionLog,
+    KeyCustodyConflictError,
     Person,
     Pipeline,
     Property,
     PropertyImage,
+    PropertyKeyCustody,
     PropertyLead,
     PropertyVisit,
     Stage,
     UserProfile,
+    WebhookDelivery,
     WhatsAppTemplate,
+    return_property_key,
+    withdraw_property_key,
 )
 from .security import (
     anonymize_person_lgpd,
@@ -219,8 +226,14 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
 
         raw_closed = request.data.get('closed_value')
         raw_comm = request.data.get('commission_rate')
-        closed_value = parse_brl_decimal(raw_closed) if raw_closed not in (None, '') else None
-        commission_rate = parse_brl_decimal(raw_comm) if raw_comm not in (None, '') else None
+        try:
+            closed_value = parse_brl_decimal(raw_closed) if raw_closed not in (None, '') else None
+            commission_rate = parse_brl_decimal(raw_comm) if raw_comm not in (None, '') else None
+        except ValueError:
+            return Response(
+                {'error': 'Valor fechado ou taxa de comissão inválidos.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         try:
             stage = Stage.objects.get(id=int(stage_id))
@@ -293,6 +306,208 @@ def _parse_non_negative_int(raw_value, default: int = 0) -> int:
     except (TypeError, ValueError):
         return default
     return max(0, val)
+
+
+def _parse_strict_non_negative_int(raw_value, field_label: str, *, default: int = 0) -> int:
+    """Converte inteiro >= 0 de forma estrita, levantando ValueError para entradas inválidas ou negativas."""
+    if raw_value is None:
+        return default
+    if isinstance(raw_value, bool):
+        raise ValueError(f'{field_label} deve ser um número inteiro válido.')
+    raw_str = str(raw_value).strip()
+    if raw_str == '':
+        return default
+    try:
+        val = int(raw_str)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'{field_label} deve ser um número inteiro válido.') from exc
+    if val < 0:
+        raise ValueError(f'{field_label} não pode ser negativo.')
+    return val
+
+
+def _generate_unique_property_code(prefix: str) -> str:
+    """Gera código único de imóvel com entropia criptográfica e verificação de colisão."""
+    for _ in range(10):
+        candidate = f"{prefix}{secrets.randbelow(900000) + 100000}"
+        if not Property.objects.filter(code=candidate).exists():
+            return candidate
+    return f"{prefix}{uuid.uuid4().hex[:8].upper()}"
+
+
+def _parse_property_form(request, owners_qs, valid_statuses, *, current_prop=None):
+    """Valida e normaliza campos do formulário completo de imóvel, retornando (cleaned, form_values, errors)."""
+    post = request.POST
+    errors = []
+
+    code = (post.get('code') or '').strip()
+    title = (post.get('title') or '').strip()
+    neighborhood = (post.get('neighborhood') or '').strip()
+
+    default_prop_type = current_prop.property_type if current_prop else 'apartment'
+    default_tx_type = current_prop.transaction_type if current_prop else 'sale'
+    default_status = current_prop.status if current_prop else 'available'
+
+    property_type = (post.get('property_type') or default_prop_type).strip()
+    transaction_type = (post.get('transaction_type') or default_tx_type).strip()
+    status_val = (post.get('status') or default_status).strip()
+
+    valid_prop_types = dict(Property.PROPERTY_TYPES)
+    valid_tx_types = dict(Property.TRANSACTION_TYPES)
+
+    if not code:
+        errors.append('O código de referência do imóvel é obrigatório.')
+    if not title:
+        errors.append('O título do anúncio é obrigatório.')
+    if not neighborhood:
+        errors.append('O bairro do imóvel é obrigatório.')
+    if property_type not in valid_prop_types:
+        errors.append('Tipo de imóvel inválido.')
+    if transaction_type not in valid_tx_types:
+        errors.append('Finalidade do imóvel inválida.')
+    if status_val not in valid_statuses:
+        errors.append('Status do imóvel inválido.')
+
+    if code:
+        dup_qs = Property.objects.filter(code__iexact=code)
+        if current_prop is not None:
+            dup_qs = dup_qs.exclude(pk=current_prop.pk)
+        if dup_qs.exists():
+            errors.append(f'Já existe outro imóvel cadastrado com o código "{code}".')
+
+    def _parse_money(field_name, label, default_val=Decimal('0.00')):
+        try:
+            return parse_brl_decimal(post.get(field_name), default=default_val)
+        except ValueError:
+            errors.append(f'{label} inválido.')
+            return default_val
+
+    sale_price = _parse_money('sale_price', 'Valor de venda')
+    rental_price = _parse_money('rental_price', 'Valor de locação')
+    condo_fee = _parse_money('condo_fee', 'Valor de condomínio')
+    iptu = _parse_money('iptu', 'Valor de IPTU')
+
+    raw_area = (post.get('usable_area') or '').strip()
+    if raw_area != '':
+        try:
+            usable_area = parse_brl_decimal(raw_area, default=Decimal('0.00'))
+        except ValueError:
+            errors.append('Área privativa inválida.')
+            usable_area = Decimal('0.00')
+    else:
+        usable_area = Decimal('0.00')
+
+    default_comm = current_prop.agreed_commission_rate if current_prop else Decimal('5.00')
+    raw_comm = (post.get('agreed_commission_rate') or '').strip()
+    if raw_comm != '':
+        try:
+            agreed_commission = parse_brl_decimal(raw_comm, default=default_comm)
+            if agreed_commission < Decimal('0.00') or agreed_commission > Decimal('100.00'):
+                errors.append('A comissão acordada deve estar entre 0% e 100%.')
+        except ValueError:
+            errors.append('Taxa de comissão acordada inválida.')
+            agreed_commission = default_comm
+    else:
+        agreed_commission = default_comm
+
+    def _parse_int_field(field_name, label, default_val):
+        try:
+            return _parse_strict_non_negative_int(post.get(field_name), label, default=default_val)
+        except ValueError as exc:
+            errors.append(str(exc))
+            return default_val
+
+    bedrooms = _parse_int_field('bedrooms', 'Quartos', current_prop.bedrooms if current_prop else 0)
+    suites = _parse_int_field('suites', 'Suítes', current_prop.suites if current_prop else 0)
+    bathrooms = _parse_int_field('bathrooms', 'Banheiros', current_prop.bathrooms if current_prop else 1)
+    parking_spaces = _parse_int_field('parking_spaces', 'Vagas', current_prop.parking_spaces if current_prop else 0)
+
+    owner_raw = (post.get('owner') or '').strip()
+    owner = None
+    owner_id_int = None
+    if owner_raw:
+        if owner_raw.isdigit():
+            owner = owners_qs.filter(pk=int(owner_raw)).first()
+            if owner is not None:
+                owner_id_int = owner.id
+            elif current_prop is not None and str(current_prop.owner_id or '') == owner_raw:
+                owner = current_prop.owner
+                owner_id_int = current_prop.owner_id
+        else:
+            errors.append('Proprietário selecionado é inválido.')
+
+    cleaned = {
+        'code': code,
+        'title': title,
+        'description': post.get('description', ''),
+        'property_type': property_type,
+        'transaction_type': transaction_type,
+        'sale_price': sale_price,
+        'rental_price': rental_price,
+        'condo_fee': condo_fee,
+        'iptu': iptu,
+        'building_name': (post.get('building_name') or '').strip(),
+        'neighborhood': neighborhood,
+        'street': (post.get('street') or '').strip(),
+        'number': (post.get('number') or '').strip(),
+        'city': (post.get('city') or (current_prop.city if current_prop else 'São Luís')).strip() or 'São Luís',
+        'usable_area': usable_area,
+        'bedrooms': bedrooms,
+        'suites': suites,
+        'bathrooms': bathrooms,
+        'parking_spaces': parking_spaces,
+        'key_location': (post.get('key_location') or (current_prop.key_location if current_prop else 'Portaria')).strip() or 'Portaria',
+        'agreed_commission_rate': agreed_commission,
+        'status': status_val,
+        'owner': owner,
+        'is_exclusive': 'is_exclusive' in post,
+        'share_owner_contact': 'share_owner_contact' in post,
+        'morning_sun': 'morning_sun' in post,
+        'gourmet_balcony': 'gourmet_balcony' in post,
+        'pets_allowed': 'pets_allowed' in post,
+        'pool': 'pool' in post,
+        'gym': 'gym' in post,
+        'elevator': 'elevator' in post,
+        'furnished': 'furnished' in post,
+    }
+
+    form_values = {
+        'code': post.get('code', ''),
+        'title': post.get('title', ''),
+        'description': post.get('description', ''),
+        'property_type': post.get('property_type', default_prop_type),
+        'transaction_type': post.get('transaction_type', default_tx_type),
+        'sale_price': post.get('sale_price', ''),
+        'rental_price': post.get('rental_price', ''),
+        'condo_fee': post.get('condo_fee', ''),
+        'iptu': post.get('iptu', ''),
+        'building_name': post.get('building_name', ''),
+        'neighborhood': post.get('neighborhood', ''),
+        'street': post.get('street', ''),
+        'number': post.get('number', ''),
+        'city': post.get('city', current_prop.city if current_prop else 'São Luís'),
+        'usable_area': post.get('usable_area', str(current_prop.usable_area) if current_prop else '0.00'),
+        'bedrooms': post.get('bedrooms', str(current_prop.bedrooms) if current_prop else '3'),
+        'suites': post.get('suites', str(current_prop.suites) if current_prop else '1'),
+        'bathrooms': post.get('bathrooms', str(current_prop.bathrooms) if current_prop else '2'),
+        'parking_spaces': post.get('parking_spaces', str(current_prop.parking_spaces) if current_prop else '2'),
+        'key_location': post.get('key_location', current_prop.key_location if current_prop else 'Portaria'),
+        'agreed_commission_rate': post.get('agreed_commission_rate', str(current_prop.agreed_commission_rate) if current_prop else '5.00'),
+        'status': post.get('status', default_status),
+        'owner': owner_raw,
+        'owner_id': owner_id_int,
+        'is_exclusive': 'is_exclusive' in post,
+        'share_owner_contact': 'share_owner_contact' in post,
+        'morning_sun': 'morning_sun' in post,
+        'gourmet_balcony': 'gourmet_balcony' in post,
+        'pets_allowed': 'pets_allowed' in post,
+        'pool': 'pool' in post,
+        'gym': 'gym' in post,
+        'elevator': 'elevator' in post,
+        'furnished': 'furnished' in post,
+    }
+
+    return cleaned, form_values, errors
 
 
 def _resolve_origin_choice(raw_value, default='manual'):
@@ -436,27 +651,43 @@ def lead_detail_drawer_view(request, pk):
 
 
 @login_required(login_url='crm_login')
+@require_POST
 def lead_toggle_property_link(request, lead_id, property_id):
-    """Vincula ou desvincula um imóvel do lead a partir da seção de Match"""
+    """Vincula ou desvincula um imóvel do lead a partir da seção de Match com estado explícito."""
     lead = get_object_or_404(PropertyLead, pk=lead_id)
     if not can_access_lead(request.user, lead):
         raise Http404("Lead não encontrado na sua carteira.")
 
     prop = get_object_or_404(Property, pk=property_id)
 
-    if prop in lead.interested_properties.all():
-        lead.interested_properties.remove(prop)
-        action_msg = f"Imóvel [{prop.code}] desvinculado das opções de interesse."
-    else:
-        lead.interested_properties.add(prop)
-        action_msg = f"Imóvel [{prop.code}] ({prop.title}) vinculado com sucesso ao perfil de interesse do cliente."
+    desired_action = (request.POST.get('action') or '').strip().lower()
+    is_currently_linked = lead.interested_properties.filter(pk=prop.pk).exists()
 
-    InteractionLog.objects.create(
-        lead=lead,
-        user=request.user,
-        action_type='note',
-        content=action_msg
-    )
+    if desired_action == 'link':
+        target_linked = True
+    elif desired_action == 'unlink':
+        target_linked = False
+    elif 'linked' in request.POST:
+        target_linked = parse_strict_bool(request.POST.get('linked'), default=not is_currently_linked)
+    else:
+        target_linked = not is_currently_linked
+
+    if target_linked and not is_currently_linked:
+        lead.interested_properties.add(prop)
+        InteractionLog.objects.create(
+            lead=lead,
+            user=request.user,
+            action_type='note',
+            content=f"Imóvel [{prop.code}] ({prop.title}) vinculado com sucesso ao perfil de interesse do cliente."
+        )
+    elif not target_linked and is_currently_linked:
+        lead.interested_properties.remove(prop)
+        InteractionLog.objects.create(
+            lead=lead,
+            user=request.user,
+            action_type='note',
+            content=f"Imóvel [{prop.code}] desvinculado das opções de interesse."
+        )
 
     matching_properties = get_matching_properties_for_lead(lead)
     return render(request, 'kanban/partials/lead_matches.html', {
@@ -524,8 +755,14 @@ def lead_move_stage_view(request, pk):
     lost_notes = str(data.get('lost_reason_notes') or data.get('lost_reason_other') or '').strip()
     raw_closed = data.get('closed_value')
     raw_comm = data.get('commission_rate')
-    closed_value = parse_brl_decimal(raw_closed) if raw_closed not in (None, '') else None
-    commission_rate = parse_brl_decimal(raw_comm) if raw_comm not in (None, '') else None
+    try:
+        closed_value = parse_brl_decimal(raw_closed) if raw_closed not in (None, '') else None
+        commission_rate = parse_brl_decimal(raw_comm) if raw_comm not in (None, '') else None
+    except ValueError:
+        return JsonResponse(
+            {'success': False, 'error': 'Valor fechado ou taxa de comissão inválidos.'},
+            status=400,
+        )
 
     try:
         lead, old_stage_id, _old_stage_name = transition_lead_stage(
@@ -625,49 +862,72 @@ def lead_update_origin_view(request, pk):
 def lead_quick_create_view(request):
     """Cadastro Rápido de Novo Lead no Funil (Etapa Inicial)"""
     if request.method == 'POST':
-        title = request.POST.get('title')
-        client_name = request.POST.get('client_name')
+        title = (request.POST.get('title') or '').strip()
+        client_name = (request.POST.get('client_name') or '').strip()
         client_phone = request.POST.get('client_phone')
-        transaction_type = request.POST.get('transaction_type', 'buy')
-        property_type = request.POST.get('property_type', 'apartment')
-        budget = parse_brl_decimal(request.POST.get('budget'))
-        origin = _resolve_origin_choice(request.POST.get('origin'), default='manual')
+        transaction_type = (request.POST.get('transaction_type') or 'buy').strip()
+        property_type = (request.POST.get('property_type') or 'apartment').strip()
 
+        if not title:
+            messages.error(request, 'Informe o título do negócio para cadastrar o lead.')
+            return redirect('kanban')
+        if not client_name:
+            messages.error(request, 'Informe o nome do cliente para cadastrar o lead.')
+            return redirect('kanban')
+        if transaction_type not in dict(PropertyLead.TRANSACTION_TYPES):
+            messages.error(request, 'Finalidade de negócio inválida.')
+            return redirect('kanban')
+        if property_type not in dict(PropertyLead.PROPERTY_TYPES):
+            messages.error(request, 'Tipo de imóvel inválido.')
+            return redirect('kanban')
+
+        try:
+            budget = parse_brl_decimal(request.POST.get('budget'), default=Decimal('0.00'))
+        except ValueError:
+            messages.error(request, 'Valor de orçamento inválido.')
+            return redirect('kanban')
+
+        origin = _resolve_origin_choice(request.POST.get('origin'), default='manual')
         normalized_phone = normalize_phone(client_phone)
-        client = find_person_by_phone(client_phone, queryset=get_accessible_persons_qs(request.user))
-        if client is None:
-            client = Person.objects.create(
-                phone=normalized_phone or f"sem-fone-{uuid.uuid4().hex[:8]}",
-                name=client_name,
-                client_type='buyer' if transaction_type == 'buy' else 'renter',
-                assigned_agent=request.user,
-                lgpd_consent=False,
-                lgpd_consent_at=None,
-                lgpd_origin=origin,
+
+        with transaction.atomic():
+            pipeline = Pipeline.objects.filter(is_default=True).first() or Pipeline.objects.first()
+            first_stage = Stage.objects.filter(pipeline=pipeline).order_by('order').first() if pipeline else None
+            if not pipeline or not first_stage:
+                messages.error(request, 'Pipeline ou etapa inicial não configurados.')
+                return redirect('kanban')
+
+            client = find_person_by_phone(client_phone, queryset=get_accessible_persons_qs(request.user))
+            if client is None:
+                client = Person.objects.create(
+                    phone=normalized_phone or f"sem-fone-{uuid.uuid4().hex[:8]}",
+                    name=client_name,
+                    client_type='buyer' if transaction_type == 'buy' else 'renter',
+                    assigned_agent=request.user,
+                    lgpd_consent=False,
+                    lgpd_consent_at=None,
+                    lgpd_origin=origin,
+                )
+
+            lead = PropertyLead.objects.create(
+                title=title,
+                client=client,
+                pipeline=pipeline,
+                stage=first_stage,
+                transaction_type=transaction_type,
+                property_type=property_type,
+                budget=budget,
+                origin=origin,
+                agent=request.user,
+                last_contact_at=timezone.now()
             )
 
-        pipeline = Pipeline.objects.filter(is_default=True).first() or Pipeline.objects.first()
-        first_stage = Stage.objects.filter(pipeline=pipeline).order_by('order').first()
-
-        lead = PropertyLead.objects.create(
-            title=title,
-            client=client,
-            pipeline=pipeline,
-            stage=first_stage,
-            transaction_type=transaction_type,
-            property_type=property_type,
-            budget=budget,
-            origin=origin,
-            agent=request.user,
-            last_contact_at=timezone.now()
-        )
-
-        InteractionLog.objects.create(
-            lead=lead,
-            user=request.user,
-            action_type='note',
-            content=f"Lead cadastrado no sistema via {lead.get_origin_display()}."
-        )
+            InteractionLog.objects.create(
+                lead=lead,
+                user=request.user,
+                action_type='note',
+                content=f"Lead cadastrado no sistema via {lead.get_origin_display()}."
+            )
 
         messages.success(request, f'Lead "{lead.title}" adicionado com sucesso ao funil!')
         return redirect('kanban')
@@ -803,80 +1063,33 @@ def property_create_view(request):
     valid_statuses = dict(Property.STATUS_CHOICES)
 
     if request.method == 'POST':
-        code = request.POST.get('code')
-        title = request.POST.get('title')
-        property_type = request.POST.get('property_type', 'apartment')
-        transaction_type = request.POST.get('transaction_type', 'sale')
-        sale_price = parse_brl_decimal(request.POST.get('sale_price'))
-        rental_price = parse_brl_decimal(request.POST.get('rental_price'))
-        condo_fee = parse_brl_decimal(request.POST.get('condo_fee'))
-        iptu = parse_brl_decimal(request.POST.get('iptu'))
-        neighborhood = request.POST.get('neighborhood', '')
-        street = request.POST.get('street', '')
-        number = request.POST.get('number', '')
-        building_name = request.POST.get('building_name', '')
-        city = request.POST.get('city', 'São Luís')
-        usable_area = parse_brl_decimal(request.POST.get('usable_area'), default=Decimal('0.00'))
-        bedrooms = _parse_non_negative_int(request.POST.get('bedrooms'), default=0)
-        suites = _parse_non_negative_int(request.POST.get('suites'), default=0)
-        bathrooms = _parse_non_negative_int(request.POST.get('bathrooms'), default=1)
-        parking_spaces = _parse_non_negative_int(request.POST.get('parking_spaces'), default=0)
-        key_location = request.POST.get('key_location', 'Portaria')
-        description = request.POST.get('description', '')
-        raw_status = (request.POST.get('status') or 'available').strip()
-        status_val = raw_status if raw_status in valid_statuses else 'available'
-        raw_comm = (request.POST.get('agreed_commission_rate') or '').strip()
-        agreed_commission = parse_brl_decimal(raw_comm, default=Decimal('5.00')) if raw_comm != '' else Decimal('5.00')
+        cleaned, form_values, errors = _parse_property_form(
+            request, owners_qs, valid_statuses, current_prop=None
+        )
+        if errors:
+            for err in errors:
+                messages.error(request, err)
+            return render(
+                request,
+                'properties/form.html',
+                {
+                    'property': None,
+                    'owners': owners_qs,
+                    'status_choices': Property.STATUS_CHOICES,
+                    'property_type_choices': Property.PROPERTY_TYPES,
+                    'transaction_type_choices': Property.TRANSACTION_TYPES,
+                    'form_errors': errors,
+                    'form_values': form_values,
+                },
+                status=400,
+            )
 
-        is_exclusive = 'is_exclusive' in request.POST
-        share_owner = 'share_owner_contact' in request.POST
-        morning_sun = 'morning_sun' in request.POST
-        gourmet_balcony = 'gourmet_balcony' in request.POST
-        pets_allowed = 'pets_allowed' in request.POST
-        pool = 'pool' in request.POST
-        gym = 'gym' in request.POST
-        elevator = 'elevator' in request.POST
-        furnished = 'furnished' in request.POST
-
-        owner_id = request.POST.get('owner') or None
-        owner = owners_qs.filter(pk=owner_id).first() if owner_id else None
         images = request.FILES.getlist('images')
 
         try:
             with transaction.atomic():
                 prop = Property.objects.create(
-                    code=code,
-                    title=title,
-                    property_type=property_type,
-                    transaction_type=transaction_type,
-                    sale_price=sale_price,
-                    rental_price=rental_price,
-                    condo_fee=condo_fee,
-                    iptu=iptu,
-                    neighborhood=neighborhood,
-                    street=street,
-                    number=number,
-                    building_name=building_name,
-                    city=city,
-                    usable_area=usable_area,
-                    bedrooms=bedrooms,
-                    suites=suites,
-                    bathrooms=bathrooms,
-                    parking_spaces=parking_spaces,
-                    key_location=key_location,
-                    description=description,
-                    status=status_val,
-                    agreed_commission_rate=agreed_commission,
-                    is_exclusive=is_exclusive,
-                    share_owner_contact=share_owner,
-                    morning_sun=morning_sun,
-                    gourmet_balcony=gourmet_balcony,
-                    pets_allowed=pets_allowed,
-                    pool=pool,
-                    gym=gym,
-                    elevator=elevator,
-                    furnished=furnished,
-                    owner=owner,
+                    **cleaned,
                     captured_by=request.user,
                 )
 
@@ -886,7 +1099,7 @@ def property_create_view(request):
                         image=img_file,
                         is_featured=(idx == 0),
                     )
-        except DjangoValidationError as exc:
+        except (DjangoValidationError, IntegrityError) as exc:
             err_msg = '; '.join(exc.messages) if hasattr(exc, 'messages') else str(exc)
             messages.error(request, err_msg)
             return render(
@@ -898,6 +1111,8 @@ def property_create_view(request):
                     'status_choices': Property.STATUS_CHOICES,
                     'property_type_choices': Property.PROPERTY_TYPES,
                     'transaction_type_choices': Property.TRANSACTION_TYPES,
+                    'form_errors': [err_msg],
+                    'form_values': form_values,
                 },
                 status=400,
             )
@@ -981,54 +1196,31 @@ def property_edit_view(request, pk):
     valid_statuses = dict(Property.STATUS_CHOICES)
 
     if request.method == 'POST':
-        prop.code = request.POST.get('code')
-        prop.title = request.POST.get('title')
-        prop.property_type = request.POST.get('property_type', prop.property_type)
-        prop.transaction_type = request.POST.get('transaction_type', prop.transaction_type)
-        prop.sale_price = parse_brl_decimal(request.POST.get('sale_price'))
-        prop.rental_price = parse_brl_decimal(request.POST.get('rental_price'))
-        prop.condo_fee = parse_brl_decimal(request.POST.get('condo_fee'))
-        prop.iptu = parse_brl_decimal(request.POST.get('iptu'))
-        prop.neighborhood = request.POST.get('neighborhood', '')
-        prop.street = request.POST.get('street', '')
-        prop.number = request.POST.get('number', '')
-        prop.building_name = request.POST.get('building_name', '')
-        prop.city = request.POST.get('city', 'São Luís')
-        raw_area = (request.POST.get('usable_area') or '').strip()
-        prop.usable_area = parse_brl_decimal(raw_area, default=Decimal('0.00')) if raw_area != '' else Decimal('0.00')
-        prop.bedrooms = _parse_non_negative_int(request.POST.get('bedrooms'), default=prop.bedrooms)
-        prop.suites = _parse_non_negative_int(request.POST.get('suites'), default=prop.suites)
-        prop.bathrooms = _parse_non_negative_int(request.POST.get('bathrooms'), default=prop.bathrooms)
-        prop.parking_spaces = _parse_non_negative_int(request.POST.get('parking_spaces'), default=prop.parking_spaces)
-        prop.key_location = request.POST.get('key_location', 'Portaria')
-        prop.description = request.POST.get('description', '')
-        raw_status = (request.POST.get('status') or '').strip()
-        if raw_status in valid_statuses:
-            prop.status = raw_status
-        raw_comm = (request.POST.get('agreed_commission_rate') or '').strip()
-        prop.agreed_commission_rate = (
-            parse_brl_decimal(raw_comm, default=prop.agreed_commission_rate)
-            if raw_comm != ''
-            else prop.agreed_commission_rate
+        cleaned, form_values, errors = _parse_property_form(
+            request, owners_qs, valid_statuses, current_prop=prop
         )
+        if errors:
+            for err in errors:
+                messages.error(request, err)
+            return render(
+                request,
+                'properties/form.html',
+                {
+                    'property': prop,
+                    'owners': owners_qs,
+                    'status_choices': Property.STATUS_CHOICES,
+                    'property_type_choices': Property.PROPERTY_TYPES,
+                    'transaction_type_choices': Property.TRANSACTION_TYPES,
+                    'form_errors': errors,
+                    'form_values': form_values,
+                },
+                status=400,
+            )
 
-        prop.is_exclusive = 'is_exclusive' in request.POST
-        prop.share_owner_contact = 'share_owner_contact' in request.POST
-        prop.morning_sun = 'morning_sun' in request.POST
-        prop.gourmet_balcony = 'gourmet_balcony' in request.POST
-        prop.pets_allowed = 'pets_allowed' in request.POST
-        prop.pool = 'pool' in request.POST
-        prop.gym = 'gym' in request.POST
-        prop.elevator = 'elevator' in request.POST
-        prop.furnished = 'furnished' in request.POST
+        for field_name, field_val in cleaned.items():
+            setattr(prop, field_name, field_val)
 
-        owner_id = request.POST.get('owner') or None
-        if owner_id:
-            prop.owner = owners_qs.filter(pk=owner_id).first() or prop.owner
-        else:
-            prop.owner = None
-
-        delete_images_ids = request.POST.getlist('delete_images')
+        delete_images_ids = [img_id for img_id in request.POST.getlist('delete_images') if str(img_id).isdigit()]
         featured_image_id = request.POST.get('featured_image')
         new_images = request.FILES.getlist('images')
 
@@ -1039,9 +1231,9 @@ def property_edit_view(request, pk):
                 if delete_images_ids:
                     prop.images.filter(id__in=delete_images_ids).delete()
 
-                if featured_image_id:
+                if featured_image_id and str(featured_image_id).isdigit():
                     prop.images.all().update(is_featured=False)
-                    prop.images.filter(id=featured_image_id).update(is_featured=True)
+                    prop.images.filter(id=int(featured_image_id)).update(is_featured=True)
 
                 has_featured = prop.images.filter(is_featured=True).exists()
                 for idx, img_file in enumerate(new_images):
@@ -1059,7 +1251,7 @@ def property_edit_view(request, pk):
                     first_img = prop.images.first()
                     first_img.is_featured = True
                     first_img.save()
-        except DjangoValidationError as exc:
+        except (DjangoValidationError, IntegrityError) as exc:
             prop.refresh_from_db()
             err_msg = '; '.join(exc.messages) if hasattr(exc, 'messages') else str(exc)
             messages.error(request, err_msg)
@@ -1072,6 +1264,8 @@ def property_edit_view(request, pk):
                     'status_choices': Property.STATUS_CHOICES,
                     'property_type_choices': Property.PROPERTY_TYPES,
                     'transaction_type_choices': Property.TRANSACTION_TYPES,
+                    'form_errors': [err_msg],
+                    'form_values': form_values,
                 },
                 status=400,
             )
@@ -1092,51 +1286,77 @@ def property_edit_view(request, pk):
 def property_quick_create_view(request):
     """Captação Rápida de Imóvel (30 segundos) - Salva como Rascunho"""
     if request.method == 'POST':
-        title = request.POST.get('title')
-        transaction_type = request.POST.get('transaction_type', 'sale')
-        property_type = request.POST.get('property_type', 'apartment')
-        neighborhood = request.POST.get('neighborhood', '')
-        price = parse_brl_decimal(request.POST.get('price'))
-        bedrooms = request.POST.get('bedrooms') or 3
-        parking_spaces = request.POST.get('parking_spaces') or 2
-        owner_name = request.POST.get('owner_name', '').strip()
-        owner_phone = request.POST.get('owner_phone', '').strip()
+        title = (request.POST.get('title') or '').strip()
+        transaction_type = (request.POST.get('transaction_type') or 'sale').strip()
+        property_type = (request.POST.get('property_type') or 'apartment').strip()
+        neighborhood = (request.POST.get('neighborhood') or '').strip()
+        owner_name = (request.POST.get('owner_name') or '').strip()
+        owner_phone = (request.POST.get('owner_phone') or '').strip()
 
-        owner = None
-        if owner_name or owner_phone:
-            normalized_owner_phone = normalize_phone(owner_phone)
-            owner = find_person_by_phone(owner_phone, queryset=get_permitted_owners_qs(request.user))
-            if owner is None:
-                owner = Person.objects.create(
-                    phone=normalized_owner_phone or f"sem-fone-{uuid.uuid4().hex[:8]}",
-                    name=owner_name or 'Proprietário a Identificar',
-                    client_type='owner',
-                    assigned_agent=request.user,
-                    lgpd_consent=False,
-                    lgpd_consent_at=None,
-                    lgpd_origin='captacao_rapida',
-                )
+        if not title:
+            messages.error(request, 'Informe o título do imóvel para a captação rápida.')
+            return redirect('property_list')
+        if transaction_type not in dict(Property.TRANSACTION_TYPES):
+            messages.error(request, 'Finalidade do imóvel inválida.')
+            return redirect('property_list')
+        if property_type not in dict(Property.PROPERTY_TYPES):
+            messages.error(request, 'Tipo de imóvel inválido.')
+            return redirect('property_list')
 
-        prefix = 'AP' if property_type == 'apartment' else ('CS' if property_type == 'house' else 'IM')
-        auto_code = f"{prefix}{random.randint(1000, 9999)}"
+        try:
+            price = parse_brl_decimal(request.POST.get('price'), default=Decimal('0.00'))
+            bedrooms = _parse_strict_non_negative_int(request.POST.get('bedrooms'), 'Quartos', default=3)
+            parking_spaces = _parse_strict_non_negative_int(request.POST.get('parking_spaces'), 'Vagas', default=2)
+        except ValueError as exc:
+            messages.error(request, str(exc))
+            return redirect('property_list')
 
-        sale_val = price if transaction_type in ['sale', 'both'] else 0.00
-        rent_val = price if transaction_type == 'rent' else 0.00
+        with transaction.atomic():
+            owner = None
+            if owner_name or owner_phone:
+                normalized_owner_phone = normalize_phone(owner_phone)
+                owner = find_person_by_phone(owner_phone, queryset=get_permitted_owners_qs(request.user))
+                if owner is None:
+                    owner = Person.objects.create(
+                        phone=normalized_owner_phone or f"sem-fone-{uuid.uuid4().hex[:8]}",
+                        name=owner_name or 'Proprietário a Identificar',
+                        client_type='owner',
+                        assigned_agent=request.user,
+                        lgpd_consent=False,
+                        lgpd_consent_at=None,
+                        lgpd_origin='captacao_rapida',
+                    )
 
-        prop = Property.objects.create(
-            code=auto_code,
-            title=title,
-            property_type=property_type,
-            transaction_type=transaction_type,
-            sale_price=sale_val,
-            rental_price=rent_val,
-            neighborhood=neighborhood,
-            bedrooms=bedrooms,
-            parking_spaces=parking_spaces,
-            owner=owner,
-            status='draft',
-            captured_by=request.user,
-        )
+            prefix = 'AP' if property_type == 'apartment' else ('CS' if property_type == 'house' else 'IM')
+            sale_val = price if transaction_type in ['sale', 'both'] else Decimal('0.00')
+            rent_val = price if transaction_type == 'rent' else Decimal('0.00')
+
+            prop = None
+            for _ in range(10):
+                auto_code = _generate_unique_property_code(prefix)
+                try:
+                    with transaction.atomic():
+                        prop = Property.objects.create(
+                            code=auto_code,
+                            title=title,
+                            property_type=property_type,
+                            transaction_type=transaction_type,
+                            sale_price=sale_val,
+                            rental_price=rent_val,
+                            neighborhood=neighborhood,
+                            bedrooms=bedrooms,
+                            parking_spaces=parking_spaces,
+                            owner=owner,
+                            status='draft',
+                            captured_by=request.user,
+                        )
+                    break
+                except IntegrityError:
+                    continue
+
+            if prop is None:
+                messages.error(request, 'Não foi possível gerar um código único para o imóvel. Tente novamente.')
+                return redirect('property_list')
 
         messages.success(request, f'⚡ Captação rápida salva como Rascunho ({prop.code})! Complete a ficha quando desejar.')
         return redirect('property_detail', pk=prop.id)
@@ -1264,7 +1484,8 @@ def visit_schedule_create_view(request):
         property_id = request.POST.get('property_id')
         agent_id = request.POST.get('agent_id')
         meeting_point = request.POST.get('meeting_point', 'No próprio imóvel')
-        key_status = request.POST.get('key_status', 'concierge')
+        raw_key_status = (request.POST.get('key_status') or 'concierge').strip()
+        key_status = raw_key_status if raw_key_status in dict(PropertyVisit.KEY_STATUS_CHOICES) else 'concierge'
 
         lead = get_object_or_404(PropertyLead, pk=lead_id)
         if not can_access_lead(request.user, lead):
@@ -1282,36 +1503,57 @@ def visit_schedule_create_view(request):
             messages.error(request, str(exc))
             return redirect('visit_schedule')
 
-        with transaction.atomic():
-            visit = PropertyVisit.objects.create(
-                lead=lead,
-                visit_property=prop,
-                agent=agent,
-                scheduled_date=scheduled_date,
-                status='confirmed',
-                meeting_point=meeting_point,
-                key_status=key_status
-            )
+        try:
+            with transaction.atomic():
+                custody = None
+                movement = None
+                now = None
+                if key_status == 'with_agent':
+                    now = timezone.now()
+                    custody, movement = withdraw_property_key(
+                        prop,
+                        holder=agent,
+                        actor=request.user,
+                        visit=None,
+                        withdrawn_at=now,
+                        sync_visit=False,
+                    )
 
-            if key_status == 'with_agent':
-                visit.key_withdrawn_at = timezone.now()
-                visit.save(update_fields=['key_withdrawn_at', 'updated_at'])
+                visit = PropertyVisit.objects.create(
+                    lead=lead,
+                    visit_property=prop,
+                    agent=agent,
+                    scheduled_date=scheduled_date,
+                    status='confirmed',
+                    meeting_point=meeting_point,
+                    key_status=key_status,
+                    key_withdrawn_at=now if key_status == 'with_agent' else None,
+                )
 
-            if prop not in lead.interested_properties.all():
-                lead.interested_properties.add(prop)
+                if key_status == 'with_agent' and custody is not None and movement is not None:
+                    custody.current_visit = visit
+                    custody.save(update_fields=['current_visit', 'updated_at'])
+                    movement.visit = visit
+                    movement.save(update_fields=['visit'])
 
-            moved = advance_lead_to_visit_stage_if_open(lead, user=request.user)
-            if not moved:
-                lead.last_contact_at = timezone.now()
-                lead.save(update_fields=['last_contact_at', 'updated_at'])
+                if prop not in lead.interested_properties.all():
+                    lead.interested_properties.add(prop)
 
-            local_dt_str = timezone.localtime(scheduled_date).strftime('%d/%m/%Y às %H:%M')
-            InteractionLog.objects.create(
-                lead=lead,
-                user=request.user,
-                action_type='visit_scheduled',
-                content=f"Visita agendada para {local_dt_str} no imóvel [{prop.code}] ({prop.title})."
-            )
+                moved = advance_lead_to_visit_stage_if_open(lead, user=request.user)
+                if not moved:
+                    lead.last_contact_at = timezone.now()
+                    lead.save(update_fields=['last_contact_at', 'updated_at'])
+
+                local_dt_str = timezone.localtime(scheduled_date).strftime('%d/%m/%Y às %H:%M')
+                InteractionLog.objects.create(
+                    lead=lead,
+                    user=request.user,
+                    action_type='visit_scheduled',
+                    content=f"Visita agendada para {local_dt_str} no imóvel [{prop.code}] ({prop.title})."
+                )
+        except KeyCustodyConflictError as exc:
+            messages.error(request, str(exc))
+            return redirect('visit_schedule')
 
         messages.success(request, f'Visita ao imóvel {prop.code} agendada com sucesso!')
         return redirect('visit_schedule')
@@ -1376,44 +1618,60 @@ def visit_create_from_lead_view(request, lead_id):
 
 
 @login_required(login_url='crm_login')
+@require_POST
 def visit_key_action_view(request, visit_id):
-    """Registra a retirada ou devolução de chaves com timestamp auditável"""
+    """Registra a retirada ou devolução de chaves com timestamp auditável e custódia transacional"""
     visit = get_object_or_404(PropertyVisit.objects.select_related('lead', 'visit_property', 'agent'), pk=visit_id)
     if not can_access_visit(request.user, visit):
         raise Http404("Visita não encontrada na sua carteira.")
 
-    if request.method == 'POST':
-        action_type = request.POST.get('action_type')
-        agent_display = (visit.agent.get_full_name() or visit.agent.username) if visit.agent else 'responsável'
-
-        if action_type == 'withdraw':
-            visit.key_status = 'with_agent'
-            visit.key_withdrawn_at = timezone.now()
-            visit.key_returned_at = None
-            visit.save()
-
-            InteractionLog.objects.create(
-                lead=visit.lead,
-                user=request.user,
-                action_type='key_action',
-                content=f"🔑 Chave do imóvel [{visit.visit_property.code}] RETIRADA pelo corretor {agent_display} às {timezone.localtime(visit.key_withdrawn_at).strftime('%H:%M')}."
-            )
-            messages.warning(request, f'Chave do imóvel {visit.visit_property.code} retirada! Lembre-se do prazo de devolução de até 4h.')
-
-        elif action_type == 'return':
-            visit.key_status = 'returned'
-            visit.key_returned_at = timezone.now()
-            visit.save()
-
-            InteractionLog.objects.create(
-                lead=visit.lead,
-                user=request.user,
-                action_type='key_action',
-                content=f"✅ Chave do imóvel [{visit.visit_property.code}] DEVOLVIDA na imobiliária às {timezone.localtime(visit.key_returned_at).strftime('%H:%M')}."
-            )
-            messages.success(request, f'Chave do imóvel {visit.visit_property.code} devolvida com sucesso!')
-
     safe_ref = get_safe_redirect_url(request, request.META.get('HTTP_REFERER'), reverse('visit_schedule'))
+    action_type = request.POST.get('action_type')
+    notes = (request.POST.get('notes') or '').strip()
+
+    try:
+        with transaction.atomic():
+            if action_type == 'withdraw':
+                holder = visit.agent or request.user
+                custody, _ = withdraw_property_key(
+                    visit.visit_property,
+                    holder=holder,
+                    actor=request.user,
+                    visit=visit,
+                    notes=notes,
+                    sync_visit=True,
+                )
+                agent_display = (holder.get_full_name() or holder.username) if holder else 'responsável'
+                InteractionLog.objects.create(
+                    lead=visit.lead,
+                    user=request.user,
+                    action_type='key_action',
+                    content=f"🔑 Chave do imóvel [{visit.visit_property.code}] RETIRADA pelo corretor {agent_display} às {timezone.localtime(custody.withdrawn_at).strftime('%H:%M')}."
+                )
+                messages.warning(request, f'Chave do imóvel {visit.visit_property.code} retirada! Lembre-se do prazo de devolução de até 4h.')
+
+            elif action_type == 'return':
+                custody, _ = return_property_key(
+                    visit.visit_property,
+                    actor=request.user,
+                    visit=visit,
+                    notes=notes,
+                    allow_manager_override=is_user_manager(request.user),
+                    sync_visit=True,
+                )
+                InteractionLog.objects.create(
+                    lead=visit.lead,
+                    user=request.user,
+                    action_type='key_action',
+                    content=f"✅ Chave do imóvel [{visit.visit_property.code}] DEVOLVIDA na imobiliária às {timezone.localtime(custody.returned_at).strftime('%H:%M')}."
+                )
+                messages.success(request, f'Chave do imóvel {visit.visit_property.code} devolvida com sucesso!')
+    except KeyCustodyConflictError as exc:
+        if 'application/json' in request.headers.get('Accept', ''):
+            return JsonResponse({'error': str(exc)}, status=409)
+        messages.error(request, str(exc))
+        return redirect(safe_ref)
+
     return redirect(safe_ref)
 
 
@@ -1566,25 +1824,37 @@ def task_create_view(request):
 
 
 @login_required(login_url='crm_login')
+@require_POST
 def task_toggle_complete_view(request, task_id):
-    """Alterna o status de conclusão de uma tarefa via HTMX"""
+    """Alterna ou aplica estado explícito de conclusão de uma tarefa via HTMX"""
     task = get_object_or_404(Activity.objects.select_related('lead', 'lead__client', 'related_property', 'assigned_to'), pk=task_id)
     if not can_access_task(request.user, task):
         raise Http404("Tarefa não encontrada na sua carteira.")
 
-    task.is_completed = not task.is_completed
-    if task.is_completed:
-        task.completed_at = timezone.now()
-        if task.lead:
-            InteractionLog.objects.create(
-                lead=task.lead,
-                user=request.user,
-                action_type='note',
-                content=f"✅ Tarefa concluída: '{task.title}'."
-            )
+    raw_completed = request.POST.get('completed')
+    if raw_completed in (None, ''):
+        raw_completed = request.POST.get('is_completed')
+
+    if raw_completed not in (None, ''):
+        target_state = parse_strict_bool(raw_completed, default=not task.is_completed)
     else:
-        task.completed_at = None
-    task.save()
+        target_state = not task.is_completed
+
+    changed = (task.is_completed != target_state)
+    if changed:
+        task.is_completed = target_state
+        if task.is_completed:
+            task.completed_at = timezone.now()
+            if task.lead:
+                InteractionLog.objects.create(
+                    lead=task.lead,
+                    user=request.user,
+                    action_type='note',
+                    content=f"✅ Tarefa concluída: '{task.title}'."
+                )
+        else:
+            task.completed_at = None
+        task.save()
 
     return render(request, 'tasks/partials/task_item.html', {'task': task})
 
@@ -1861,9 +2131,12 @@ def update_monthly_goal_view(request):
     if request.method != 'POST':
         return HttpResponseNotAllowed(['POST'])
 
-    goal_value = parse_brl_decimal(request.POST.get('monthly_goal'), default=Decimal('0.00'))
-    if goal_value < Decimal('0.00'):
-        goal_value = Decimal('0.00')
+    safe_next = get_safe_redirect_url(request, request.POST.get('next'), reverse('dashboard'))
+    try:
+        goal_value = parse_brl_decimal(request.POST.get('monthly_goal'), default=Decimal('0.00'))
+    except ValueError:
+        messages.error(request, 'Valor de meta mensal inválido.')
+        return redirect(safe_next)
 
     target_user = request.user
     target_user_id = request.POST.get('user_id')
@@ -1879,7 +2152,6 @@ def update_monthly_goal_view(request):
     else:
         messages.info(request, 'Meta mensal removida (definida como não informada).')
 
-    safe_next = get_safe_redirect_url(request, request.POST.get('next'), reverse('dashboard'))
     return redirect(safe_next)
 
 
@@ -1892,13 +2164,25 @@ def update_monthly_goal_view(request):
 def lead_webhook_ingest_view(request):
     """
     Endpoint de Ingestão de Leads via Webhook Seguro (Meta Ads, ZAP, VivaReal, Site, RD Station)
-    - Autenticação em tempo constante via hmac.compare_digest (X-API-KEY ou query param api_key)
+    - Autenticação em tempo constante via hmac.compare_digest exclusivamente no header X-API-KEY
+    - Idempotência transacional via WebhookDelivery
     - Rate Limiting de 60 req/min por IP
     """
     if request.method != 'POST':
         return JsonResponse({'error': 'Método não permitido. Utilize POST.'}, status=405)
 
-    provided_key = str(request.headers.get('X-API-KEY') or request.GET.get('api_key') or '')
+    if 'api_key' in request.GET:
+        log_security_event(
+            action='webhook_rejected',
+            target='webhook_lead_ingest',
+            details='Tentativa de envio de X-API-KEY via query string bloqueada.',
+            request=request,
+        )
+        return JsonResponse({
+            'error': 'Acesso não autorizado. Envie o cabeçalho X-API-KEY com uma chave válida.'
+        }, status=401)
+
+    provided_key = str(request.headers.get('X-API-KEY') or '')
     expected_key = str(settings.WEBHOOK_API_KEY or '')
 
     if not provided_key or not expected_key or not hmac.compare_digest(
@@ -1923,6 +2207,9 @@ def lead_webhook_ingest_view(request):
     except Exception:
         data = request.POST.dict()
 
+    if not isinstance(data, dict):
+        data = {}
+
     name = str(data.get('name') or data.get('nome') or 'Lead da Internet').strip()[:150]
     phone = str(data.get('phone') or data.get('telefone') or data.get('whatsapp') or '').strip()[:30]
     email = str(data.get('email') or '').strip()[:100]
@@ -1931,11 +2218,13 @@ def lead_webhook_ingest_view(request):
     notes = str(data.get('notes') or data.get('mensagem') or data.get('message') or '').strip()
     preferred_location = str(data.get('location') or data.get('bairro') or '').strip()[:100]
 
-    budget_raw = data.get('budget') or data.get('valor') or 0.00
+    budget_raw = data.get('budget')
+    if budget_raw in (None, ''):
+        budget_raw = data.get('valor')
     try:
-        budget = Decimal(str(budget_raw).replace(',', '.'))
-    except Exception:
-        budget = Decimal('0.00')
+        budget = parse_brl_decimal(budget_raw, default=Decimal('0.00'))
+    except ValueError:
+        return JsonResponse({'error': 'Valor de orçamento inválido.'}, status=400)
 
     transaction_type = str(data.get('transaction_type') or data.get('finalidade') or 'buy').strip().lower()
     if transaction_type not in ['buy', 'rent']:
@@ -1948,74 +2237,156 @@ def lead_webhook_ingest_view(request):
     if property_code:
         matched_property = Property.objects.filter(code__iexact=property_code).first()
 
-    assigned_agent = assign_lead_smart(property_obj=matched_property)
+    source = (origin or 'webhook')[:64]
+    explicit_event_id = (
+        request.headers.get('Idempotency-Key')
+        or request.headers.get('X-Idempotency-Key')
+        or request.headers.get('X-Webhook-Event-Id')
+        or request.headers.get('X-Event-Id')
+        or data.get('external_event_id')
+        or data.get('event_id')
+        or data.get('idempotency_key')
+        or data.get('leadgen_id')
+        or data.get('webhook_event_id')
+    )
+    canonical_payload = json.dumps(
+        {
+            'origin': origin,
+            'name': name,
+            'phone': normalize_phone(phone),
+            'email': email.lower(),
+            'property_code': property_code,
+            'notes': notes,
+            'budget': str(budget),
+            'transaction_type': transaction_type,
+            'preferred_location': preferred_location,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    payload_hash = hashlib.sha256(canonical_payload.encode('utf-8')).hexdigest()
+    explicit_event_id_clean = str(explicit_event_id).strip()[:255] if explicit_event_id is not None else ''
+    external_event_id = explicit_event_id_clean or f'sha256:{payload_hash}'
 
-    normalized_phone = normalize_phone(phone)
-    client = None
-    if normalized_phone:
-        if assigned_agent:
-            client = find_person_by_phone(phone, queryset=get_accessible_persons_qs(assigned_agent))
+    def _build_replay_response(existing_delivery):
+        existing_lead = existing_delivery.lead
+        return JsonResponse({
+            'success': True,
+            'duplicate': True,
+            'idempotent_replay': True,
+            'event_id': external_event_id,
+            'lead_id': existing_lead.id,
+            'title': existing_lead.title,
+            'assigned_agent': existing_lead.agent.username if existing_lead.agent else None,
+            'assigned_agent_name': existing_lead.agent.get_full_name() if existing_lead.agent else None,
+            'property_linked': matched_property.code if matched_property else None,
+            'stage': existing_lead.stage.name if existing_lead.stage else None,
+        }, status=200)
+
+    with transaction.atomic():
+        existing = (
+            WebhookDelivery.objects.select_related('lead', 'lead__agent', 'lead__stage')
+            .filter(source=source, external_event_id=external_event_id)
+            .first()
+        )
+        if existing and existing.lead:
+            return _build_replay_response(existing)
+
+        pipeline = Pipeline.objects.filter(is_default=True).first() or Pipeline.objects.first()
+        first_stage = Stage.objects.filter(pipeline=pipeline).order_by('order').first() if pipeline else None
+        if not pipeline or not first_stage:
+            return JsonResponse({'error': 'Pipeline ou etapa inicial não configurados.'}, status=400)
+
+        delivery = existing
+        if delivery is None:
+            try:
+                with transaction.atomic():
+                    delivery = WebhookDelivery.objects.create(
+                        source=source,
+                        external_event_id=external_event_id,
+                        payload_hash=payload_hash,
+                    )
+            except IntegrityError:
+                existing_race = (
+                    WebhookDelivery.objects.select_related('lead', 'lead__agent', 'lead__stage')
+                    .filter(source=source, external_event_id=external_event_id)
+                    .first()
+                )
+                if existing_race and existing_race.lead:
+                    return _build_replay_response(existing_race)
+                delivery = existing_race
+
+        assigned_agent = assign_lead_smart(property_obj=matched_property)
+
+        normalized_phone = normalize_phone(phone)
+        client = None
+        if normalized_phone:
+            if assigned_agent:
+                client = find_person_by_phone(phone, queryset=get_accessible_persons_qs(assigned_agent))
+            if client is None:
+                client = find_person_by_phone(phone)
+
         if client is None:
-            client = find_person_by_phone(phone)
+            raw_consent = data.get('lgpd_consent') if 'lgpd_consent' in data else data.get('consent')
+            has_consent = parse_strict_bool(raw_consent, default=False)
+            client = Person.objects.create(
+                phone=normalized_phone or f"sem-fone-{uuid.uuid4().hex[:8]}",
+                name=name,
+                email=email or None,
+                client_type='buyer' if transaction_type == 'buy' else 'renter',
+                assigned_agent=assigned_agent,
+                lgpd_consent=has_consent,
+                lgpd_consent_at=timezone.now() if has_consent else None,
+                lgpd_legal_basis='consent' if has_consent else '',
+                lgpd_origin=f'webhook:{origin}',
+            )
 
-    if client is None:
-        raw_consent = data.get('lgpd_consent') if 'lgpd_consent' in data else data.get('consent')
-        has_consent = parse_strict_bool(raw_consent, default=False)
-        client = Person.objects.create(
-            phone=normalized_phone or f"sem-fone-{uuid.uuid4().hex[:8]}",
-            name=name,
-            email=email or None,
-            client_type='buyer' if transaction_type == 'buy' else 'renter',
-            assigned_agent=assigned_agent,
-            lgpd_consent=has_consent,
-            lgpd_consent_at=timezone.now() if has_consent else None,
-            lgpd_legal_basis='consent' if has_consent else '',
-            lgpd_origin=f'webhook:{origin}',
+        if email and not client.email:
+            client.email = email
+            client.save(update_fields=['email', 'updated_at'])
+
+        if assigned_agent and not client.assigned_agent_id:
+            client.assigned_agent = assigned_agent
+            client.save(update_fields=['assigned_agent', 'updated_at'])
+
+        lead_title = f"Interesse em {matched_property.code if matched_property else 'Imóvel'} - {name}"
+        lead = PropertyLead.objects.create(
+            title=lead_title,
+            client=client,
+            pipeline=pipeline,
+            stage=first_stage,
+            agent=assigned_agent,
+            transaction_type=transaction_type,
+            property_type=matched_property.property_type if matched_property else 'apartment',
+            budget=budget if budget > 0 else (matched_property.sale_price if matched_property else Decimal('0.00')),
+            preferred_location=preferred_location or (matched_property.neighborhood if matched_property else ''),
+            origin=origin if origin in dict(PropertyLead.ORIGIN_CHOICES) else 'webhook',
+            notes=notes,
+            status='open',
+            last_contact_at=timezone.now()
         )
 
-    if email and not client.email:
-        client.email = email
-        client.save(update_fields=['email', 'updated_at'])
+        if matched_property:
+            lead.interested_properties.add(matched_property)
 
-    if assigned_agent and not client.assigned_agent_id:
-        client.assigned_agent = assigned_agent
-        client.save(update_fields=['assigned_agent', 'updated_at'])
+        agent_info = f"ao corretor {assigned_agent.get_full_name() or assigned_agent.username}" if assigned_agent else "sem corretor atribuído"
+        captor_info = f" (Captador do Imóvel [{matched_property.code}])" if matched_property and matched_property.captured_by == assigned_agent else " (Roleta de Corretores)"
 
-    pipeline = Pipeline.objects.filter(is_default=True).first() or Pipeline.objects.first()
-    first_stage = Stage.objects.filter(pipeline=pipeline).order_by('order').first()
+        InteractionLog.objects.create(
+            lead=lead,
+            user=assigned_agent,
+            action_type='note',
+            content=f"📥 Lead captado via Webhook [{lead.get_origin_display()}]. Atribuído {agent_info}{captor_info}. Mensagem recebida: '{notes or 'Sem mensagem inicial'}'."
+        )
 
-    lead_title = f"Interesse em {matched_property.code if matched_property else 'Imóvel'} - {name}"
-    lead = PropertyLead.objects.create(
-        title=lead_title,
-        client=client,
-        pipeline=pipeline,
-        stage=first_stage,
-        agent=assigned_agent,
-        transaction_type=transaction_type,
-        property_type=matched_property.property_type if matched_property else 'apartment',
-        budget=budget if budget > 0 else (matched_property.sale_price if matched_property else Decimal('0.00')),
-        preferred_location=preferred_location or (matched_property.neighborhood if matched_property else ''),
-        origin=origin if origin in dict(PropertyLead.ORIGIN_CHOICES) else 'webhook',
-        notes=notes,
-        status='open',
-        last_contact_at=timezone.now()
-    )
-
-    if matched_property:
-        lead.interested_properties.add(matched_property)
-
-    agent_info = f"ao corretor {assigned_agent.get_full_name() or assigned_agent.username}" if assigned_agent else "sem corretor atribuído"
-    captor_info = f" (Captador do Imóvel [{matched_property.code}])" if matched_property and matched_property.captured_by == assigned_agent else " (Roleta de Corretores)"
-
-    InteractionLog.objects.create(
-        lead=lead,
-        user=assigned_agent,
-        action_type='note',
-        content=f"📥 Lead captado via Webhook [{lead.get_origin_display()}]. Atribuído {agent_info}{captor_info}. Mensagem recebida: '{notes or 'Sem mensagem inicial'}'."
-    )
+        if delivery is not None:
+            delivery.lead = lead
+            delivery.save(update_fields=['lead'])
 
     return JsonResponse({
         'success': True,
+        'duplicate': False,
+        'event_id': external_event_id,
         'lead_id': lead.id,
         'title': lead.title,
         'assigned_agent': assigned_agent.username if assigned_agent else None,
@@ -2030,10 +2401,44 @@ def _safe_cdata(val) -> str:
     return str(val or '').replace(']]>', ']]]]><![CDATA[>')
 
 
+def _format_vrsync_number(val) -> str:
+    """Formata Decimal para VRSync sem zeros decimais desnecessários quando inteiro."""
+    dec = val if isinstance(val, Decimal) else Decimal(str(val or '0'))
+    if dec == dec.to_integral_value():
+        return str(int(dec))
+    return f'{dec:.2f}'
+
+
+def portal_property_image_view(request, image_id):
+    """Serve ou redireciona mídia pública de imóveis disponíveis com URL estável para portais."""
+    img = PropertyImage.objects.select_related('property').filter(
+        pk=image_id,
+        property__status='available',
+    ).first()
+    if not img or not img.image:
+        raise Http404('Mídia não disponível para publicação.')
+
+    if portal_media_base := getattr(settings, 'PORTAL_MEDIA_BASE_URL', ''):
+        return redirect(f"{portal_media_base.rstrip('/')}/{img.image.name.lstrip('/')}")
+
+    storage_url = img.image.url
+    if storage_url.startswith(('http://', 'https://')):
+        return redirect(storage_url)
+
+    try:
+        file_handle = img.image.open('rb')
+    except FileNotFoundError as exc:
+        raise Http404('Mídia não encontrada no armazenamento.') from exc
+
+    response = FileResponse(file_handle, content_type='image/jpeg')
+    response['Cache-Control'] = 'public, max-age=86400'
+    return response
+
+
 @rate_limit('export_xml_feed', 30, 60, scope='user_or_ip')
 def portal_xml_feed_view(request):
     """
-    Gera o Feed XML Padrão para Portais Imobiliários (ZAP, VivaReal, OLX, Imovelweb)
+    Gera o Feed XML no padrão VRSync para Portais Imobiliários (Grupo OLX / ZAP / VivaReal)
     - Inclui apenas imóveis disponíveis ('available')
     - BLINDAGEM ATIVA: Omite 100% dos dados de proprietário e taxas de comissão.
     """
@@ -2060,64 +2465,115 @@ def portal_xml_feed_view(request):
     log_security_event(
         action='data_export',
         target='portal_xml_feed',
-        details='Exportação pública de imóveis disponíveis via Feed XML de Portais.',
+        details='Exportação pública de imóveis disponíveis via Feed XML de Portais (VRSync).',
         request=request,
     )
 
+    tx_map = {
+        'sale': 'For Sale',
+        'rent': 'For Rent',
+        'both': 'Sale/Rent',
+    }
+    type_map = {
+        'apartment': 'Residential / Apartment',
+        'house': 'Residential / Home',
+        'penthouse': 'Residential / Penthouse',
+        'land': 'Residential / Land Lot',
+        'commercial': 'Commercial / Office',
+        'studio': 'Residential / Flat',
+        'rural': 'Residential / Farm Ranch',
+    }
+    portal_media_base = getattr(settings, 'PORTAL_MEDIA_BASE_URL', '').rstrip('/')
+
     xml_lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
-        '<Carga xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">',
-        '  <Imoveis>'
+        '<ListingDataFeed xmlns="http://www.vivareal.com/schemas/1.0/VRSync" '
+        'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+        'xsi:schemaLocation="http://www.vivareal.com/schemas/1.0/VRSync http://xml.vivareal.com/vrsync.xsd">',
+        '  <Header>',
+        '    <Provider>ImobiCRM</Provider>',
+        '    <Email>contato@imobicrm.com.br</Email>',
+        '    <ContactName>Equipe Comercial ImobiCRM</ContactName>',
+        f'    <PublishDate>{timezone.now().strftime("%Y-%m-%dT%H:%M:%S")}</PublishDate>',
+        '  </Header>',
+        '  <Listings>',
     ]
 
     for prop in props_list:
-        xml_lines.append('    <Imovel>')
-        xml_lines.append(f'      <CodigoImovel>{xml_escape(str(prop.code or ""))}</CodigoImovel>')
-        xml_lines.append(f'      <TipoImovel>{xml_escape(str(prop.get_property_type_display()))}</TipoImovel>')
-        xml_lines.append(f'      <Finalidade>{xml_escape(str(prop.get_transaction_type_display()))}</Finalidade>')
-        xml_lines.append(f'      <Titulo><![CDATA[{_safe_cdata(prop.title)}]]></Titulo>')
-        xml_lines.append(f'      <Descricao><![CDATA[{_safe_cdata(prop.description or "")}]]></Descricao>')
-        xml_lines.append(f'      <PrecoVenda>{prop.sale_price:.2f}</PrecoVenda>')
-        xml_lines.append(f'      <PrecoLocacao>{prop.rental_price:.2f}</PrecoLocacao>')
-        xml_lines.append(f'      <TaxaCondominio>{prop.condo_fee:.2f}</TaxaCondominio>')
-        xml_lines.append(f'      <ValorIPTU>{prop.iptu:.2f}</ValorIPTU>')
-        xml_lines.append(f'      <Bairro><![CDATA[{_safe_cdata(prop.neighborhood)}]]></Bairro>')
-        xml_lines.append(f'      <Cidade><![CDATA[{_safe_cdata(prop.city)}]]></Cidade>')
-        xml_lines.append(f'      <Estado>{xml_escape(str(prop.state or ""))}</Estado>')
-        xml_lines.append(f'      <AreaUtil>{prop.usable_area:.2f}</AreaUtil>')
-        xml_lines.append(f'      <AreaTotal>{prop.total_area:.2f}</AreaTotal>')
-        xml_lines.append(f'      <QtdQuartos>{prop.bedrooms}</QtdQuartos>')
-        xml_lines.append(f'      <QtdSuites>{prop.suites}</QtdSuites>')
-        xml_lines.append(f'      <QtdBanheiros>{prop.bathrooms}</QtdBanheiros>')
-        xml_lines.append(f'      <QtdVagas>{prop.parking_spaces}</QtdVagas>')
+        tx_type = tx_map.get(prop.transaction_type, 'For Sale')
+        vrsync_prop_type = type_map.get(prop.property_type, 'Residential / Apartment')
+        state_abbr = xml_escape(str(prop.state or 'MA').strip()[:2].upper())
 
-        xml_lines.append('      <Diferenciais>')
-        if prop.pets_allowed:
-            xml_lines.append('        <Diferencial>Aceita Pets</Diferencial>')
-        if prop.gourmet_balcony:
-            xml_lines.append('        <Diferencial>Varanda Gourmet</Diferencial>')
-        if prop.pool:
-            xml_lines.append('        <Diferencial>Piscina</Diferencial>')
-        if prop.gym:
-            xml_lines.append('        <Diferencial>Academia</Diferencial>')
-        if prop.elevator:
-            xml_lines.append('        <Diferencial>Elevador</Diferencial>')
-        if prop.morning_sun:
-            xml_lines.append('        <Diferencial>Sol da Manhã</Diferencial>')
-        xml_lines.append('      </Diferenciais>')
+        xml_lines.append('    <Listing>')
+        xml_lines.append(f'      <ListingID>{xml_escape(str(prop.code or ""))}</ListingID>')
+        xml_lines.append(f'      <Title><![CDATA[{_safe_cdata(prop.title)}]]></Title>')
+        xml_lines.append(f'      <TransactionType>{tx_type}</TransactionType>')
+        xml_lines.append('      <PublicationType>STANDARD</PublicationType>')
 
-        xml_lines.append('      <Fotos>')
+        xml_lines.append('      <Media>')
         for img in prop.images.all():
             if img.image:
-                img_url = request.build_absolute_uri(img.image.url)
-                principal = '1' if img.is_featured else '0'
-                xml_lines.append(f'        <Foto Principal="{principal}"><![CDATA[{_safe_cdata(img_url)}]]></Foto>')
-        xml_lines.append('      </Fotos>')
+                if portal_media_base:
+                    media_url = f"{portal_media_base}/{img.image.name.lstrip('/')}"
+                else:
+                    media_url = request.build_absolute_uri(
+                        reverse('portal_property_image', kwargs={'image_id': img.id})
+                    )
+                primary_attr = 'true' if img.is_featured else 'false'
+                xml_lines.append(f'        <Item medium="image" primary="{primary_attr}">{xml_escape(media_url)}</Item>')
+        xml_lines.append('      </Media>')
 
-        xml_lines.append('    </Imovel>')
+        xml_lines.append('      <Details>')
+        xml_lines.append(f'        <PropertyType>{vrsync_prop_type}</PropertyType>')
+        xml_lines.append(f'        <Description><![CDATA[{_safe_cdata(prop.description or "")}]]></Description>')
+        if prop.transaction_type in ('sale', 'both'):
+            xml_lines.append(f'        <ListPrice currency="BRL">{_format_vrsync_number(prop.sale_price)}</ListPrice>')
+        if prop.transaction_type in ('rent', 'both'):
+            xml_lines.append(
+                f'        <RentalPrice currency="BRL" period="Monthly">{_format_vrsync_number(prop.rental_price)}</RentalPrice>'
+            )
+        xml_lines.append(
+            f'        <PropertyAdministrationFee currency="BRL">{_format_vrsync_number(prop.condo_fee)}</PropertyAdministrationFee>'
+        )
+        xml_lines.append(f'        <YearlyTax currency="BRL">{_format_vrsync_number(prop.iptu)}</YearlyTax>')
+        xml_lines.append(f'        <LivingArea unit="square metres">{_format_vrsync_number(prop.usable_area)}</LivingArea>')
+        xml_lines.append(f'        <LotArea unit="square metres">{_format_vrsync_number(prop.total_area)}</LotArea>')
+        xml_lines.append(f'        <Bedrooms>{prop.bedrooms}</Bedrooms>')
+        xml_lines.append(f'        <Suites>{prop.suites}</Suites>')
+        xml_lines.append(f'        <Bathrooms>{prop.bathrooms}</Bathrooms>')
+        xml_lines.append(f'        <Garage type="Parking Space">{prop.parking_spaces}</Garage>')
 
-    xml_lines.append('  </Imoveis>')
-    xml_lines.append('</Carga>')
+        xml_lines.append('        <Features>')
+        if prop.pets_allowed:
+            xml_lines.append('          <Feature>Pets Allowed</Feature>')
+        if prop.gourmet_balcony:
+            xml_lines.append('          <Feature>Gourmet Balcony</Feature>')
+        if prop.pool:
+            xml_lines.append('          <Feature>Pool</Feature>')
+        if prop.gym:
+            xml_lines.append('          <Feature>Gym</Feature>')
+        if prop.elevator:
+            xml_lines.append('          <Feature>Elevator</Feature>')
+        if prop.morning_sun:
+            xml_lines.append('          <Feature>Morning Sun</Feature>')
+        xml_lines.append('        </Features>')
+        xml_lines.append('      </Details>')
+
+        xml_lines.append('      <Location displayAddress="Neighborhood">')
+        xml_lines.append('        <Country abbreviation="BR">Brasil</Country>')
+        xml_lines.append(f'        <State abbreviation="{state_abbr}">{state_abbr}</State>')
+        xml_lines.append(f'        <City><![CDATA[{_safe_cdata(prop.city)}]]></City>')
+        if prop.neighborhood:
+            xml_lines.append(f'        <Neighborhood><![CDATA[{_safe_cdata(prop.neighborhood)}]]></Neighborhood>')
+        xml_lines.append('      </Location>')
+
+        xml_lines.append('      <ContactInfo>')
+        xml_lines.append('        <Name>Equipe Comercial ImobiCRM</Name>')
+        xml_lines.append('      </ContactInfo>')
+        xml_lines.append('    </Listing>')
+
+    xml_lines.append('  </Listings>')
+    xml_lines.append('</ListingDataFeed>')
 
     xml_content = '\n'.join(xml_lines)
     return HttpResponse(xml_content, content_type='application/xml; charset=utf-8')
@@ -2241,21 +2697,20 @@ def lead_template_message_view(request, lead_id, template_id):
         raise Http404("Modelo não encontrado.")
 
     wa_url = template.render_url(lead, agent=request.user)
+    if not wa_url or wa_url == '#':
+        messages.error(request, 'Telefone do cliente inválido para WhatsApp.')
+        return redirect('kanban')
 
     InteractionLog.objects.create(
         lead=lead,
         user=request.user,
         action_type='whatsapp_sent',
-        content=f"💬 Disparo de WhatsApp utilizando o modelo '{template.title}'."
+        content=f"💬 Início de contato no WhatsApp (link aberto) utilizando o modelo '{template.title}'."
     )
     lead.last_contact_at = timezone.now()
-    lead.save()
+    lead.save(update_fields=['last_contact_at', 'updated_at'])
 
-    if wa_url and wa_url != '#':
-        return redirect(wa_url)
-
-    messages.error(request, 'Telefone do cliente inválido para WhatsApp.')
-    return redirect('kanban')
+    return redirect(wa_url)
 
 
 # ==========================================
@@ -2553,21 +3008,36 @@ def client_preferences_save_view(request, person_id):
     if not can_access_person(request.user, person):
         raise Http404("Contato não encontrado na sua carteira.")
 
+    safe_ref = get_safe_redirect_url(request, request.META.get('HTTP_REFERER'), reverse('contact_list'))
+
     raw_locations = request.POST.get('preferred_locations', '')
     preferred_locations = [x.strip() for x in raw_locations.split(',') if x.strip()]
     property_types = request.POST.getlist('property_types')
+
+    try:
+        min_price = parse_brl_decimal(request.POST.get('min_price'), default=Decimal('0.00'))
+        max_price = parse_brl_decimal(request.POST.get('max_price'), default=Decimal('0.00'))
+        min_area_m2 = parse_brl_decimal(request.POST.get('min_area_m2'), default=Decimal('0.00'))
+        min_bedrooms = _parse_strict_non_negative_int(request.POST.get('min_bedrooms'), 'Quartos mínimos', default=0)
+        min_suites = _parse_strict_non_negative_int(request.POST.get('min_suites'), 'Suítes mínimas', default=0)
+        min_parking_spaces = _parse_strict_non_negative_int(
+            request.POST.get('min_parking_spaces'), 'Vagas mínimas', default=0
+        )
+    except ValueError as exc:
+        messages.error(request, str(exc))
+        return redirect(safe_ref)
 
     defaults = {
         'transaction_type': request.POST.get('transaction_type', 'buy'),
         'property_types': property_types,
         'preferred_locations': preferred_locations,
-        'min_price': parse_brl_decimal(request.POST.get('min_price')),
-        'max_price': parse_brl_decimal(request.POST.get('max_price')),
+        'min_price': min_price,
+        'max_price': max_price,
         'payment_method': request.POST.get('payment_method', 'cash'),
-        'min_bedrooms': int(request.POST.get('min_bedrooms') or 0),
-        'min_suites': int(request.POST.get('min_suites') or 0),
-        'min_parking_spaces': int(request.POST.get('min_parking_spaces') or 0),
-        'min_area_m2': request.POST.get('min_area_m2') or 0.00,
+        'min_bedrooms': min_bedrooms,
+        'min_suites': min_suites,
+        'min_parking_spaces': min_parking_spaces,
+        'min_area_m2': min_area_m2,
         'pets_allowed': 'pets_allowed' in request.POST,
         'gourmet_balcony': 'gourmet_balcony' in request.POST,
         'pool_or_leisure': 'pool_or_leisure' in request.POST,
@@ -2578,7 +3048,6 @@ def client_preferences_save_view(request, person_id):
 
     ClientPreference.objects.update_or_create(person=person, defaults=defaults)
     messages.success(request, f'Preferências de {person.name} atualizadas com sucesso!')
-    safe_ref = get_safe_redirect_url(request, request.META.get('HTTP_REFERER'), reverse('contact_list'))
     return redirect(safe_ref)
 
 

@@ -1,5 +1,6 @@
 import logging
 from datetime import timedelta
+from django.contrib.auth.models import User
 from django.utils import timezone
 from django.conf import settings
 from google.oauth2.credentials import Credentials
@@ -9,6 +10,19 @@ from core.models import CalendarIntegration, PropertyVisit
 logger = logging.getLogger(__name__)
 
 CALENDAR_SCOPES = ['https://www.googleapis.com/auth/calendar.events']
+
+
+def _get_http_error_status(exc) -> int | None:
+    """Extrai o código HTTP de exceções da Google API (HttpError ou similares)."""
+    status = getattr(getattr(exc, 'resp', None), 'status', None)
+    if status is None:
+        status = getattr(exc, 'status_code', None)
+    if status is None:
+        return None
+    try:
+        return int(status)
+    except (TypeError, ValueError):
+        return None
 
 
 def get_calendar_service_for_user(user):
@@ -80,14 +94,25 @@ def format_visit_event_body(visit):
     }
 
 
-def sync_visit_to_google(visit_id):
+def sync_visit_to_google(visit_id, previous_agent_id=None, previous_event_id=None):
     """
     Sincroniza uma visita específica com o Google Calendar do corretor responsável.
     Insere, atualiza (patch) ou remove (delete) conforme o status e google_event_id.
     """
     try:
         visit = PropertyVisit.objects.select_related('agent', 'visit_property', 'lead', 'lead__client').filter(pk=visit_id).first()
-        if not visit or not visit.agent:
+        if not visit:
+            return None
+
+        if previous_agent_id and previous_event_id and previous_agent_id != visit.agent_id:
+            prev_agent = User.objects.filter(pk=previous_agent_id).first()
+            if prev_agent:
+                delete_visit_from_google(prev_agent, previous_event_id)
+            if visit.google_event_id == previous_event_id:
+                visit.google_event_id = None
+                PropertyVisit.objects.filter(pk=visit.pk, google_event_id=previous_event_id).update(google_event_id=None)
+
+        if not visit.agent:
             return None
 
         service, integration = get_calendar_service_for_user(visit.agent)
@@ -118,9 +143,18 @@ def sync_visit_to_google(visit_id):
                 ).execute()
                 return updated_event.get('id')
             except Exception as e:
-                logger.warning(f"Erro ao atualizar evento no Google Calendar, tentando recriar: {e}")
-                # Se falhar (ex: 404 evento deletado manualmente no Google), recria abaixo
-                visit.google_event_id = None
+                status_code = _get_http_error_status(e)
+                if status_code in (404, 410):
+                    logger.warning(
+                        f"Evento {visit.google_event_id} não encontrado no Google Calendar (HTTP {status_code}), recriando: {e}"
+                    )
+                    visit.google_event_id = None
+                    PropertyVisit.objects.filter(pk=visit.pk).update(google_event_id=None)
+                else:
+                    logger.warning(
+                        f"Erro ao atualizar evento {visit.google_event_id} no Google Calendar (status={status_code}), mantendo ID sem recriar: {e}"
+                    )
+                    return None
 
         if not visit.google_event_id:
             created_event = service.events().insert(

@@ -344,9 +344,9 @@ def _extract_from_json_ld(blocks: list[str]) -> dict:
             if isinstance(offers, dict) and not extracted.get('price'):
                 price_val = offers.get('price') or offers.get('lowPrice')
                 if price_val is not None:
-                    extracted['price'] = parse_brl_decimal(price_val)
+                    extracted['price'] = parse_brl_decimal(price_val, strict=False)
             elif node.get('price') is not None and not extracted.get('price'):
-                extracted['price'] = parse_brl_decimal(node.get('price'))
+                extracted['price'] = parse_brl_decimal(node.get('price'), strict=False)
 
             if not extracted.get('bedrooms'):
                 rooms = node.get('numberOfBedrooms') or node.get('numberOfRooms')
@@ -369,7 +369,7 @@ def _extract_from_json_ld(blocks: list[str]) -> dict:
                 if isinstance(floor_size, dict):
                     floor_size = floor_size.get('value')
                 if floor_size is not None:
-                    parsed_area = parse_brl_decimal(floor_size)
+                    parsed_area = parse_brl_decimal(floor_size, strict=False)
                     if parsed_area > 0:
                         extracted['area_m2'] = (
                             str(int(parsed_area)) if parsed_area % 1 == 0 else str(parsed_area)
@@ -444,14 +444,14 @@ def extract_property_from_html(html_text: str, source_url: str) -> dict:
     if price_dec <= 0:
         for meta_key in ('product:price:amount', 'og:price:amount', 'price'):
             if meta.get(meta_key):
-                candidate = parse_brl_decimal(meta[meta_key])
+                candidate = parse_brl_decimal(meta[meta_key], strict=False)
                 if candidate > 0:
                     price_dec = candidate
                     break
     if price_dec <= 0:
         price_match = re.search(r'R\$\s*([\d\.]+(?:,\d{2})?)', combined_text)
         if price_match:
-            price_dec = parse_brl_decimal(price_match.group(1))
+            price_dec = parse_brl_decimal(price_match.group(1), strict=False)
 
     bedrooms = ld_data.get('bedrooms') or _regex_extract_first_int(
         r'(\d+)\s*(?:quartos?|dormit[oó]rios?|qts?)\b',
@@ -475,7 +475,7 @@ def extract_property_from_html(html_text: str, source_url: str) -> dict:
             re.IGNORECASE,
         )
         if area_match:
-            area_dec = parse_brl_decimal(area_match.group(1))
+            area_dec = parse_brl_decimal(area_match.group(1), strict=False)
             if area_dec > 0:
                 area_m2 = str(int(area_dec)) if area_dec % 1 == 0 else str(area_dec)
 

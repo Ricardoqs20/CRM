@@ -39,7 +39,13 @@ def format_whatsapp_phone(phone: str) -> str:
     return digits if len(digits) >= 8 else ''
 
 
-def parse_brl_decimal(value, default: Decimal = Decimal('0.00')) -> Decimal:
+def parse_brl_decimal(
+    value,
+    default: Decimal = Decimal('0.00'),
+    *,
+    strict: bool = True,
+    allow_negative: bool = False,
+) -> Decimal:
     """
     Converte strings monetárias brasileiras ou numéricas em Decimal válido.
     Exemplos:
@@ -51,43 +57,78 @@ def parse_brl_decimal(value, default: Decimal = Decimal('0.00')) -> Decimal:
       - "1.250," -> Decimal('1250')
       - "" / None -> default
     """
+    def _invalid() -> Decimal:
+        if strict:
+            raise ValueError(f'Valor monetário inválido: "{value}".')
+        return default
+
     if value is None:
         return default
+    if isinstance(value, bool):
+        return _invalid()
     if isinstance(value, Decimal):
+        if not value.is_finite() or (not allow_negative and value < 0):
+            return _invalid()
         return value
     if isinstance(value, (int, float)):
         try:
-            return Decimal(str(value))
-        except InvalidOperation:
-            return default
+            dec = Decimal(str(value))
+        except (InvalidOperation, ValueError):
+            return _invalid()
+        if not dec.is_finite() or (not allow_negative and dec < 0):
+            return _invalid()
+        return dec
+    if not isinstance(value, str):
+        return _invalid()
 
-    raw = str(value).replace('\xa0', '').replace(' ', '').strip()
-    if not raw:
-        return default
-
-    cleaned = raw.replace('R$', '').strip()
-    if cleaned.endswith(','):
-        cleaned = cleaned.rstrip(',')
+    cleaned = re.sub(r'[\s\xa0]+', '', value)
     if not cleaned:
         return default
 
-    if ',' in cleaned and '.' in cleaned:
-        # Formato pt-BR completo: 1.250.000,50
-        cleaned = cleaned.replace('.', '').replace(',', '.')
-    elif ',' in cleaned:
-        # Formato com vírgula decimal: 85,50 / 0,50 / 4,75
-        cleaned = cleaned.replace(',', '.')
-    elif '.' in cleaned:
-        parts = cleaned.split('.')
-        # Se houver múltiplos pontos (1.250.000) ou exatamente 3 dígitos após o ponto (500.000),
-        # trata como separador de milhar brasileiro.
-        if len(parts) > 2 or (len(parts) == 2 and len(parts[1]) == 3 and parts[1].isdigit()):
-            cleaned = ''.join(parts)
+    sign = ''
+    if cleaned.startswith(('+', '-')):
+        sign = cleaned[0]
+        cleaned = cleaned[1:]
+
+    if cleaned.startswith('R$'):
+        cleaned = cleaned[2:]
+        if not sign and cleaned.startswith(('+', '-')):
+            sign = cleaned[0]
+            cleaned = cleaned[1:]
+
+    if not cleaned:
+        return default if not sign else _invalid()
+
+    if sign == '-' and not allow_negative:
+        return _invalid()
+
+    normalized = None
+    if re.fullmatch(r'\d+', cleaned):
+        normalized = cleaned
+    elif re.fullmatch(r'\d{1,3}(?:\.\d{3})+,\d*', cleaned):
+        normalized = cleaned.replace('.', '').replace(',', '.').rstrip('.')
+    elif re.fullmatch(r'\d+,\d*', cleaned):
+        normalized = cleaned.replace(',', '.').rstrip('.')
+    elif re.fullmatch(r'\d{1,3}(?:\.\d{3}){2,}', cleaned):
+        normalized = cleaned.replace('.', '')
+    elif re.fullmatch(r'\d+\.\d+', cleaned):
+        left, right = cleaned.split('.')
+        if len(right) == 3 and len(left) <= 3 and int(left) > 0:
+            normalized = f'{left}{right}'
+        else:
+            normalized = cleaned
+
+    if not normalized:
+        return _invalid()
 
     try:
-        return Decimal(cleaned)
-    except InvalidOperation:
-        return default
+        dec = Decimal(f'{sign}{normalized}')
+    except (InvalidOperation, ValueError):
+        return _invalid()
+
+    if not dec.is_finite() or (not allow_negative and dec < 0):
+        return _invalid()
+    return dec
 
 
 def format_brl(value, force_cents: bool = False) -> str:
@@ -96,7 +137,7 @@ def format_brl(value, force_cents: bool = False) -> str:
       - 500000 -> "500.000" (ou "500.000,00" se force_cents=True)
       - 500000.50 -> "500.000,50"
     """
-    dec = parse_brl_decimal(value, default=Decimal('0.00'))
+    dec = parse_brl_decimal(value, default=Decimal('0.00'), strict=False, allow_negative=True)
     is_negative = dec < 0
     dec = abs(dec)
 

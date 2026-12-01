@@ -106,6 +106,7 @@ MIDDLEWARE = [
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'core.middleware.AuthenticatedNoStoreMiddleware',
+    'core.middleware.AuthRateLimitMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
@@ -151,17 +152,45 @@ else:
     }
 
 # Cache (usado pelo Rate Limiting e controles de segurança)
-CACHES = {
-    'default': {
-        'BACKEND': os.environ.get(
-            'CACHE_BACKEND',
-            'django.core.cache.backends.locmem.LocMemCache',
-        ),
-        'LOCATION': os.environ.get('CACHE_LOCATION', 'imobicrm-security-cache'),
-    }
-}
+REDIS_URL = os.environ.get('REDIS_URL', '').strip()
+_explicit_cache_backend = os.environ.get('CACHE_BACKEND', '').strip()
 
-# Django REST Framework — Autenticação exigida por padrão
+if REDIS_URL:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+            'LOCATION': REDIS_URL,
+        }
+    }
+elif _explicit_cache_backend:
+    CACHES = {
+        'default': {
+            'BACKEND': _explicit_cache_backend,
+            'LOCATION': os.environ.get('CACHE_LOCATION', 'imobicrm-security-cache'),
+        }
+    }
+elif not DEBUG:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.db.DatabaseCache',
+            'LOCATION': os.environ.get('CACHE_LOCATION', 'imobicrm_security_cache'),
+        }
+    }
+else:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+            'LOCATION': os.environ.get('CACHE_LOCATION', 'imobicrm-security-cache'),
+        }
+    }
+
+# Quantidade de proxies reversos confiáveis à frente da aplicação (ex: Nginx/ALB)
+try:
+    TRUSTED_PROXY_COUNT = max(0, int(os.environ.get('TRUSTED_PROXY_COUNT', '1')))
+except ValueError:
+    TRUSTED_PROXY_COUNT = 1
+
+# Django REST Framework — Autenticação exigida por padrão e rate limit uniforme
 REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
@@ -170,6 +199,14 @@ REST_FRAMEWORK = {
         'rest_framework.authentication.SessionAuthentication',
         'rest_framework.authentication.BasicAuthentication',
     ],
+    'DEFAULT_THROTTLE_CLASSES': [
+        'rest_framework.throttling.AnonRateThrottle',
+        'rest_framework.throttling.UserRateThrottle',
+    ],
+    'DEFAULT_THROTTLE_RATES': {
+        'anon': os.environ.get('DRF_THROTTLE_ANON', '30/minute'),
+        'user': os.environ.get('DRF_THROTTLE_USER', '120/minute'),
+    },
 }
 
 # Password validation
@@ -215,6 +252,11 @@ AWS_S3_CUSTOM_DOMAIN = os.environ.get('AWS_S3_CUSTOM_DOMAIN', '').strip() or Non
 AWS_S3_FILE_OVERWRITE = False
 AWS_DEFAULT_ACL = None
 AWS_QUERYSTRING_AUTH = os.environ.get('AWS_QUERYSTRING_AUTH', 'True').strip().lower() in ('1', 'true', 'yes')
+PORTAL_MEDIA_BASE_URL = os.environ.get('PORTAL_MEDIA_BASE_URL', '').strip().rstrip('/')
+try:
+    AWS_QUERYSTRING_EXPIRE = max(300, int(os.environ.get('AWS_QUERYSTRING_EXPIRE', '604800')))
+except ValueError:
+    AWS_QUERYSTRING_EXPIRE = 604800
 
 if AWS_STORAGE_BUCKET_NAME:
     if 'storages' not in INSTALLED_APPS:
@@ -225,6 +267,7 @@ if AWS_STORAGE_BUCKET_NAME:
         'file_overwrite': AWS_S3_FILE_OVERWRITE,
         'default_acl': AWS_DEFAULT_ACL,
         'querystring_auth': AWS_QUERYSTRING_AUTH,
+        'querystring_expire': AWS_QUERYSTRING_EXPIRE,
     }
     if AWS_S3_CUSTOM_DOMAIN:
         s3_options['custom_domain'] = AWS_S3_CUSTOM_DOMAIN

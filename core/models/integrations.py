@@ -144,3 +144,51 @@ class WhatsAppTemplate(models.Model):
         rendered_text = self.render_text(lead, property_obj, agent)
         encoded_msg = urllib.parse.quote(rendered_text)
         return f"https://wa.me/{digits}?text={encoded_msg}"
+
+
+class WebhookDelivery(models.Model):
+    """Registro idempotente de entregas de webhooks de entrada"""
+    source = models.CharField(max_length=64, default='webhook', db_index=True, verbose_name='Origem / Canal')
+    external_event_id = models.CharField(max_length=255, verbose_name='ID Externo / Idempotência')
+    payload_hash = models.CharField(max_length=64, blank=True, default='', verbose_name='Hash do Payload')
+    lead = models.ForeignKey(
+        'core.PropertyLead',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='webhook_deliveries',
+        verbose_name='Lead Criado',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = 'Entrega de Webhook'
+        verbose_name_plural = 'Entregas de Webhook'
+        constraints = [
+            models.UniqueConstraint(fields=['source', 'external_event_id'], name='uniq_webhook_source_event_id'),
+        ]
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.source}:{self.external_event_id}"
+
+
+class LeadRouterState(models.Model):
+    """Estado persistente e transacional da roleta de distribuição de leads"""
+    scope = models.CharField(max_length=64, unique=True, default='default', verbose_name='Escopo da Roleta')
+    last_agent = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='+',
+        verbose_name='Último Corretor Atribuído',
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Estado da Roleta de Leads'
+        verbose_name_plural = 'Estados da Roleta de Leads'
+
+    def __str__(self):
+        return f"Roleta ({self.scope}) -> {self.last_agent or 'Nenhum'}"

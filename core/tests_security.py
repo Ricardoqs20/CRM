@@ -1688,3 +1688,505 @@ class Phase2ALGPDComplianceTests(TestCase):
         self.assertIn('"storage"', res_logout.headers.get('Clear-Site-Data', ''))
 
 
+class Phase2BIntegrationsConcurrencyHTTPTests(TestCase):
+    """Testes de aceitação da Fase 2B (A20-A23, M3-M5)."""
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+
+        self.manager = User.objects.create_user(username='p2b_manager', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.manager, role='manager', is_approved=True)
+
+        self.agent_a = User.objects.create_user(username='p2b_agent_a', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_a, role='agent', is_approved=True)
+
+        self.agent_b = User.objects.create_user(username='p2b_agent_b', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_b, role='agent', is_approved=True)
+
+        self.pipeline = Pipeline.objects.create(name='Funil Fase 2B', is_default=True)
+        self.stage_open = Stage.objects.create(pipeline=self.pipeline, name='1. Novo Lead', order=1, stage_type='open')
+
+    def tearDown(self):
+        cache.clear()
+
+    @override_settings(WEBHOOK_API_KEY='fase2b-webhook-secret')
+    def test_a20_webhook_idempotency_and_round_robin_router_state(self):
+        from core.models import InteractionLog, LeadRouterState, WebhookDelivery
+
+        payload = {
+            'name': 'Lead Idempotente',
+            'phone': '(98) 98123-4567',
+            'email': 'idempotente@exemplo.com',
+            'origin': 'portal_zap',
+            'notes': 'Interessado no lançamento.',
+            'budget': '650.000',
+        }
+        headers = {
+            'HTTP_X_API_KEY': 'fase2b-webhook-secret',
+            'HTTP_IDEMPOTENCY_KEY': 'evt-zap-2026-001',
+        }
+
+        res1 = self.client.post(
+            reverse('webhook_lead_ingest'),
+            data=json.dumps(payload),
+            content_type='application/json',
+            **headers,
+        )
+        self.assertEqual(res1.status_code, 201)
+        data1 = res1.json()
+        self.assertFalse(data1['duplicate'])
+        lead_id = data1['lead_id']
+
+        # Reentrega com mesmo Idempotency-Key reutiliza lead existente sem duplicar
+        res2 = self.client.post(
+            reverse('webhook_lead_ingest'),
+            data=json.dumps(payload),
+            content_type='application/json',
+            **headers,
+        )
+        self.assertEqual(res2.status_code, 200)
+        data2 = res2.json()
+        self.assertTrue(data2['duplicate'])
+        self.assertEqual(data2['lead_id'], lead_id)
+        self.assertEqual(PropertyLead.objects.filter(client__name='Lead Idempotente').count(), 1)
+        self.assertEqual(WebhookDelivery.objects.count(), 1)
+        self.assertEqual(InteractionLog.objects.filter(lead_id=lead_id).count(), 1)
+
+        # Segundo evento distinto avança na roleta persistida (LeadRouterState)
+        res3 = self.client.post(
+            reverse('webhook_lead_ingest'),
+            data=json.dumps({
+                'name': 'Lead Roleta 2',
+                'phone': '(98) 98123-9999',
+                'origin': 'portal_zap',
+            }),
+            content_type='application/json',
+            HTTP_X_API_KEY='fase2b-webhook-secret',
+            HTTP_IDEMPOTENCY_KEY='evt-zap-2026-002',
+        )
+        self.assertEqual(res3.status_code, 201)
+        data3 = res3.json()
+        self.assertNotEqual(data3['assigned_agent'], data1['assigned_agent'])
+        state = LeadRouterState.objects.get(scope='default')
+        self.assertEqual(state.last_agent.username, data3['assigned_agent'])
+
+    def test_a22_exclusive_physical_key_custody_and_overdue_timer_preservation(self):
+        from core.models import KeyCustodyConflictError, PropertyKeyCustody, PropertyKeyMovement, withdraw_property_key
+
+        prop = Property.objects.create(
+            code='KEY2B01',
+            title='Apartamento Chave Unica',
+            neighborhood='Calhau',
+            sale_price=500000,
+            captured_by=self.agent_a,
+        )
+        person_a = Person.objects.create(name='Cliente Chave A', phone='98988881111', assigned_agent=self.agent_a)
+        lead_a = PropertyLead.objects.create(
+            title='Lead Chave A', client=person_a, pipeline=self.pipeline, stage=self.stage_open, agent=self.agent_a
+        )
+        visit_a = PropertyVisit.objects.create(
+            lead=lead_a, visit_property=prop, agent=self.agent_a, scheduled_date=timezone.now() + timedelta(hours=2)
+        )
+
+        # Corretor A retira a chave via POST
+        self.client.force_login(self.agent_a)
+        res_w1 = self.client.post(
+            reverse('visit_key_action', kwargs={'visit_id': visit_a.id}),
+            {'action_type': 'withdraw'},
+            HTTP_ACCEPT='application/json',
+        )
+        self.assertEqual(res_w1.status_code, 302)
+        custody = PropertyKeyCustody.objects.get(property=prop)
+        self.assertEqual(custody.status, 'with_agent')
+        self.assertEqual(custody.current_holder, self.agent_a)
+        original_withdrawn_at = custody.withdrawn_at
+
+        # Repetir retirada pelo mesmo corretor NÃO reinicia withdrawn_at e lança conflito
+        res_dup = self.client.post(
+            reverse('visit_key_action', kwargs={'visit_id': visit_a.id}),
+            {'action_type': 'withdraw'},
+            HTTP_ACCEPT='application/json',
+        )
+        self.assertEqual(res_dup.status_code, 409)
+        custody.refresh_from_db()
+        self.assertEqual(custody.withdrawn_at, original_withdrawn_at)
+
+        # Outro corretor (agent_b) NÃO consegue retirar a mesma chave simultaneamente
+        with self.assertRaises(KeyCustodyConflictError):
+            withdraw_property_key(prop, holder=self.agent_b, actor=self.agent_b)
+
+        # Agendamento simultâneo pelo corretor B pedindo key_status='with_agent' é bloqueado
+        person_b = Person.objects.create(name='Cliente Chave B', phone='98988882222', assigned_agent=self.agent_b)
+        lead_b = PropertyLead.objects.create(
+            title='Lead Chave B', client=person_b, pipeline=self.pipeline, stage=self.stage_open, agent=self.agent_b
+        )
+        self.client.force_login(self.agent_b)
+        res_sched_conflict = self.client.post(
+            reverse('visit_schedule_create'),
+            {
+                'lead_id': lead_b.id,
+                'property_id': prop.id,
+                'scheduled_date_date': (timezone.localdate() + timedelta(days=1)).isoformat(),
+                'scheduled_date_time': '10:00',
+                'key_status': 'with_agent',
+            },
+        )
+        self.assertEqual(res_sched_conflict.status_code, 302)
+        self.assertEqual(PropertyVisit.objects.filter(lead=lead_b).count(), 0)
+
+        # Gestor ou Corretor A devolve a chave; histórico imutável mantém withdraw + return
+        self.client.force_login(self.agent_a)
+        res_ret = self.client.post(
+            reverse('visit_key_action', kwargs={'visit_id': visit_a.id}),
+            {'action_type': 'return'},
+        )
+        self.assertEqual(res_ret.status_code, 302)
+        custody.refresh_from_db()
+        self.assertEqual(custody.status, 'available')
+        self.assertEqual(PropertyKeyMovement.objects.filter(property=prop).count(), 2)
+
+    def test_a21_calendar_sync_on_commit_no_overwrite_and_error_classification(self):
+        from unittest.mock import MagicMock
+        from core.calendar_sync import sync_visit_to_google
+
+        prop = Property.objects.create(
+            code='GCAL2B',
+            title='Casa Google Sync',
+            neighborhood='Renascença',
+            sale_price=800000,
+            captured_by=self.agent_a,
+        )
+        person = Person.objects.create(name='Cliente Sync', phone='98987771234', assigned_agent=self.agent_a)
+        lead = PropertyLead.objects.create(
+            title='Lead Sync', client=person, pipeline=self.pipeline, stage=self.stage_open, agent=self.agent_a
+        )
+        integ_a = CalendarIntegration.objects.create(
+            user=self.agent_a, google_connected=True, google_access_token='tok-a', google_refresh_token='ref-a'
+        )
+        integ_b = CalendarIntegration.objects.create(
+            user=self.agent_b, google_connected=True, google_access_token='tok-b', google_refresh_token='ref-b'
+        )
+
+        mock_service_a = MagicMock()
+        mock_service_a.events.return_value.insert.return_value.execute.return_value = {'id': 'gcal-evt-unique-1'}
+
+        # 1. Agendamento com key_status='with_agent' roda sync apenas no on_commit e não sobrescreve google_event_id
+        self.client.force_login(self.agent_a)
+        with patch('core.calendar_sync.get_calendar_service_for_user', return_value=(mock_service_a, integ_a)):
+            with self.captureOnCommitCallbacks(execute=True):
+                res = self.client.post(
+                    reverse('visit_schedule_create'),
+                    {
+                        'lead_id': lead.id,
+                        'property_id': prop.id,
+                        'scheduled_date_date': (timezone.localdate() + timedelta(days=2)).isoformat(),
+                        'scheduled_date_time': '15:00',
+                        'key_status': 'with_agent',
+                    },
+                )
+        self.assertEqual(res.status_code, 302)
+        visit = PropertyVisit.objects.get(lead=lead)
+        visit.refresh_from_db()
+        self.assertEqual(visit.google_event_id, 'gcal-evt-unique-1')
+        self.assertEqual(visit.key_status, 'with_agent')
+        self.assertEqual(mock_service_a.events.return_value.insert.call_count, 1)
+
+        # 2. Erro transitório 503 no patch() NÃO recria nem duplica evento
+        transient_err = RuntimeError('Service Unavailable')
+        transient_err.resp = type('Resp', (), {'status': 503})()
+        mock_service_a.events.return_value.patch.return_value.execute.side_effect = transient_err
+        mock_service_a.events.return_value.insert.reset_mock()
+
+        with patch('core.calendar_sync.get_calendar_service_for_user', return_value=(mock_service_a, integ_a)):
+            sync_visit_to_google(visit.id)
+
+        visit.refresh_from_db()
+        self.assertEqual(visit.google_event_id, 'gcal-evt-unique-1')
+        self.assertEqual(mock_service_a.events.return_value.insert.call_count, 0)
+
+        # 3. Erro 404 (evento deletado no Google) limpa e recria uma vez
+        not_found_err = RuntimeError('Not Found')
+        not_found_err.resp = type('Resp', (), {'status': 404})()
+        mock_service_a.events.return_value.patch.return_value.execute.side_effect = not_found_err
+        mock_service_a.events.return_value.insert.return_value.execute.return_value = {'id': 'gcal-evt-recreated-2'}
+
+        with patch('core.calendar_sync.get_calendar_service_for_user', return_value=(mock_service_a, integ_a)):
+            sync_visit_to_google(visit.id)
+
+        visit.refresh_from_db()
+        self.assertEqual(visit.google_event_id, 'gcal-evt-recreated-2')
+
+        # 4. Trocar corretor remove evento no calendário do antigo antes de criar no novo
+        mock_service_b = MagicMock()
+        mock_service_b.events.return_value.insert.return_value.execute.return_value = {'id': 'gcal-evt-agentb-3'}
+        mock_service_a.events.return_value.delete.reset_mock()
+
+        def _svc_for(u):
+            if u.id == self.agent_a.id:
+                return (mock_service_a, integ_a)
+            if u.id == self.agent_b.id:
+                return (mock_service_b, integ_b)
+            return (None, None)
+
+        with patch('core.calendar_sync.get_calendar_service_for_user', side_effect=_svc_for):
+            with self.captureOnCommitCallbacks(execute=True):
+                visit.agent = self.agent_b
+                visit.save()
+
+        mock_service_a.events.return_value.delete.assert_called_once_with(
+            calendarId='primary', eventId='gcal-evt-recreated-2'
+        )
+        visit.refresh_from_db()
+        self.assertEqual(visit.google_event_id, 'gcal-evt-agentb-3')
+
+    def test_m3_mutations_require_post_and_whatsapp_checks_phone_before_logging(self):
+        from core.models import InteractionLog
+
+        prop = Property.objects.create(code='M3P1', title='Apto M3', neighborhood='Turu', sale_price=300000, captured_by=self.agent_a)
+        person_no_phone = Person.objects.create(name='Sem Fone M3', phone='sem-fone-abc12345', assigned_agent=self.agent_a)
+        lead = PropertyLead.objects.create(
+            title='Lead M3', client=person_no_phone, pipeline=self.pipeline, stage=self.stage_open, agent=self.agent_a
+        )
+        task = Activity.objects.create(
+            title='Tarefa M3', due_date=timezone.now() + timedelta(hours=2), assigned_to=self.agent_a, lead=lead
+        )
+        tpl = WhatsAppTemplate.objects.create(
+            title='Template M3', category='welcome', content='Olá {nome_cliente}', created_by=self.agent_a
+        )
+
+        self.client.force_login(self.agent_a)
+
+        # GET nas mutações deve retornar 405
+        self.assertEqual(
+            self.client.get(reverse('task_toggle_complete', kwargs={'task_id': task.id})).status_code,
+            405,
+        )
+        self.assertEqual(
+            self.client.get(reverse('lead_toggle_property_link', kwargs={'lead_id': lead.id, 'property_id': prop.id})).status_code,
+            405,
+        )
+
+        # POST com estado explícito
+        res_task = self.client.post(
+            reverse('task_toggle_complete', kwargs={'task_id': task.id}),
+            {'completed': 'true'},
+        )
+        self.assertEqual(res_task.status_code, 200)
+        task.refresh_from_db()
+        self.assertTrue(task.is_completed)
+
+        # WhatsApp com telefone inválido NÃO grava InteractionLog
+        logs_before = InteractionLog.objects.filter(lead=lead, action_type='whatsapp_sent').count()
+        res_wa_invalid = self.client.get(
+            reverse('lead_template_message', kwargs={'lead_id': lead.id, 'template_id': tpl.id})
+        )
+        self.assertEqual(res_wa_invalid.status_code, 302)
+        self.assertEqual(InteractionLog.objects.filter(lead=lead, action_type='whatsapp_sent').count(), logs_before)
+
+        # Com telefone válido redireciona e registra abertura/início de contato
+        person_no_phone.phone = '(98) 98111-2233'
+        person_no_phone.save()
+        res_wa_ok = self.client.get(
+            reverse('lead_template_message', kwargs={'lead_id': lead.id, 'template_id': tpl.id})
+        )
+        self.assertEqual(res_wa_ok.status_code, 302)
+        self.assertTrue(res_wa_ok['Location'].startswith('https://wa.me/5598981112233'))
+        wa_log = InteractionLog.objects.filter(lead=lead, action_type='whatsapp_sent').first()
+        self.assertIsNotNone(wa_log)
+        self.assertIn('Início de contato no WhatsApp (link aberto)', wa_log.content)
+
+    @override_settings(WEBHOOK_API_KEY='fase2b-http-secret')
+    def test_m4_webhook_rejects_query_key_proxy_ip_admin_and_drf_rate_limits(self):
+        from django.test import RequestFactory
+        from core.security import get_client_ip
+
+        # 1. Chave correta na query string DEVE ser rejeitada (401)
+        res_qs = self.client.post(
+            reverse('webhook_lead_ingest') + '?api_key=fase2b-http-secret',
+            data=json.dumps({'name': 'Invasor Query', 'phone': '98999990000'}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_qs.status_code, 401)
+        self.assertTrue(
+            SecurityAuditLog.objects.filter(action='webhook_rejected', details__icontains='query string').exists()
+        )
+
+        # 2. get_client_ip confia apenas no TRUSTED_PROXY_COUNT da direita (ignora spoof à esquerda)
+        rf = RequestFactory()
+        req_spoof = rf.get('/', HTTP_X_FORWARDED_FOR='1.2.3.4, 198.51.100.77', REMOTE_ADDR='10.0.0.5')
+        with override_settings(TRUSTED_PROXY_COUNT=1):
+            self.assertEqual(get_client_ip(req_spoof), '198.51.100.77')
+        with override_settings(TRUSTED_PROXY_COUNT=0):
+            self.assertEqual(get_client_ip(req_spoof), '10.0.0.5')
+
+        # 3. Rate limit em POST /admin/login/
+        cache.clear()
+        for _ in range(5):
+            r_adm = self.client.post(
+                '/admin/login/',
+                {'username': 'nobody', 'password': 'wrong'},
+                REMOTE_ADDR='198.51.100.91',
+            )
+            self.assertNotEqual(r_adm.status_code, 429)
+        r_adm6 = self.client.post(
+            '/admin/login/',
+            {'username': 'nobody', 'password': 'wrong'},
+            REMOTE_ADDR='198.51.100.91',
+        )
+        self.assertEqual(r_adm6.status_code, 429)
+
+        # 4. Rate limit em tentativas Basic auth no DRF /api/
+        cache.clear()
+        bad_basic = 'Basic aW52YWxpZDppbnZhbGlk'
+        for _ in range(10):
+            r_api = self.client.get(
+                '/api/persons/',
+                HTTP_AUTHORIZATION=bad_basic,
+                REMOTE_ADDR='198.51.100.92',
+            )
+            self.assertIn(r_api.status_code, (401, 403))
+        r_api11 = self.client.get(
+            '/api/persons/',
+            HTTP_AUTHORIZATION=bad_basic,
+            REMOTE_ADDR='198.51.100.92',
+        )
+        self.assertEqual(r_api11.status_code, 429)
+
+        # 5. Em produção (DEBUG=False) sem REDIS_URL usa DatabaseCache em vez de LocMemCache
+        with patch.dict(
+            os.environ,
+            {
+                'DEBUG': 'False',
+                'SECRET_KEY': 'prod-strong-secret-key-fase2b-testing-999',
+                'WEBHOOK_API_KEY': 'prod-strong-webhook-key-fase2b-999',
+                'DATABASE_URL': 'sqlite:///tmp_fase2b.sqlite3',
+                'REDIS_URL': '',
+                'CACHE_BACKEND': '',
+            },
+            clear=False,
+        ):
+            try:
+                importlib.reload(project_settings)
+                self.assertEqual(
+                    project_settings.CACHES['default']['BACKEND'],
+                    'django.core.cache.backends.db.DatabaseCache',
+                )
+            finally:
+                with patch.dict(os.environ, {'DEBUG': 'True', 'DATABASE_URL': '', 'REDIS_URL': ''}, clear=False):
+                    importlib.reload(project_settings)
+
+    def test_a23_vrsync_xml_schema_and_stable_portal_media_urls(self):
+        import xml.etree.ElementTree as ET
+        from io import BytesIO
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from core.models import PropertyImage
+
+        buf = BytesIO()
+        Image.new('RGB', (64, 64), color=(10, 40, 120)).save(buf, format='JPEG')
+        img_file = SimpleUploadedFile('fachada.jpg', buf.getvalue(), content_type='image/jpeg')
+
+        prop_avail = Property.objects.create(
+            code='VRS001',
+            title='Cobertura Vista Mar',
+            description='4 suítes amplas',
+            property_type='penthouse',
+            transaction_type='sale',
+            sale_price=1450000,
+            neighborhood='Ponta dAreia',
+            bedrooms=4,
+            suites=4,
+            bathrooms=5,
+            parking_spaces=3,
+            usable_area=240,
+            status='available',
+            captured_by=self.agent_a,
+        )
+        img_obj = PropertyImage.objects.create(property=prop_avail, image=img_file, is_featured=True)
+
+        # Imóvel rascunho não pode expor foto no endpoint público do portal
+        buf2 = BytesIO()
+        Image.new('RGB', (32, 32), color=(200, 10, 10)).save(buf2, format='JPEG')
+        prop_draft = Property.objects.create(
+            code='VRSDRF', title='Rascunho', neighborhood='Calhau', status='draft', captured_by=self.agent_a
+        )
+        img_draft = PropertyImage.objects.create(
+            property=prop_draft,
+            image=SimpleUploadedFile('draft.jpg', buf2.getvalue(), content_type='image/jpeg'),
+        )
+
+        res_xml = self.client.get(reverse('portal_xml_feed'))
+        self.assertEqual(res_xml.status_code, 200)
+        xml_str = res_xml.content.decode('utf-8')
+        root = ET.fromstring(xml_str)
+        ns = {'vr': 'http://www.vivareal.com/schemas/1.0/VRSync'}
+        self.assertEqual(root.tag, '{http://www.vivareal.com/schemas/1.0/VRSync}ListingDataFeed')
+        self.assertIsNotNone(root.find('vr:Header', ns))
+        listings = root.findall('vr:Listings/vr:Listing', ns)
+        self.assertEqual(len(listings), 1)
+        self.assertEqual(listings[0].findtext('vr:ListingID', default='', namespaces=ns), 'VRS001')
+        self.assertEqual(listings[0].findtext('vr:TransactionType', default='', namespaces=ns), 'For Sale')
+        media_item = listings[0].find('vr:Media/vr:Item', ns)
+        self.assertIsNotNone(media_item)
+        media_url = media_item.text or ''
+        self.assertIn(f'/integrations/portal-media/{img_obj.id}/', media_url)
+        self.assertNotIn('X-Amz-Signature', media_url)
+
+        # Endpoint de mídia entrega foto do imóvel disponível e bloqueia (404) imóvel não publicado
+        res_media_ok = self.client.get(reverse('portal_property_image', kwargs={'image_id': img_obj.id}))
+        self.assertEqual(res_media_ok.status_code, 200)
+        if hasattr(res_media_ok, 'close'):
+            res_media_ok.close()
+        res_media_draft = self.client.get(reverse('portal_property_image', kwargs={'image_id': img_draft.id}))
+        self.assertEqual(res_media_draft.status_code, 404)
+
+    def test_m5_strict_validation_unique_code_and_strict_money_parser(self):
+        from core.utils import parse_brl_decimal
+
+        with self.assertRaises(ValueError):
+            parse_brl_decimal('abc')
+        with self.assertRaises(ValueError):
+            parse_brl_decimal('-500,00')
+
+        self.client.force_login(self.agent_a)
+
+        # Lead quick create com orçamento inválido NÃO cria Person órfão
+        res_bad_lead = self.client.post(reverse('lead_quick_create'), {
+            'title': 'Lead Preço Inválido',
+            'client_name': 'Cliente Sem Orfao',
+            'client_phone': '98985550000',
+            'budget': 'nao-numero',
+        })
+        self.assertEqual(res_bad_lead.status_code, 302)
+        self.assertFalse(Person.objects.filter(name='Cliente Sem Orfao').exists())
+
+        # Property create com preço inválido retorna 400 e preserva campos digitados no form
+        res_bad_prop = self.client.post(reverse('property_create'), {
+            'code': 'M5ERR1',
+            'title': 'Apartamento Digitado Preservado',
+            'property_type': 'apartment',
+            'transaction_type': 'sale',
+            'sale_price': 'valor_invalido',
+            'neighborhood': 'Olho dAgua',
+        })
+        self.assertEqual(res_bad_prop.status_code, 400)
+        self.assertContains(res_bad_prop, 'Apartamento Digitado Preservado', status_code=400)
+        self.assertContains(res_bad_prop, 'M5ERR1', status_code=400)
+        self.assertFalse(Property.objects.filter(code='M5ERR1').exists())
+
+        # Property quick create gera códigos únicos mesmo sob colisão simulada
+        Property.objects.create(code='AP100000', title='Existente', neighborhood='Centro', captured_by=self.agent_a)
+        with patch('core.views.secrets.randbelow', side_effect=[0, 1]):
+            res_q = self.client.post(reverse('property_quick_create'), {
+                'title': 'Rapido Unico',
+                'transaction_type': 'sale',
+                'property_type': 'apartment',
+                'neighborhood': 'Calhau',
+                'price': '450.000',
+            })
+        self.assertEqual(res_q.status_code, 302)
+        self.assertTrue(Property.objects.filter(code='AP100001', title='Rapido Unico').exists())
+
+
+

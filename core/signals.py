@@ -1,6 +1,7 @@
 import logging
 from django.contrib.auth.models import User
 from django.contrib.auth.signals import user_login_failed
+from django.db import transaction
 from django.db.models.signals import m2m_changed, post_delete, post_save, pre_save
 from django.dispatch import receiver
 from core.calendar_sync import delete_visit_from_google, sync_visit_to_google
@@ -10,32 +11,76 @@ from core.security import log_security_event
 logger = logging.getLogger(__name__)
 
 
+@receiver(pre_save, sender=PropertyVisit)
+def capture_property_visit_before_save(sender, instance, **kwargs):
+    """Captura agent_id e google_event_id anteriores antes de salvar PropertyVisit."""
+    if kwargs.get('raw', False) or not instance.pk:
+        instance._old_agent_id = None
+        instance._old_google_event_id = None
+        return
+    try:
+        old = PropertyVisit.objects.filter(pk=instance.pk).values('agent_id', 'google_event_id').first()
+        instance._old_agent_id = old['agent_id'] if old else None
+        instance._old_google_event_id = old['google_event_id'] if old else None
+    except Exception as exc:
+        logger.warning('Falha ao capturar estado anterior de PropertyVisit #%s: %s', instance.pk, exc)
+        instance._old_agent_id = None
+        instance._old_google_event_id = None
+
+
 @receiver(post_save, sender=PropertyVisit)
 def property_visit_saved_handler(sender, instance, created, **kwargs):
     """
     Sempre que uma visita for criada ou atualizada no CRM (tela de visitas, kanban ou admin),
-    sincroniza automaticamente em tempo real com o Google Agenda do visit.agent.
+    sincroniza automaticamente em tempo real com o Google Agenda do visit.agent após o commit.
     """
+    old_agent_id = instance.__dict__.pop('_old_agent_id', None)
+    old_event_id = instance.__dict__.pop('_old_google_event_id', None)
     if kwargs.get('raw', False):
         return
 
-    try:
-        if instance.agent:
-            sync_visit_to_google(instance.id)
-    except Exception as e:
-        logger.error(f"Erro no signal post_save de PropertyVisit #{instance.id}: {e}", exc_info=True)
+    visit_id = instance.id
+    agent_id = instance.agent_id
+    agent_changed = not created and old_agent_id != agent_id
+
+    def _run_sync():
+        try:
+            if agent_id:
+                sync_visit_to_google(
+                    visit_id,
+                    previous_agent_id=old_agent_id if agent_changed else None,
+                    previous_event_id=old_event_id if agent_changed else None,
+                )
+            elif not created and old_agent_id and old_event_id:
+                prev_agent = User.objects.filter(pk=old_agent_id).first()
+                if prev_agent:
+                    delete_visit_from_google(prev_agent, old_event_id)
+                PropertyVisit.objects.filter(pk=visit_id, google_event_id=old_event_id).update(google_event_id=None)
+        except Exception as e:
+            logger.error(f"Erro no signal post_save de PropertyVisit #{visit_id}: {e}", exc_info=True)
+
+    transaction.on_commit(_run_sync)
 
 
 @receiver(post_delete, sender=PropertyVisit)
 def property_visit_deleted_handler(sender, instance, **kwargs):
     """
-    Quando uma visita for excluída do CRM, remove o evento correspondente do Google Calendar.
+    Quando uma visita for excluída do CRM, remove o evento correspondente do Google Calendar
+    após o commit da transação.
     """
-    try:
-        if instance.agent and instance.google_event_id:
-            delete_visit_from_google(instance.agent, instance.google_event_id)
-    except Exception as e:
-        logger.error(f"Erro no signal post_delete de PropertyVisit #{instance.id}: {e}", exc_info=True)
+    agent = instance.agent
+    google_event_id = instance.google_event_id
+    visit_id = instance.id
+    if not (agent and google_event_id):
+        return
+
+    def _run_delete():
+        try:
+            delete_visit_from_google(agent, google_event_id)
+        except Exception as e:
+            logger.error(f"Erro no signal post_delete de PropertyVisit #{visit_id}: {e}", exc_info=True)
+
+    transaction.on_commit(_run_delete)
 
 
 # ==========================================

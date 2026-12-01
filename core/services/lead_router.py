@@ -1,5 +1,6 @@
 from django.contrib.auth.models import User
-from core.models import PropertyLead, UserProfile
+from django.db import IntegrityError, transaction
+from core.models import LeadRouterState, PropertyLead, UserProfile
 
 
 def _is_eligible_routing_agent(user) -> bool:
@@ -25,30 +26,42 @@ def assign_lead_smart(property_obj=None):
     if property_obj and _is_eligible_routing_agent(property_obj.captured_by):
         return property_obj.captured_by
 
-    # 2. Roleta Circular entre Corretores Ativos e Aprovados
-    active_agents_qs = (
-        User.objects.filter(
-            is_active=True,
-            profile__is_approved=True,
-            profile__role__in=['agent', 'manager'],
+    # 2. Roleta Circular entre Corretores Ativos e Aprovados (com lock transacional)
+    with transaction.atomic():
+        active_agents = list(
+            User.objects.filter(
+                is_active=True,
+                profile__is_approved=True,
+                profile__role__in=['agent', 'manager'],
+            )
+            .distinct()
+            .order_by('id')
         )
-        .distinct()
-        .order_by('id')
-    )
 
-    if not active_agents_qs.exists():
-        return None
+        if not active_agents:
+            return None
 
-    active_agents = list(active_agents_qs)
-    if len(active_agents) == 1:
-        return active_agents[0]
+        try:
+            state = LeadRouterState.objects.select_for_update().get(scope='default')
+        except LeadRouterState.DoesNotExist:
+            try:
+                with transaction.atomic():
+                    LeadRouterState.objects.create(scope='default')
+            except IntegrityError:
+                pass
+            state = LeadRouterState.objects.select_for_update().get(scope='default')
 
-    # Busca o último lead atribuído para avançar para o próximo na fila circular
-    last_lead = PropertyLead.objects.filter(agent__in=active_agents).order_by('-created_at').first()
-    if last_lead and last_lead.agent in active_agents:
-        last_index = active_agents.index(last_lead.agent)
-        next_agent = active_agents[(last_index + 1) % len(active_agents)]
-    else:
-        next_agent = active_agents[0]
+        last_agent_id = state.last_agent_id
+        if last_agent_id is None:
+            last_lead = PropertyLead.objects.filter(agent__in=active_agents).order_by('-created_at', '-id').first()
+            last_agent_id = last_lead.agent_id if last_lead else None
 
-    return next_agent
+        agent_ids = [agent.id for agent in active_agents]
+        if last_agent_id in agent_ids:
+            next_agent = active_agents[(agent_ids.index(last_agent_id) + 1) % len(active_agents)]
+        else:
+            next_agent = active_agents[0]
+
+        state.last_agent = next_agent
+        state.save(update_fields=['last_agent', 'updated_at'])
+        return next_agent

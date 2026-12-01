@@ -7,6 +7,7 @@
         <input type="checkbox"
                {% if task.is_completed %}checked{% endif %}
                hx-post="{% url 'task_toggle_complete' task.id %}"
+               hx-vals='{"completed": "{% if task.is_completed %}false{% else %}true{% endif %}"}'
                hx-target="#task-item-{{ task.id }}"
                hx-swap="outerHTML"
                class="w-4 h-4 text-[#01125B] rounded border-slate-300 focus:ring-[#01125B] cursor-pointer"

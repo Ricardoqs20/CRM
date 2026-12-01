@@ -1,5 +1,5 @@
 import urllib.parse
-from django.db import models
+from django.db import IntegrityError, models, transaction
 from django.contrib.auth.models import User
 from django.utils import timezone
 from core.utils import format_whatsapp_phone
@@ -127,3 +127,229 @@ class PropertyVisit(models.Model):
     def is_past(self):
         """Retorna True se o horário agendado já passou"""
         return self.scheduled_date < timezone.now()
+
+
+class KeyCustodyConflictError(ValueError):
+    """Erro de conflito operacional na custódia transacional da chave do imóvel."""
+    pass
+
+
+class PropertyKeyCustody(models.Model):
+    """Estado atual da custódia da chave física de um imóvel."""
+    STATUS_CHOICES = [
+        ('available', 'Disponível na Imobiliária / Portaria'),
+        ('with_agent', 'Em Posse do Corretor'),
+    ]
+
+    property = models.OneToOneField(
+        Property,
+        on_delete=models.CASCADE,
+        related_name='key_custody',
+        verbose_name='Imóvel',
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=STATUS_CHOICES,
+        default='available',
+        verbose_name='Estado Atual da Chave',
+    )
+    current_holder = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='held_property_keys',
+        verbose_name='Corretor em Posse',
+    )
+    current_visit = models.ForeignKey(
+        PropertyVisit,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='active_key_custodies',
+        verbose_name='Visita Vinculada',
+    )
+    withdrawn_at = models.DateTimeField(null=True, blank=True, verbose_name='Última Retirada em')
+    returned_at = models.DateTimeField(null=True, blank=True, verbose_name='Última Devolução em')
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Custódia de Chave do Imóvel'
+        verbose_name_plural = 'Custódias de Chaves dos Imóveis'
+
+    def __str__(self):
+        return f"Chave {self.property.code} ({self.get_status_display()})"
+
+
+class PropertyKeyMovement(models.Model):
+    """Histórico imutável de retiradas e devoluções de chaves de imóveis."""
+    ACTION_CHOICES = [
+        ('withdraw', 'Retirada'),
+        ('return', 'Devolução'),
+    ]
+
+    custody = models.ForeignKey(
+        PropertyKeyCustody,
+        on_delete=models.CASCADE,
+        related_name='movements',
+        verbose_name='Custódia',
+    )
+    property = models.ForeignKey(
+        Property,
+        on_delete=models.CASCADE,
+        related_name='key_movements',
+        verbose_name='Imóvel',
+    )
+    visit = models.ForeignKey(
+        PropertyVisit,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='key_movements',
+        verbose_name='Visita',
+    )
+    action = models.CharField(max_length=16, choices=ACTION_CHOICES, verbose_name='Ação')
+    actor = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='key_actions_performed',
+        verbose_name='Operador',
+    )
+    holder = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='key_movements_as_holder',
+        verbose_name='Corretor Portador',
+    )
+    notes = models.CharField(max_length=255, blank=True, default='', verbose_name='Observações')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = 'Movimentação de Chave'
+        verbose_name_plural = 'Movimentações de Chaves'
+        ordering = ['-created_at', '-id']
+
+    def __str__(self):
+        return f"{self.get_action_display()} - {self.property.code} ({self.created_at:%d/%m/%Y %H:%M})"
+
+
+def _get_or_create_locked_custody(prop):
+    """Obtém ou cria a custódia do imóvel sob lock transacional (select_for_update)."""
+    try:
+        return PropertyKeyCustody.objects.select_for_update().get(property=prop)
+    except PropertyKeyCustody.DoesNotExist:
+        try:
+            with transaction.atomic():
+                PropertyKeyCustody.objects.create(property=prop)
+        except IntegrityError:
+            pass
+        return PropertyKeyCustody.objects.select_for_update().get(property=prop)
+
+
+def withdraw_property_key(
+    prop,
+    *,
+    holder,
+    actor=None,
+    visit=None,
+    notes='',
+    withdrawn_at=None,
+    sync_visit=True,
+):
+    """Registra a retirada transacional da chave de um imóvel, impedindo dupla retirada."""
+    if not holder:
+        raise KeyCustodyConflictError('Informe o corretor responsável pela retirada da chave.')
+
+    with transaction.atomic():
+        custody = _get_or_create_locked_custody(prop)
+        if custody.status == 'with_agent':
+            if custody.current_holder_id == holder.id:
+                raise KeyCustodyConflictError(
+                    'A chave deste imóvel já está retirada com você. Registre a devolução antes de nova retirada.'
+                )
+            holder_name = (
+                (custody.current_holder.get_full_name() or custody.current_holder.username)
+                if custody.current_holder
+                else 'outro corretor'
+            )
+            raise KeyCustodyConflictError(f'A chave deste imóvel já está em posse de {holder_name}.')
+
+        now = withdrawn_at or timezone.now()
+        custody.status = 'with_agent'
+        custody.current_holder = holder
+        custody.current_visit = visit
+        custody.withdrawn_at = now
+        custody.save(
+            update_fields=['status', 'current_holder', 'current_visit', 'withdrawn_at', 'updated_at']
+        )
+
+        movement = PropertyKeyMovement.objects.create(
+            custody=custody,
+            property=prop,
+            visit=visit,
+            action='withdraw',
+            actor=actor or holder,
+            holder=holder,
+            notes=(notes or '')[:255],
+        )
+
+        if visit is not None and sync_visit:
+            visit.key_status = 'with_agent'
+            visit.key_withdrawn_at = now
+            visit.key_returned_at = None
+            visit.save(update_fields=['key_status', 'key_withdrawn_at', 'key_returned_at', 'updated_at'])
+
+        return custody, movement
+
+
+def return_property_key(
+    prop,
+    *,
+    actor=None,
+    visit=None,
+    notes='',
+    allow_manager_override=False,
+    returned_at=None,
+    sync_visit=True,
+):
+    """Registra a devolução transacional da chave de um imóvel."""
+    with transaction.atomic():
+        custody = _get_or_create_locked_custody(prop)
+        if custody.status != 'with_agent':
+            raise KeyCustodyConflictError('A chave deste imóvel não consta como retirada no momento.')
+
+        if not allow_manager_override and custody.current_holder_id and actor and custody.current_holder_id != actor.id:
+            raise KeyCustodyConflictError(
+                'Apenas o corretor em posse da chave ou um gestor pode registrar a devolução.'
+            )
+
+        prev_holder = custody.current_holder
+        now = returned_at or timezone.now()
+        custody.status = 'available'
+        custody.current_holder = None
+        custody.current_visit = None
+        custody.returned_at = now
+        custody.save(
+            update_fields=['status', 'current_holder', 'current_visit', 'returned_at', 'updated_at']
+        )
+
+        movement = PropertyKeyMovement.objects.create(
+            custody=custody,
+            property=prop,
+            visit=visit,
+            action='return',
+            actor=actor or prev_holder,
+            holder=prev_holder,
+            notes=(notes or '')[:255],
+        )
+
+        if visit is not None and sync_visit:
+            visit.key_status = 'returned'
+            visit.key_returned_at = now
+            visit.save(update_fields=['key_status', 'key_returned_at', 'updated_at'])
+
+        return custody, movement

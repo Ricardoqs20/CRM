@@ -16,7 +16,7 @@ from core.views import (
     visit_whatsapp_confirm_view,
     task_list_view, task_create_view, task_toggle_complete_view,
     dashboard_view, update_monthly_goal_view,
-    lead_webhook_ingest_view, portal_xml_feed_view,
+    lead_webhook_ingest_view, portal_property_image_view, portal_xml_feed_view,
     whatsapp_template_list_view, whatsapp_template_save_view,
     whatsapp_template_delete_view, lead_template_message_view,
     contact_list_view, contact_create_view, contact_edit_view, contact_detail_view,
@@ -112,6 +112,7 @@ urlpatterns = [
     path('api/webhooks/leads/', lead_webhook_ingest_view, name='webhook_lead_ingest'),
     path('api/webhook/leads/', lead_webhook_ingest_view, name='webhook_lead_ingest_singular'),
     path('integrations/feed-portais.xml', portal_xml_feed_view, name='portal_xml_feed'),
+    path('integrations/portal-media/<int:image_id>/', portal_property_image_view, name='portal_property_image'),
 
     # Admin & REST API
     path('admin/', admin.site.urls),

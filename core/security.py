@@ -3,6 +3,7 @@ import ipaddress
 import json
 import logging
 import re
+from django.conf import settings
 from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Case, IntegerField, Q, When
@@ -38,13 +39,28 @@ def sanitize_audit_text(text: str) -> str:
 
 
 def get_client_ip(request) -> str:
-    """Extrai o IP do cliente considerando proxy reverso (X-Forwarded-For)."""
+    """Extrai o IP do cliente considerando a quantidade configurada de proxies confiáveis."""
     if request is None:
         return ''
+    remote_addr = (request.META.get('REMOTE_ADDR') or '127.0.0.1').strip()
+    try:
+        trusted_proxies = max(0, int(getattr(settings, 'TRUSTED_PROXY_COUNT', 1)))
+    except (TypeError, ValueError):
+        trusted_proxies = 1
+    if trusted_proxies == 0:
+        return remote_addr
     xff = request.META.get('HTTP_X_FORWARDED_FOR', '')
     if xff:
-        return xff.split(',')[0].strip()
-    return (request.META.get('REMOTE_ADDR') or '127.0.0.1').strip()
+        hops = [part.strip() for part in xff.split(',') if part.strip()]
+        if hops:
+            idx = max(0, len(hops) - trusted_proxies)
+            candidate = hops[idx]
+            try:
+                ipaddress.ip_address(candidate)
+                return candidate
+            except ValueError:
+                return remote_addr
+    return remote_addr
 
 
 def anonymize_ip(ip_str: str) -> str:
@@ -76,13 +92,14 @@ def log_security_event(
 ):
     """Registra evento crítico em SecurityAuditLog com IP anonimizado."""
     try:
+        raw_req = getattr(request, '_request', request) if request is not None else None
         resolved_user = user
-        if resolved_user is None and request is not None:
-            req_user = getattr(request, 'user', None)
+        if resolved_user is None and raw_req is not None and action != 'login_failed':
+            req_user = getattr(raw_req, 'user', None)
             if req_user is not None and getattr(req_user, 'is_authenticated', False):
                 resolved_user = req_user
 
-        raw_ip = ip_address or (get_client_ip(request) if request is not None else '')
+        raw_ip = ip_address or (get_client_ip(raw_req) if raw_req is not None else '')
         anon_ip = anonymize_ip(raw_ip)
 
         return SecurityAuditLog.objects.create(
@@ -497,6 +514,67 @@ def can_edit_whatsapp_template(user, template) -> bool:
 # RATE LIMITING NA APLICAÇÃO (django.core.cache)
 # ==========================================
 
+def check_rate_limit(
+    request,
+    key_prefix: str,
+    max_requests: int,
+    window_seconds: int,
+    scope: str = 'ip',
+) -> HttpResponse | None:
+    """
+    Avalia e incrementa o contador de rate limit em cache para a requisição atual.
+    Retorna uma resposta HTTP 429 quando excedido (registrando SecurityAuditLog) ou None.
+    """
+    req_user = getattr(request, 'user', None)
+    if scope == 'user_or_ip' and req_user is not None and getattr(req_user, 'is_authenticated', False):
+        identifier = f'user:{req_user.pk}'
+    else:
+        identifier = f'ip:{get_client_ip(request)}'
+
+    cache_key = f'imobicrm_rl:{key_prefix}:{identifier}'
+
+    if cache.add(cache_key, 1, timeout=window_seconds):
+        current_count = 1
+    else:
+        try:
+            current_count = cache.incr(cache_key)
+        except ValueError:
+            cache.set(cache_key, 1, timeout=window_seconds)
+            current_count = 1
+
+    if current_count > max_requests:
+        req_path = getattr(request, 'path', '') or ''
+        log_security_event(
+            action='rate_limit_exceeded',
+            target=f'{key_prefix} ({sanitize_audit_text(req_path)})',
+            details=f'Limite excedido: {current_count}/{max_requests} requisições em {window_seconds}s.',
+            request=request,
+        )
+        retry_headers = {'Retry-After': str(window_seconds)}
+        content_type = getattr(request, 'content_type', '') or ''
+        headers = getattr(request, 'headers', {}) or {}
+        accept_header = headers.get('Accept', '') if hasattr(headers, 'get') else ''
+        wants_json = (
+            req_path.startswith('/api/')
+            or content_type == 'application/json'
+            or 'application/json' in accept_header
+        )
+        if wants_json:
+            return JsonResponse(
+                {'error': 'Muitas requisições. Aguarde alguns instantes e tente novamente.'},
+                status=429,
+                headers=retry_headers,
+            )
+        return HttpResponse(
+            'Muitas tentativas realizadas. Por segurança, aguarde um minuto antes de tentar novamente.',
+            status=429,
+            content_type='text/plain; charset=utf-8',
+            headers=retry_headers,
+        )
+
+    return None
+
+
 def rate_limit(
     key_prefix: str,
     max_requests: int,
@@ -505,7 +583,7 @@ def rate_limit(
     scope: str = 'ip',
 ):
     """
-    Decorator de Rate Limiting baseado em django.core.cache (LocMemCache / DatabaseCache).
+    Decorator de Rate Limiting baseado em django.core.cache (LocMemCache / DatabaseCache / Redis).
     Retorna HTTP 429 Too Many Requests quando o limite por janela é excedido
     e registra excessos no SecurityAuditLog.
     """
@@ -517,48 +595,15 @@ def rate_limit(
             if allowed_methods and request.method.upper() not in allowed_methods:
                 return view_func(request, *args, **kwargs)
 
-            req_user = getattr(request, 'user', None)
-            if scope == 'user_or_ip' and req_user is not None and getattr(req_user, 'is_authenticated', False):
-                identifier = f'user:{req_user.pk}'
-            else:
-                identifier = f'ip:{get_client_ip(request)}'
-
-            cache_key = f'imobicrm_rl:{key_prefix}:{identifier}'
-
-            if cache.add(cache_key, 1, timeout=window_seconds):
-                current_count = 1
-            else:
-                try:
-                    current_count = cache.incr(cache_key)
-                except ValueError:
-                    cache.set(cache_key, 1, timeout=window_seconds)
-                    current_count = 1
-
-            if current_count > max_requests:
-                log_security_event(
-                    action='rate_limit_exceeded',
-                    target=f'{key_prefix} ({sanitize_audit_text(request.path)})',
-                    details=f'Limite excedido: {current_count}/{max_requests} requisições em {window_seconds}s.',
-                    request=request,
-                )
-                retry_headers = {'Retry-After': str(window_seconds)}
-                wants_json = (
-                    request.path.startswith('/api/')
-                    or request.content_type == 'application/json'
-                    or 'application/json' in request.headers.get('Accept', '')
-                )
-                if wants_json:
-                    return JsonResponse(
-                        {'error': 'Muitas requisições. Aguarde alguns instantes e tente novamente.'},
-                        status=429,
-                        headers=retry_headers,
-                    )
-                return HttpResponse(
-                    'Muitas tentativas realizadas. Por segurança, aguarde um minuto antes de tentar novamente.',
-                    status=429,
-                    content_type='text/plain; charset=utf-8',
-                    headers=retry_headers,
-                )
+            limited = check_rate_limit(
+                request,
+                key_prefix,
+                max_requests,
+                window_seconds,
+                scope=scope,
+            )
+            if limited is not None:
+                return limited
 
             return view_func(request, *args, **kwargs)
 
