@@ -35,7 +35,9 @@ def brl_int_filter(value):
 
 @register.filter(name='brl_input')
 def brl_input_filter(value):
-    """Formata valor para inputs com máscara data-money-input (retorna vazio se 0/None)."""
+    """Formata valor para inputs com máscara data-money-input (retorna vazio se <= 0 ou None/'')."""
+    if value in (None, ''):
+        return ''
     dec = parse_brl_decimal(value, default=Decimal('0.00'))
     if dec <= 0:
         return ''

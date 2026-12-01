@@ -139,11 +139,11 @@
             </div>
         </div>
 
-        <!-- KPI 2: Comissão Prevista & Realizada (6%) -->
+        <!-- KPI 2: Comissão Prevista & Realizada -->
         <div class="bg-white rounded-xl p-5 border border-slate-200 shadow-xs flex flex-col justify-between">
             <div>
                 <div class="flex items-center justify-between">
-                    <p class="text-xs font-semibold uppercase text-slate-500 tracking-wider">Comissão Realizada (6%)</p>
+                    <p class="text-xs font-semibold uppercase text-slate-500 tracking-wider">Comissão Realizada</p>
                     <span class="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center font-bold text-sm border border-emerald-100">
                         <i data-lucide="dollar-sign" class="w-4 h-4"></i>
                     </span>
@@ -153,7 +153,7 @@
             </div>
 
             <div class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-600">
-                <span>VGV no Funil:</span>
+                <span>Orçamento no Funil:</span>
                 <span class="font-bold text-slate-900 tabular-nums">R$ {{ vgv_pipeline|brl }}</span>
             </div>
         </div>
@@ -267,7 +267,11 @@
                 <p class="text-xs text-slate-500">Quais fontes de captação trazem mais contatos</p>
             </div>
             <div class="h-[260px] flex items-center justify-center">
+                {% if origins_chart_data %}
                 <canvas id="originsChart"></canvas>
+                {% else %}
+                <p class="text-xs text-slate-400 text-center">Nenhuma origem registrada no período.</p>
+                {% endif %}
             </div>
         </div>
 
@@ -280,8 +284,12 @@
                 </h3>
                 <p class="text-xs text-slate-500">Identificação de gargalos operacionais e objeções</p>
             </div>
-            <div class="h-[260px]">
+            <div class="h-[260px] {% if not lost_reasons_data %}flex items-center justify-center{% endif %}">
+                {% if lost_reasons_data %}
                 <canvas id="lostReasonsChart"></canvas>
+                {% else %}
+                <p class="text-xs text-slate-400 text-center">Nenhuma perda registrada no período.</p>
+                {% endif %}
             </div>
         </div>
 
@@ -505,7 +513,7 @@
                     <div class="relative">
                         <span class="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">R$</span>
                         <input type="text"
-                               inputmode="numeric"
+                               inputmode="decimal"
                                data-money-input
                                name="monthly_goal"
                                x-model="goalValue"
@@ -594,74 +602,80 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 
     // 2. Gráfico de Origem dos Leads (Donut Chart)
-    const originsCtx = document.getElementById('originsChart').getContext('2d');
+    const originsCanvas = document.getElementById('originsChart');
     const originsLabels = JSON.parse(document.getElementById('origins-labels-data').textContent);
     const originsData = JSON.parse(document.getElementById('origins-values-data').textContent);
 
-    new Chart(originsCtx, {
-        type: 'doughnut',
-        data: {
-            labels: originsLabels,
-            datasets: [{
-                data: originsData,
-                backgroundColor: [
-                    '#01125B', '#1E3A8A', '#3B82F6', '#64748B', 
-                    '#0D9488', '#059669', '#D97706', '#475569'
-                ],
-                borderWidth: 2,
-                borderColor: '#FFFFFF'
-            }]
-        },
-        options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            plugins: {
-                legend: {
-                    position: 'right',
-                    labels: { boxWidth: 12, font: { size: 11 } }
-                }
+    if (originsCanvas && Array.isArray(originsData) && originsData.length > 0) {
+        const originsCtx = originsCanvas.getContext('2d');
+        new Chart(originsCtx, {
+            type: 'doughnut',
+            data: {
+                labels: originsLabels,
+                datasets: [{
+                    data: originsData,
+                    backgroundColor: [
+                        '#01125B', '#1E3A8A', '#3B82F6', '#64748B', 
+                        '#0D9488', '#059669', '#D97706', '#475569'
+                    ],
+                    borderWidth: 2,
+                    borderColor: '#FFFFFF'
+                }]
             },
-            cutout: '65%'
-        }
-    });
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: {
+                    legend: {
+                        position: 'right',
+                        labels: { boxWidth: 12, font: { size: 11 } }
+                    }
+                },
+                cutout: '65%'
+            }
+        });
+    }
 
     // 3. Gráfico de Motivos de Perda (Horizontal Bar Chart)
-    const lostCtx = document.getElementById('lostReasonsChart').getContext('2d');
+    const lostCanvas = document.getElementById('lostReasonsChart');
     const lostLabels = JSON.parse(document.getElementById('lost-labels-data').textContent);
     const lostData = JSON.parse(document.getElementById('lost-values-data').textContent);
 
-    new Chart(lostCtx, {
-        type: 'bar',
-        data: {
-            labels: lostLabels,
-            datasets: [{
-                label: 'Perdas',
-                data: lostData,
-                backgroundColor: 'rgba(239, 68, 68, 0.75)',
-                borderColor: '#DC2626',
-                borderWidth: 1,
-                borderRadius: 6
-            }]
-        },
-        options: {
-            indexAxis: 'y',
-            responsive: true,
-            maintainAspectRatio: false,
-            plugins: {
-                legend: { display: false }
+    if (lostCanvas && Array.isArray(lostData) && lostData.length > 0) {
+        const lostCtx = lostCanvas.getContext('2d');
+        new Chart(lostCtx, {
+            type: 'bar',
+            data: {
+                labels: lostLabels,
+                datasets: [{
+                    label: 'Perdas',
+                    data: lostData,
+                    backgroundColor: 'rgba(239, 68, 68, 0.75)',
+                    borderColor: '#DC2626',
+                    borderWidth: 1,
+                    borderRadius: 6
+                }]
             },
-            scales: {
-                x: {
-                    beginAtZero: true,
-                    ticks: { precision: 0 },
-                    grid: { color: '#F1F5F9' }
+            options: {
+                indexAxis: 'y',
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: {
+                    legend: { display: false }
                 },
-                y: {
-                    grid: { display: false }
+                scales: {
+                    x: {
+                        beginAtZero: true,
+                        ticks: { precision: 0 },
+                        grid: { color: '#F1F5F9' }
+                    },
+                    y: {
+                        grid: { display: false }
+                    }
                 }
             }
-        }
-    });
+        });
+    }
 });
 </script>
 {% endblock %}

@@ -1,6 +1,74 @@
+import os
+from io import BytesIO
+
+from PIL import Image, UnidentifiedImageError
+from django.core.exceptions import ValidationError
+from django.core.files.base import ContentFile
 from django.db import models
 from django.contrib.auth.models import User
 from .clients import Person
+
+
+ALLOWED_IMAGE_FORMATS = {'JPEG', 'PNG', 'WEBP'}
+MAX_IMAGE_FILE_SIZE = 10 * 1024 * 1024
+MAX_IMAGE_DIMENSION = 10000
+MAX_IMAGE_PIXELS = 40_000_000
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+
+def validate_and_process_property_image(uploaded_file):
+    """Valida formato/dimensões/tamanho e normaliza imagem de imóvel para JPEG."""
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+    if hasattr(uploaded_file, 'seek'):
+        uploaded_file.seek(0)
+    raw = uploaded_file.read()
+    if not raw or len(raw) > MAX_IMAGE_FILE_SIZE:
+        raise ValidationError(
+            'Arquivo de imagem inválido ou maior que o limite permitido de 10 MB.'
+        )
+
+    try:
+        with Image.open(BytesIO(raw)) as verify_img:
+            if verify_img.format not in ALLOWED_IMAGE_FORMATS:
+                raise ValidationError(
+                    'Arquivo de imagem inválido ou corrompido. Envie JPEG, PNG ou WEBP válido.'
+                )
+            verify_img.verify()
+
+        with Image.open(BytesIO(raw)) as img:
+            img.load()
+            if not (1 <= img.width <= MAX_IMAGE_DIMENSION and 1 <= img.height <= MAX_IMAGE_DIMENSION):
+                raise ValidationError(
+                    'Arquivo de imagem inválido ou corrompido. Envie JPEG, PNG ou WEBP válido.'
+                )
+
+            if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
+                rgba = img.convert('RGBA')
+                background = Image.new('RGB', rgba.size, (255, 255, 255))
+                background.paste(rgba, mask=rgba.split()[3])
+                img = background
+            elif img.mode != 'RGB':
+                img = img.convert('RGB')
+
+            max_width = 1600
+            if img.width > max_width:
+                ratio = max_width / float(img.width)
+                new_height = max(1, int(float(img.height) * ratio))
+                img = img.resize((max_width, new_height), Image.Resampling.LANCZOS)
+
+            buffer = BytesIO()
+            img.save(buffer, format='JPEG', quality=80, optimize=True)
+            buffer.seek(0)
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise ValidationError(
+            'Arquivo de imagem inválido ou corrompido. Envie JPEG, PNG ou WEBP válido.'
+        ) from exc
+
+    original_name = getattr(uploaded_file, 'name', '') or 'image.jpg'
+    base_name = os.path.splitext(os.path.basename(original_name))[0] or 'image'
+    normalized_filename = f'{base_name}.jpg'
+    return normalized_filename, ContentFile(buffer.read())
 
 class Property(models.Model):
     """Cadastro Detalhado de Imóveis (Estoque & Captação)"""
@@ -134,41 +202,9 @@ class PropertyImage(models.Model):
         ordering = ['order', 'id']
 
     def save(self, *args, **kwargs):
-        """Compress and resize image using Pillow before saving.
-        If Pillow cannot process the uploaded file (e.g., invalid image data),
-        fall back to the default save behavior to avoid breaking the transaction.
-        """
-        from io import BytesIO
-        from django.core.files.base import ContentFile
-        try:
-            from PIL import Image
-        except Exception:
-            # Pillow not installed or import error – just save normally.
-            super().save(*args, **kwargs)
-            return
-        if not self.image:
-            super().save(*args, **kwargs)
-            return
-        try:
-            # Open the image
-            img = Image.open(self.image)
-            # Convert to RGB if needed
-            if img.mode in ("RGBA", "P"):
-                img = img.convert("RGB")
-            # Resize if width exceeds 1600px while maintaining aspect ratio
-            max_width = 1600
-            if img.width > max_width:
-                ratio = max_width / float(img.width)
-                new_height = int(float(img.height) * ratio)
-                img = img.resize((max_width, new_height), Image.ANTIALIAS)
-            # Save to BytesIO as JPEG with quality=80 and optimize
-            buffer = BytesIO()
-            img.save(buffer, format='JPEG', quality=80, optimize=True)
-            buffer.seek(0)
-            # Replace the image file without triggering another save()
-            self.image.save(self.image.name, ContentFile(buffer.read()), save=False)
-        except Exception:
-            # If any error occurs (e.g., UnidentifiedImageError), skip processing.
-            pass
+        """Valida, converte e redimensiona a imagem usando Pillow antes de salvar."""
+        if self.image and (self._state.adding or not getattr(self.image, '_committed', True)):
+            normalized_name, processed_file = validate_and_process_property_image(self.image)
+            self.image.save(normalized_name, processed_file, save=False)
         super().save(*args, **kwargs)
 

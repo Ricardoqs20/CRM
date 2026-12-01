@@ -1,8 +1,8 @@
-import re
 import urllib.parse
 from django.db import models
 from django.contrib.auth.models import User
 from django.utils import timezone
+from core.utils import format_whatsapp_phone
 from .leads import PropertyLead
 from .properties import Property
 
@@ -63,7 +63,8 @@ class PropertyVisit(models.Model):
         ordering = ['-scheduled_date']
 
     def __str__(self):
-        return f"Visita: {self.visit_property.code} por {self.lead.client.name} em {self.scheduled_date.strftime('%d/%m/%Y %H:%M')}"
+        local_dt = timezone.localtime(self.scheduled_date) if timezone.is_aware(self.scheduled_date) else self.scheduled_date
+        return f"Visita: {self.visit_property.code} por {self.lead.client.name} em {local_dt.strftime('%d/%m/%Y %H:%M')}"
 
     @property
     def is_key_overdue(self):
@@ -82,13 +83,10 @@ class PropertyVisit(models.Model):
     @property
     def client_clean_phone(self):
         """Retorna apenas os dígitos do telefone do cliente para links WhatsApp"""
-        phone = self.lead.client.phone
+        phone = self.lead.client.phone if self.lead and self.lead.client else ""
         if not phone:
             return ""
-        digits = re.sub(r'\D', '', phone)
-        if len(digits) in [10, 11] and not digits.startswith('55'):
-            digits = '55' + digits
-        return digits
+        return format_whatsapp_phone(phone)
 
     @property
     def whatsapp_confirmation_url(self):
@@ -105,8 +103,9 @@ class PropertyVisit(models.Model):
         endereco = self.visit_property.street or ""
         numero = self.visit_property.number or ""
         local = f"{endereco}, {numero}".strip(', ') if endereco else bairro
-        data = self.scheduled_date.strftime('%d/%m/%Y')
-        horario = self.scheduled_date.strftime('%H:%M')
+        local_dt = timezone.localtime(self.scheduled_date) if timezone.is_aware(self.scheduled_date) else self.scheduled_date
+        data = local_dt.strftime('%d/%m/%Y')
+        horario = local_dt.strftime('%H:%M')
         ponto = self.meeting_point or "no próprio imóvel"
 
         msg = (

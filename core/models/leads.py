@@ -1,9 +1,11 @@
-import re
 import urllib.parse
+from decimal import Decimal
+
 from django.db import models
 from django.db.models import Sum
 from django.contrib.auth.models import User
 from django.utils import timezone
+from core.utils import format_whatsapp_phone
 from .clients import Person
 from .properties import Property
 
@@ -95,6 +97,8 @@ class PropertyLead(models.Model):
     transaction_type = models.CharField(max_length=10, choices=TRANSACTION_TYPES, default='buy', verbose_name='Interesse')
     property_type = models.CharField(max_length=20, choices=PROPERTY_TYPES, default='apartment', verbose_name='Tipo de Imóvel')
     budget = models.DecimalField(max_digits=12, decimal_places=2, default=0.00, verbose_name='Orçamento / Valor Previsto (R$)')
+    closed_value = models.DecimalField(max_digits=12, decimal_places=2, blank=True, null=True, verbose_name='Valor Fechado Real (R$)')
+    commission_rate = models.DecimalField(max_digits=5, decimal_places=2, blank=True, null=True, verbose_name='Taxa de Comissão Efetiva (%)')
     preferred_location = models.CharField(max_length=255, blank=True, null=True, verbose_name='Bairro / Região de Busca')
     
     # Imóveis do catálogo que o lead demonstrou interesse
@@ -135,14 +139,35 @@ class PropertyLead(models.Model):
         return delta.total_seconds() > (48 * 3600)
 
     @property
+    def effective_closed_value(self):
+        """Retorna o valor fechado real ou fallback para o orçamento previsto."""
+        if self.closed_value is not None:
+            return self.closed_value
+        return self.budget or Decimal('0.00')
+
+    @property
+    def effective_commission_rate(self):
+        """Retorna a comissão efetiva do lead ou a do primeiro imóvel vinculado."""
+        if self.commission_rate is not None:
+            return self.commission_rate
+        for prop in self.interested_properties.all():
+            if prop.agreed_commission_rate is not None:
+                return prop.agreed_commission_rate
+        return Decimal('0.00')
+
+    @property
+    def agent_display_name(self):
+        """Retorna o nome completo/usuário do corretor ou 'Não atribuído'."""
+        if not self.agent:
+            return 'Não atribuído'
+        return self.agent.get_full_name() or self.agent.username
+
+    @property
     def clean_phone(self):
         """Retorna apenas os dígitos do telefone para links"""
-        if not self.client.phone:
+        if not self.client_id or not self.client.phone:
             return ""
-        digits = re.sub(r'\D', '', self.client.phone)
-        if len(digits) in [10, 11] and not digits.startswith('55'):
-            digits = '55' + digits
-        return digits
+        return format_whatsapp_phone(self.client.phone)
 
     @property
     def whatsapp_url(self):
@@ -150,7 +175,7 @@ class PropertyLead(models.Model):
         phone = self.clean_phone
         if not phone:
             return "#"
-        corretor_nome = self.agent.get_full_name() if self.agent else "nossa equipe"
+        corretor_nome = (self.agent.get_full_name() or self.agent.username) if self.agent else "nossa equipe"
         msg = f"Olá {self.client.name}, tudo bem? Sou o {corretor_nome} da imobiliária. Vi seu interesse no imóvel '{self.title}' e gostaria de tirar suas dúvidas."
         encoded_msg = urllib.parse.quote(msg)
         return f"https://wa.me/{phone}?text={encoded_msg}"

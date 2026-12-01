@@ -162,7 +162,7 @@ class PropertyLeadSerializer(serializers.ModelSerializer):
             'pipeline', 'stage', 'stage_name', 'agent', 'agent_name',
             'transaction_type', 'transaction_type_display',
             'property_type', 'property_type_display',
-            'budget', 'preferred_location',
+            'budget', 'closed_value', 'commission_rate', 'preferred_location',
             'interested_properties', 'interested_properties_details',
             'origin', 'origin_display', 'status', 'lost_reason', 'notes',
             'last_contact_at', 'closed_at', 'is_followup_overdue',
@@ -184,6 +184,36 @@ class PropertyLeadSerializer(serializers.ModelSerializer):
             if value is not None and value != user:
                 raise serializers.ValidationError('Apenas gestores podem transferir leads para outro corretor.')
         return value
+
+    def validate(self, attrs):
+        pipeline = attrs.get('pipeline') or getattr(self.instance, 'pipeline', None)
+        stage = attrs.get('stage') or getattr(self.instance, 'stage', None)
+
+        if pipeline and stage and stage.pipeline_id != pipeline.id:
+            raise serializers.ValidationError({
+                'stage': 'A etapa selecionada não pertence ao funil deste lead.'
+            })
+
+        if stage and stage.stage_type == 'lost':
+            stage_changed = (
+                self.instance is None
+                or (attrs.get('stage') is not None and attrs['stage'].pk != self.instance.stage_id)
+            )
+            if 'lost_reason' in attrs:
+                lost_reason = attrs.get('lost_reason') or ''
+            elif stage_changed:
+                lost_reason = ''
+            else:
+                lost_reason = getattr(self.instance, 'lost_reason', '') or ''
+
+            if attrs.get('stage') is not None and not lost_reason.strip():
+                raise serializers.ValidationError({'lost_reason': 'Informe o motivo da perda.'})
+            if self.instance is None and not lost_reason.strip():
+                raise serializers.ValidationError({'lost_reason': 'Informe o motivo da perda.'})
+            if 'lost_reason' in attrs and not lost_reason.strip():
+                raise serializers.ValidationError({'lost_reason': 'Informe o motivo da perda.'})
+
+        return attrs
 
 
 class ActivitySerializer(serializers.ModelSerializer):

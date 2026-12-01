@@ -24,7 +24,8 @@ from core.views import (
     privacy_policy_view,
     crm_login_view, crm_logout_view, google_login_start, google_login_callback,
     google_calendar_connect_view, google_calendar_callback_view,
-    google_calendar_sync_now_view, visit_ical_feed_view, visit_ical_rotate_token_view
+    google_calendar_sync_now_view, visit_ical_feed_view, visit_ical_rotate_token_view,
+    selector_leads_search_view, selector_properties_search_view
 )
 from core.views_reports import (
     reports_index_view,
@@ -115,6 +116,8 @@ urlpatterns = [
     # Admin & REST API
     path('admin/', admin.site.urls),
     path('api/', include(router.urls)),
+    path('api/selectors/leads/', selector_leads_search_view, name='selector_leads_search'),
+    path('api/selectors/properties/', selector_properties_search_view, name='selector_properties_search'),
 ]
 
 if settings.DEBUG:

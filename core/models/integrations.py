@@ -1,9 +1,9 @@
 import urllib.parse
-import re
 import uuid
 from django.db import models
 from django.contrib.auth.models import User
 from core.crypto import EncryptedTextField
+from core.utils import format_brl, format_whatsapp_phone
 
 
 class CalendarIntegration(models.Model):
@@ -73,39 +73,60 @@ class WhatsAppTemplate(models.Model):
         text = self.content
 
         # Dados do Cliente
-        client_name = lead.client.name if lead and lead.client else "Cliente"
-        first_name = client_name.split()[0] if client_name else "Cliente"
+        client_name = lead.client.name if lead and lead.client and lead.client.name else "Cliente"
+        first_name = client_name.split()[0] if client_name.strip() else "Cliente"
 
         # Imóvel
         prop = property_obj
-        if not prop and lead and lead.interested_properties.exists():
-            prop = lead.interested_properties.first()
+        if not prop and lead:
+            prop = next(iter(lead.interested_properties.all()), None)
 
         property_code = prop.code if prop else "imóvel selecionado"
         property_title = prop.title if prop else (lead.title if lead else "")
+        property_label = f"[{prop.code}] {prop.title}" if prop else (lead.title if lead else "")
         bairro = prop.neighborhood if prop and prop.neighborhood else (lead.preferred_location if lead and lead.preferred_location else "ótima localização")
 
         # Valor
-        if prop and prop.sale_price and prop.sale_price > 0:
-            valor = f"R$ {prop.sale_price:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.')
-        elif lead and lead.budget and lead.budget > 0:
-            valor = f"R$ {lead.budget:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.')
-        else:
-            valor = "sob consulta"
+        want_rent = (lead.transaction_type == 'rent') if lead else (prop.transaction_type == 'rent' if prop else False)
+        valor = None
+        if prop:
+            sale_price = prop.sale_price or 0
+            rental_price = prop.rental_price or 0
+            if want_rent:
+                if rental_price > 0:
+                    valor = f"R$ {format_brl(rental_price)}/mês"
+                elif sale_price > 0:
+                    valor = f"R$ {format_brl(sale_price)}"
+            else:
+                if sale_price > 0:
+                    valor = f"R$ {format_brl(sale_price)}"
+                elif rental_price > 0:
+                    valor = f"R$ {format_brl(rental_price)}/mês"
+
+        if not valor:
+            if lead and lead.budget and lead.budget > 0:
+                valor = f"R$ {format_brl(lead.budget)}"
+            else:
+                valor = "sob consulta"
 
         # Corretor
         ag = agent or (lead.agent if lead else None)
-        agent_name = ag.get_full_name() or ag.username if ag else "Nosso consultor"
+        agent_name = (ag.get_full_name() or ag.username) if ag else "Nosso consultor"
         agent_phone = ag.profile.phone if ag and hasattr(ag, 'profile') and ag.profile.phone else ""
 
         # Substituição de Tags
         text = text.replace('{nome_cliente}', client_name)
+        text = text.replace('{cliente}', client_name)
+        text = text.replace('{nome}', client_name)
         text = text.replace('{primeiro_nome}', first_name)
         text = text.replace('{codigo_imovel}', property_code)
         text = text.replace('{titulo_imovel}', property_title)
+        text = text.replace('{titulo}', property_title)
+        text = text.replace('{imovel}', property_label)
         text = text.replace('{bairro}', bairro)
         text = text.replace('{valor}', valor)
         text = text.replace('{nome_corretor}', agent_name)
+        text = text.replace('{corretor}', agent_name)
         text = text.replace('{telefone_corretor}', agent_phone)
 
         return text
@@ -115,10 +136,7 @@ class WhatsAppTemplate(models.Model):
         if not lead or not lead.client or not lead.client.phone:
             return "#"
 
-        digits = re.sub(r'\D', '', lead.client.phone)
-        if len(digits) in [10, 11] and not digits.startswith('55'):
-            digits = '55' + digits
-
+        digits = format_whatsapp_phone(lead.client.phone)
         if not digits:
             return "#"
 

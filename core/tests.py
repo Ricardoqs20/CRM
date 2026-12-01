@@ -182,9 +182,25 @@ class RealEstateCRMTestCase(TestCase):
         self.assertIn('owners', get_response.context)
         self.assertIn(self.owner, get_response.context['owners'])
 
-        # Testar POST com upload múltiplo de imagens e vínculo de owner
+        # 1) Upload inválido (bytes falsos) deve ser rejeitado com HTTP 400 sem salvar imóvel/imagem
+        bad_image = SimpleUploadedFile('foto_invalida.jpg', b'file_content_2', content_type='image/jpeg')
+        bad_post_data = {
+            'code': 'AP9999',
+            'title': 'Apartamento com Upload Inválido',
+            'property_type': 'apartment',
+            'transaction_type': 'sale',
+            'sale_price': '750000.00',
+            'neighborhood': 'Ponta d Areia',
+            'owner': self.owner.id,
+            'images': [bad_image],
+        }
+        bad_response = self.client.post(reverse('property_create'), bad_post_data)
+        self.assertEqual(bad_response.status_code, 400)
+        self.assertIsNone(Property.objects.filter(code='AP9999').first())
+
+        # 2) Upload com 2 imagens válidas deve persistir imóvel e ambas as fotos
         image1 = make_test_image('foto1.jpg')
-        image2 = SimpleUploadedFile('foto2.jpg', b'file_content_2', content_type='image/jpeg')
+        image2 = make_test_image('foto2.jpg')
 
         post_data = {
             'code': 'AP9999',
@@ -213,15 +229,15 @@ class RealEstateCRMTestCase(TestCase):
     def test_property_edit_owner_and_image_management(self):
         self.client.force_login(self.agent_user)
 
-        # Adicionar 2 imagens iniciais à propriedade de teste
+        # Adicionar 2 imagens iniciais válidas à propriedade de teste
         img1 = PropertyImage.objects.create(
             property=self.property,
-            image=SimpleUploadedFile('existente1.jpg', b'img1', content_type='image/jpeg'),
+            image=make_test_image('existente1.jpg'),
             is_featured=True
         )
         img2 = PropertyImage.objects.create(
             property=self.property,
-            image=SimpleUploadedFile('existente2.jpg', b'img2', content_type='image/jpeg'),
+            image=make_test_image('existente2.jpg'),
             is_featured=False
         )
 
@@ -232,8 +248,8 @@ class RealEstateCRMTestCase(TestCase):
             assigned_agent=self.agent_user,
         )
 
-        # Nova foto a ser enviada no edit
-        img3 = SimpleUploadedFile('nova_foto.jpg', b'img3', content_type='image/jpeg')
+        # Nova foto válida a ser enviada no edit
+        img3 = make_test_image('nova_foto.jpg')
 
         # Editar: trocar owner para novo_proprietario, deletar img1, definir img2 como capa, subir img3
         post_data = {
@@ -559,7 +575,17 @@ class DashboardAnalyticsTestCase(TestCase):
         self.client2 = Person.objects.create(name='Cliente B', phone='(98) 98100-0002', client_type='buyer')
         self.client3 = Person.objects.create(name='Cliente C', phone='(98) 98100-0003', client_type='buyer')
 
-        # Lead Ganho do Corretor 1 (R$ 600.000)
+        prop_won1 = Property.objects.create(
+            code='DASH01',
+            title='Apto Renascenca Dash',
+            neighborhood='Renascença',
+            sale_price=600000.00,
+            agreed_commission_rate=Decimal('5.00'),
+            captured_by=self.agent1,
+            status='sold',
+        )
+
+        # Lead Ganho do Corretor 1 (R$ 600.000 com taxa de 5% do imóvel = R$ 30.000)
         self.lead_won1 = PropertyLead.objects.create(
             title='Venda Apartamento Renascença',
             client=self.client1,
@@ -572,6 +598,7 @@ class DashboardAnalyticsTestCase(TestCase):
             status='won',
             closed_at=timezone.now() - timedelta(days=10)
         )
+        self.lead_won1.interested_properties.add(prop_won1)
 
         # Lead Perdido do Corretor 1
         self.lead_lost1 = PropertyLead.objects.create(
@@ -588,7 +615,7 @@ class DashboardAnalyticsTestCase(TestCase):
             closed_at=timezone.now() - timedelta(days=5)
         )
 
-        # Lead Ganho do Corretor 2 (R$ 300.000)
+        # Lead Ganho do Corretor 2 (R$ 300.000 com taxa efetiva 4% = R$ 12.000)
         self.lead_won2 = PropertyLead.objects.create(
             title='Venda Casa Calhau',
             client=self.client3,
@@ -597,6 +624,7 @@ class DashboardAnalyticsTestCase(TestCase):
             agent=self.agent2,
             transaction_type='buy',
             budget=300000.00,
+            commission_rate=Decimal('4.00'),
             origin='referral',
             status='won',
             closed_at=timezone.now() - timedelta(days=2)
@@ -610,8 +638,8 @@ class DashboardAnalyticsTestCase(TestCase):
         self.assertTrue(response.context['is_manager'])
         # Deve somar VGV de todos os corretores (600k + 300k = 900k)
         self.assertEqual(response.context['vgv_fechado_mes'], 900000.00)
-        # Comissão realizada de 6% (900k * 0.06 = 54k)
-        self.assertEqual(response.context['comissao_realizada'], 54000.00)
+        # Comissão realizada real (5% de 600k + 4% de 300k = 42k)
+        self.assertEqual(response.context['comissao_realizada'], Decimal('42000.00'))
         # Ranking de corretores deve estar presente
         self.assertContains(response, 'Ranking & Produtividade da Equipe')
         self.assertContains(response, 'Lucas Corretor')
@@ -625,8 +653,8 @@ class DashboardAnalyticsTestCase(TestCase):
         self.assertFalse(response.context['is_manager'])
         # Corretor 1 vê apenas os seus 600k (não os 900k globais)
         self.assertEqual(response.context['vgv_fechado_mes'], 600000.00)
-        # Sua comissão pessoal de 6% (36k)
-        self.assertEqual(response.context['comissao_realizada'], 36000.00)
+        # Sua comissão pessoal pela taxa do imóvel (5% de 600k = 30k)
+        self.assertEqual(response.context['comissao_realizada'], Decimal('30000.00'))
         # Ranking da equipe não deve ser renderizado
         self.assertNotContains(response, '👑 Painel Exclusivo de Gestão')
 
@@ -1826,6 +1854,456 @@ class MultiAgentKanbanSplitDateAndReportsTests(TestCase):
         self.assertTrue(res_pdf.content.startswith(b'%PDF'))
 
         self.assertGreaterEqual(SecurityAuditLog.objects.filter(user=self.agent_a, action='data_export').count(), 2)
+
+
+class Phase1CAuditTestCase(TestCase):
+    """Testes de aceite da Fase 1C: A13-A15, A18-A19, M6-M7, M12, B3."""
+
+    def setUp(self):
+        self.client = Client()
+        self.manager = User.objects.create_user(username='f1c_manager', password='123', first_name='Gestor')
+        UserProfile.objects.create(user=self.manager, role='manager', is_approved=True)
+
+        self.agent_a = User.objects.create_user(username='f1c_agent_a', password='123', first_name='Corretor A')
+        UserProfile.objects.create(user=self.agent_a, role='agent', is_approved=True)
+
+        self.agent_b = User.objects.create_user(username='f1c_agent_b', password='123', first_name='Corretor B')
+        UserProfile.objects.create(user=self.agent_b, role='agent', is_approved=True)
+
+        self.pipeline_main = Pipeline.objects.create(name='Funil Vendas 1C', is_default=True)
+        self.stage_open = Stage.objects.create(pipeline=self.pipeline_main, name='Novo Lead', order=1, stage_type='open')
+        self.stage_visit = Stage.objects.create(pipeline=self.pipeline_main, name='Visita Agendada', order=2, stage_type='open')
+        self.stage_won = Stage.objects.create(pipeline=self.pipeline_main, name='Fechado (Ganho)', order=3, stage_type='won')
+
+        self.pipeline_other = Pipeline.objects.create(name='Funil Locacao 1C', is_default=False)
+        self.stage_other_open = Stage.objects.create(pipeline=self.pipeline_other, name='Triagem Locacao', order=1, stage_type='open')
+
+        self.owner = Person.objects.create(
+            name='Carlos Proprietario 1C',
+            phone='(55) 99999-1234',
+            client_type='owner',
+            assigned_agent=self.agent_a,
+        )
+        self.client_a = Person.objects.create(
+            name='Marina Cliente 1C',
+            phone='(55) 99999-1234',
+            client_type='buyer',
+            assigned_agent=self.agent_a,
+        )
+
+    def test_a13_invalid_image_upload_rejected_and_large_image_resized_with_lanczos(self):
+        from io import BytesIO
+        from PIL import Image
+        from django.core.exceptions import ValidationError
+
+        prop = Property.objects.create(
+            code='IMG1C01',
+            title='Imovel Upload Seguro',
+            neighborhood='Calhau',
+            captured_by=self.agent_a,
+        )
+        bad_file = SimpleUploadedFile('malicioso.jpg', b'<script>alert(1)</script>', content_type='image/jpeg')
+        with self.assertRaises(ValidationError):
+            PropertyImage.objects.create(property=prop, image=bad_file)
+        self.assertEqual(PropertyImage.objects.filter(property=prop).count(), 0)
+
+        # Imagem PNG grande (> 1600px) deve ser convertida para JPEG e redimensionada com LANCZOS
+        large_img = Image.new('RGBA', (2000, 1000), color=(255, 0, 0, 255))
+        buf = BytesIO()
+        large_img.save(buf, format='PNG')
+        buf.seek(0)
+        valid_png = SimpleUploadedFile('grande.png', buf.read(), content_type='image/png')
+        pimg = PropertyImage.objects.create(property=prop, image=valid_png, is_featured=True)
+        with Image.open(pimg.image.path) as saved_img:
+            self.assertEqual(saved_img.format, 'JPEG')
+            self.assertEqual(saved_img.size, (1600, 800))
+
+    def test_a14_a15_property_edit_round_trip_preserves_reserved_cents_zeros_and_decimals(self):
+        self.client.force_login(self.agent_a)
+        prop = Property.objects.create(
+            code='RND1C01',
+            title='Apto Reservado Centavos',
+            description='Descricao original',
+            property_type='apartment',
+            transaction_type='sale',
+            status='reserved',
+            sale_price=Decimal('1250.50'),
+            rental_price=Decimal('0.00'),
+            condo_fee=Decimal('85.50'),
+            iptu=Decimal('42.75'),
+            neighborhood='Calhau',
+            usable_area=Decimal('74.25'),
+            bedrooms=0,
+            suites=0,
+            bathrooms=1,
+            parking_spaces=0,
+            agreed_commission_rate=Decimal('4.75'),
+            owner=self.owner,
+            captured_by=self.agent_a,
+        )
+
+        res_get = self.client.get(reverse('property_edit', kwargs={'pk': prop.id}))
+        self.assertEqual(res_get.status_code, 200)
+        html = res_get.content.decode('utf-8')
+        self.assertIn('<option value="reserved" selected>', html)
+        self.assertIn('value="inactive"', html)
+        self.assertIn('value="1.250,50"', html)
+        self.assertIn('value="85,50"', html)
+        self.assertIn('value="42,75"', html)
+        self.assertIn('value="74.25"', html)
+        self.assertIn('value="4.75"', html)
+
+        # Round-trip exatamente com os valores exibidos no formulario, alterando somente a descricao
+        res_post = self.client.post(
+            reverse('property_edit', kwargs={'pk': prop.id}),
+            {
+                'code': prop.code,
+                'title': prop.title,
+                'description': 'Descricao atualizada round-trip',
+                'property_type': 'apartment',
+                'transaction_type': 'sale',
+                'status': 'reserved',
+                'sale_price': '1.250,50',
+                'rental_price': '',
+                'condo_fee': '85,50',
+                'iptu': '42,75',
+                'neighborhood': 'Calhau',
+                'city': 'São Luís',
+                'usable_area': '74.25',
+                'bedrooms': '0',
+                'suites': '0',
+                'bathrooms': '1',
+                'parking_spaces': '0',
+                'agreed_commission_rate': '4.75',
+                'key_location': 'Portaria',
+                'owner': str(self.owner.id),
+            },
+        )
+        self.assertEqual(res_post.status_code, 302)
+
+        prop.refresh_from_db()
+        self.assertEqual(prop.description, 'Descricao atualizada round-trip')
+        self.assertEqual(prop.status, 'reserved')
+        self.assertEqual(prop.sale_price, Decimal('1250.50'))
+        self.assertEqual(prop.condo_fee, Decimal('85.50'))
+        self.assertEqual(prop.iptu, Decimal('42.75'))
+        self.assertEqual(prop.usable_area, Decimal('74.25'))
+        self.assertEqual(prop.bedrooms, 0)
+        self.assertEqual(prop.suites, 0)
+        self.assertEqual(prop.bathrooms, 1)
+        self.assertEqual(prop.parking_spaces, 0)
+        self.assertEqual(prop.agreed_commission_rate, Decimal('4.75'))
+
+        # Imovel 'reserved' segue fora do feed XML de portais
+        res_feed = self.client.get(reverse('portal_xml_feed') + '?format=xml')
+        self.assertEqual(res_feed.status_code, 200)
+        self.assertNotContains(res_feed, prop.code)
+
+    def test_a18_empty_dashboard_has_no_fabricated_data_and_effective_commission(self):
+        self.client.force_login(self.manager)
+        res_empty = self.client.get(reverse('dashboard'))
+        self.assertEqual(res_empty.status_code, 200)
+        self.assertEqual(res_empty.context['tempo_medio_ciclo'], 0)
+        self.assertEqual(res_empty.context['origins_chart_data'], [])
+        self.assertEqual(res_empty.context['lost_reasons_data'], [])
+        self.assertEqual(res_empty.context['vgv_fechado_mes'], Decimal('0.00'))
+        self.assertEqual(res_empty.context['comissao_realizada'], Decimal('0.00'))
+        self.assertNotContains(res_empty, '18.5')
+        self.assertNotContains(res_empty, 'Preço acima do orçamento')
+        self.assertContains(res_empty, 'Nenhuma origem registrada no período.')
+        self.assertContains(res_empty, 'Nenhuma perda registrada no período.')
+
+        prop = Property.objects.create(
+            code='COM1C01',
+            title='Apto Comissao 4%',
+            neighborhood='Calhau',
+            sale_price=Decimal('500000.00'),
+            agreed_commission_rate=Decimal('4.00'),
+            captured_by=self.agent_a,
+        )
+        lead_won = PropertyLead.objects.create(
+            title='Venda Com Valor Real',
+            client=self.client_a,
+            pipeline=self.pipeline_main,
+            stage=self.stage_won,
+            agent=self.agent_a,
+            budget=Decimal('500000.00'),
+            closed_value=Decimal('450000.00'),
+            status='won',
+            closed_at=timezone.now(),
+        )
+        lead_won.interested_properties.add(prop)
+
+        res_filled = self.client.get(reverse('dashboard'))
+        self.assertEqual(res_filled.status_code, 200)
+        self.assertEqual(res_filled.context['vgv_fechado_mes'], Decimal('450000.00'))
+        self.assertEqual(res_filled.context['comissao_realizada'], Decimal('18000.00'))
+
+    def test_a19_atomic_stage_transition_rejects_cross_pipeline_and_preserves_closed_lead_on_visit(self):
+        self.client.force_login(self.agent_a)
+        lead = PropertyLead.objects.create(
+            title='Lead Transicao Atomica',
+            client=self.client_a,
+            pipeline=self.pipeline_main,
+            stage=self.stage_open,
+            agent=self.agent_a,
+            status='open',
+        )
+
+        # 1. Kanban move_stage rejeita etapa de outro funil
+        res_view = self.client.post(
+            reverse('lead_move_stage', kwargs={'pk': lead.id}),
+            data=json.dumps({'stage_id': self.stage_other_open.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_view.status_code, 400)
+
+        # 2. Action REST move_stage rejeita etapa de outro funil
+        res_action = self.client.post(
+            f'/api/leads/{lead.id}/move_stage/',
+            data=json.dumps({'stage_id': self.stage_other_open.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_action.status_code, 400)
+
+        # 3. PATCH generico na REST API rejeita etapa de outro funil
+        res_patch = self.client.patch(
+            f'/api/leads/{lead.id}/',
+            data=json.dumps({'stage': self.stage_other_open.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_patch.status_code, 400)
+
+        lead.refresh_from_db()
+        self.assertEqual(lead.stage_id, self.stage_open.id)
+        self.assertEqual(InteractionLog.objects.filter(lead=lead, action_type='stage_change').count(), 0)
+
+        # 4. Agendar visita para lead fechado ('won') NAO reabre nem altera a etapa ganha
+        lead.stage = self.stage_won
+        lead.status = 'won'
+        lead.closed_at = timezone.now()
+        lead.save()
+
+        prop = Property.objects.create(
+            code='VIS1C01',
+            title='Imovel Visita Lead Fechado',
+            neighborhood='Calhau',
+            captured_by=self.agent_a,
+        )
+        res_visit = self.client.post(reverse('visit_schedule_create'), {
+            'lead_id': lead.id,
+            'property_id': prop.id,
+            'scheduled_date_date': '2026-12-15',
+            'scheduled_date_time': '14:30',
+            'meeting_point': 'Portaria',
+            'key_status': 'concierge',
+        })
+        self.assertEqual(res_visit.status_code, 302)
+        lead.refresh_from_db()
+        self.assertEqual(lead.status, 'won')
+        self.assertEqual(lead.stage_id, self.stage_won.id)
+
+    def test_m6_invalid_split_datetime_rejected_and_visit_whatsapp_uses_localtime(self):
+        from datetime import datetime
+        from core.utils import parse_split_datetime
+
+        for invalid_payload in (
+            {'due_date_date': '2026-12-10', 'due_date_time': ''},
+            {'due_date_date': '', 'due_date_time': '14:30'},
+            {'due_date_date': '2026-02-31', 'due_date_time': '14:30'},
+            {},
+        ):
+            with self.assertRaises(ValueError):
+                parse_split_datetime(invalid_payload, 'due_date')
+
+        self.client.force_login(self.agent_a)
+        lead = PropertyLead.objects.create(
+            title='Lead Fuso Local',
+            client=self.client_a,
+            pipeline=self.pipeline_main,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+        prop = Property.objects.create(
+            code='TZ1C01',
+            title='Imovel Fuso Local',
+            neighborhood='Renascenca',
+            captured_by=self.agent_a,
+        )
+
+        # Tentativa invalida nao cria tarefa nem visita
+        self.client.post(reverse('task_create'), {'title': 'Tarefa Sem Hora', 'due_date_date': '2026-12-10'})
+        self.assertFalse(Activity.objects.filter(title='Tarefa Sem Hora').exists())
+
+        self.client.post(reverse('visit_schedule_create'), {
+            'lead_id': lead.id,
+            'property_id': prop.id,
+            'scheduled_date_date': '2026-12-10',
+            'scheduled_date_time': '',
+        })
+        self.assertEqual(PropertyVisit.objects.filter(lead=lead).count(), 0)
+
+        # Visita as 14:30 em America/Sao_Paulo (17:30 UTC) deve gerar URL WhatsApp com 14:30
+        local_dt = timezone.make_aware(datetime(2026, 12, 10, 14, 30, 0), timezone.get_current_timezone())
+        visit = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop,
+            agent=self.agent_a,
+            scheduled_date=local_dt,
+            status='confirmed',
+        )
+        from urllib.parse import unquote
+        wa_decoded = unquote(visit.whatsapp_confirmation_url)
+        self.assertIn('14:30', wa_decoded)
+        self.assertNotIn('17:30', wa_decoded)
+
+    def test_m7_lead_and_visit_with_null_agent_render_http_200(self):
+        self.client.force_login(self.manager)
+        lead_null = PropertyLead.objects.create(
+            title='Lead Sem Corretor',
+            client=self.client_a,
+            pipeline=self.pipeline_main,
+            stage=self.stage_open,
+            agent=None,
+        )
+        prop = Property.objects.create(
+            code='M7001',
+            title='Imovel Sem Corretor',
+            neighborhood='Calhau',
+            captured_by=self.agent_a,
+        )
+        PropertyVisit.objects.create(
+            lead=lead_null,
+            visit_property=prop,
+            agent=None,
+            scheduled_date=timezone.now(),
+            status='confirmed',
+            key_status='with_agent',
+            key_withdrawn_at=timezone.now() - timedelta(hours=6),
+        )
+
+        res_drawer = self.client.get(reverse('lead_detail_drawer', kwargs={'pk': lead_null.id}))
+        self.assertEqual(res_drawer.status_code, 200)
+        self.assertContains(res_drawer, 'Não atribuído')
+
+        res_visits = self.client.get(reverse('visit_schedule'))
+        self.assertEqual(res_visits.status_code, 200)
+        self.assertContains(res_visits, 'Não atribuído')
+
+    def test_m12_whatsapp_renderer_rent_vs_sale_code_only_and_ddd55_phone(self):
+        from core.utils import format_whatsapp_phone, normalize_phone
+
+        self.assertEqual(normalize_phone('(55) 99999-1234'), '55999991234')
+        self.assertEqual(normalize_phone('+55 (55) 99999-1234'), '55999991234')
+        self.assertEqual(format_whatsapp_phone('(55) 99999-1234'), '5555999991234')
+        self.assertEqual(format_whatsapp_phone('+55 (55) 99999-1234'), '5555999991234')
+        self.assertEqual(format_whatsapp_phone('(55) 3222-1234'), '555532221234')
+
+        prop = Property.objects.create(
+            code='LOC55',
+            title='Sala Comercial Centro',
+            transaction_type='both',
+            sale_price=Decimal('400000.00'),
+            rental_price=Decimal('2500.00'),
+            neighborhood='Centro',
+            captured_by=self.agent_a,
+        )
+        lead_rent = PropertyLead.objects.create(
+            title='Locacao Sala',
+            client=self.client_a,
+            pipeline=self.pipeline_main,
+            stage=self.stage_open,
+            agent=self.agent_a,
+            transaction_type='rent',
+        )
+        lead_rent.interested_properties.add(prop)
+
+        lead_buy = PropertyLead.objects.create(
+            title='Compra Sala',
+            client=self.client_a,
+            pipeline=self.pipeline_main,
+            stage=self.stage_open,
+            agent=self.agent_a,
+            transaction_type='buy',
+        )
+        lead_buy.interested_properties.add(prop)
+
+        visit = PropertyVisit.objects.create(
+            lead=lead_rent,
+            visit_property=prop,
+            agent=self.agent_a,
+            scheduled_date=timezone.now(),
+        )
+        self.assertEqual(lead_rent.clean_phone, '5555999991234')
+        self.assertEqual(visit.client_clean_phone, '5555999991234')
+
+        tpl = WhatsAppTemplate.objects.create(
+            title='Modelo Codigo e Valor',
+            category='match',
+            content='{codigo_imovel} | {titulo_imovel} | {valor}',
+            created_by=self.agent_a,
+        )
+        self.assertEqual(tpl.render_text(lead_rent), 'LOC55 | Sala Comercial Centro | R$ 2.500/mês')
+        self.assertEqual(tpl.render_text(lead_buy), 'LOC55 | Sala Comercial Centro | R$ 400.000')
+        self.assertTrue(tpl.render_url(lead_rent).startswith('https://wa.me/5555999991234?text='))
+
+        self.client.force_login(self.agent_a)
+        res_tpl = self.client.get(reverse('whatsapp_template_list'))
+        self.assertEqual(res_tpl.status_code, 200)
+        self.assertContains(res_tpl, 'data-code="LOC55"')
+        self.assertContains(res_tpl, 'data-title="Sala Comercial Centro"')
+
+    def test_b3_sort_opt_in_and_selectors_without_30_item_cutoff(self):
+        self.client.force_login(self.agent_a)
+        lead_first = PropertyLead.objects.create(
+            title='Lead 01 Primeiro',
+            client=self.client_a,
+            pipeline=self.pipeline_main,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+        for idx in range(2, 36):
+            PropertyLead.objects.create(
+                title=f'Lead {idx:02d} Carteira',
+                client=self.client_a,
+                pipeline=self.pipeline_main,
+                stage=self.stage_open,
+                agent=self.agent_a,
+            )
+        for idx in range(1, 36):
+            Property.objects.create(
+                code=f'SEL{idx:03d}',
+                title=f'Imovel Seletor {idx:03d}',
+                neighborhood='Renascenca',
+                status='available',
+                captured_by=self.agent_a,
+            )
+
+        res_kanban = self.client.get(reverse('kanban'))
+        self.assertContains(res_kanban, 'select[data-sort="alpha"]')
+
+        res_drawer = self.client.get(reverse('lead_detail_drawer', kwargs={'pk': lead_first.id}))
+        self.assertEqual(res_drawer.status_code, 200)
+        self.assertNotContains(res_drawer, 'name="stage_id" data-sort="alpha"')
+
+        res_visits = self.client.get(reverse('visit_schedule'))
+        self.assertEqual(res_visits.status_code, 200)
+        self.assertGreaterEqual(len(res_visits.context['active_leads']), 35)
+        self.assertGreaterEqual(len(res_visits.context['available_properties']), 35)
+
+        res_tasks = self.client.get(reverse('task_list'))
+        self.assertEqual(res_tasks.status_code, 200)
+        self.assertGreaterEqual(len(res_tasks.context['active_leads']), 35)
+        self.assertGreaterEqual(len(res_tasks.context['available_properties']), 35)
+
+        res_sel_leads = self.client.get(reverse('selector_leads_search'), {'q': 'Lead 01'})
+        self.assertEqual(res_sel_leads.status_code, 200)
+        self.assertEqual(res_sel_leads.json()['results'][0]['title'], 'Lead 01 Primeiro')
+
+        res_sel_props = self.client.get(reverse('selector_properties_search'), {'q': 'SEL035'})
+        self.assertEqual(res_sel_props.status_code, 200)
+        self.assertEqual(res_sel_props.json()['results'][0]['code'], 'SEL035')
+
 
 
 

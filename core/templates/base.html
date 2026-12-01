@@ -450,21 +450,46 @@
         }
 
         function formatMoneyInputString(raw) {
-            const digits = String(raw || '').replace(/\D/g, '');
-            if (!digits) return '';
-            const normalized = digits.replace(/^0+(?=\d)/, '');
-            return normalized.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+            let s = String(raw || '').trim();
+            if (!s) return '';
+            s = s.replace(/[^\d.,]/g, '');
+            if (!s) return '';
+
+            if (!s.includes(',') && /^\d+\.\d{1,2}$/.test(s)) {
+                s = s.replace('.', ',');
+            }
+
+            const hasComma = s.includes(',');
+            let intPart = '';
+            let decPart = '';
+
+            if (hasComma) {
+                const commaIdx = s.indexOf(',');
+                intPart = s.slice(0, commaIdx).replace(/\D/g, '');
+                decPart = s.slice(commaIdx + 1).replace(/\D/g, '').slice(0, 2);
+            } else {
+                intPart = s.replace(/\D/g, '');
+            }
+
+            intPart = intPart.replace(/^0+(?=\d)/, '');
+            if (!intPart && hasComma) {
+                intPart = '0';
+            }
+            if (!intPart && !hasComma) return '';
+
+            const formattedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+            return hasComma ? (formattedInt + ',' + decPart) : formattedInt;
         }
 
         function initMoneyInputs(root) {
             (root || document).querySelectorAll('input[data-money-input]').forEach(function(el) {
                 if (el.value) {
-                    const cleanVal = String(el.value).trim();
-                    if (/^\d+(?:[.,]\d{1,2})?$/.test(cleanVal)) {
-                        const intPart = cleanVal.split(/[.,]/)[0];
-                        el.value = intPart === '0' ? '' : formatMoneyInputString(intPart);
+                    const formatted = formatMoneyInputString(el.value);
+                    const numericVal = parseFloat(formatted.replace(/\./g, '').replace(',', '.'));
+                    if (!formatted || formatted === '0' || formatted === '0,00' || !numericVal) {
+                        el.value = '';
                     } else {
-                        el.value = formatMoneyInputString(cleanVal);
+                        el.value = formatted;
                     }
                 }
             });
@@ -482,7 +507,7 @@
         });
 
         function sortAllSelects(root) {
-            (root || document).querySelectorAll('select:not([data-no-sort="true"])').forEach(function(select) {
+            (root || document).querySelectorAll('select[data-sort="alpha"]').forEach(function(select) {
                 if (select.querySelector('optgroup')) return;
                 const options = Array.from(select.options);
                 if (options.length <= 1) return;

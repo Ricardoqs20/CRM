@@ -1,4 +1,5 @@
 {% extends 'base.html' %}
+{% load crm_filters %}
 
 {% block title %}Modelos de Mensagens do WhatsApp - CRM Imobiliário{% endblock %}
 
@@ -57,10 +58,11 @@
                     <option value="">Nenhum imóvel selecionado</option>
                     {% for p in properties %}
                     <option value="{{ p.id }}"
-                            data-title="{{ p.code }} - {{ p.title }}"
+                            data-code="{{ p.code }}"
+                            data-title="{{ p.title }}"
                             data-neighborhood="{{ p.neighborhood }}"
-                            data-value="R$ {% if p.sale_price %}{{ p.sale_price|floatformat:2 }}{% else %}{{ p.rental_price|floatformat:2 }}/mês{% endif %}">
-                        {{ p.code }} — {{ p.title }} | {{ p.neighborhood }} (R$ {% if p.sale_price %}{{ p.sale_price|floatformat:2 }}{% else %}{{ p.rental_price|floatformat:2 }}/mês{% endif %})
+                            data-value="{% if p.transaction_type == 'rent' and p.rental_price %}R$ {{ p.rental_price|brl }}/mês{% elif p.sale_price %}R$ {{ p.sale_price|brl }}{% elif p.rental_price %}R$ {{ p.rental_price|brl }}/mês{% else %}sob consulta{% endif %}">
+                        {{ p.code }} — {{ p.title }} | {{ p.neighborhood }} ({% if p.transaction_type == 'rent' and p.rental_price %}R$ {{ p.rental_price|brl }}/mês{% elif p.sale_price %}R$ {{ p.sale_price|brl }}{% elif p.rental_price %}R$ {{ p.rental_price|brl }}/mês{% else %}sob consulta{% endif %})
                     </option>
                     {% endfor %}
                 </select>
@@ -263,6 +265,7 @@
             selectedContactName: '',
             selectedContactPhone: '',
             selectedPropertyId: '',
+            selectedPropertyCode: '',
             selectedPropertyTitle: '',
             selectedPropertyNeighborhood: '',
             selectedPropertyValue: '',
@@ -303,10 +306,12 @@
             onPropertyChange(event) {
                 const opt = event.target.selectedOptions[0];
                 if (opt && opt.value) {
+                    this.selectedPropertyCode = opt.dataset.code || '';
                     this.selectedPropertyTitle = opt.dataset.title || '';
                     this.selectedPropertyNeighborhood = opt.dataset.neighborhood || '';
                     this.selectedPropertyValue = opt.dataset.value || '';
                 } else {
+                    this.selectedPropertyCode = '';
                     this.selectedPropertyTitle = '';
                     this.selectedPropertyNeighborhood = '';
                     this.selectedPropertyValue = '';
@@ -321,11 +326,18 @@
                              .replace(/\{nome_cliente\}/gi, this.selectedContactName)
                              .replace(/\{primeiro_nome\}/gi, this.selectedContactName.split(' ')[0]);
                 }
+                if (this.selectedPropertyCode) {
+                    msg = msg.replace(/\{codigo_imovel\}/gi, this.selectedPropertyCode);
+                }
                 if (this.selectedPropertyTitle) {
-                    msg = msg.replace(/\{imovel\}/gi, this.selectedPropertyTitle)
-                             .replace(/\{titulo\}/gi, this.selectedPropertyTitle)
-                             .replace(/\{titulo_imovel\}/gi, this.selectedPropertyTitle)
-                             .replace(/\{codigo_imovel\}/gi, this.selectedPropertyTitle);
+                    msg = msg.replace(/\{titulo\}/gi, this.selectedPropertyTitle)
+                             .replace(/\{titulo_imovel\}/gi, this.selectedPropertyTitle);
+                }
+                if (this.selectedPropertyTitle || this.selectedPropertyCode) {
+                    const imovelLabel = this.selectedPropertyCode
+                        ? ('[' + this.selectedPropertyCode + '] ' + this.selectedPropertyTitle).trim()
+                        : this.selectedPropertyTitle;
+                    msg = msg.replace(/\{imovel\}/gi, imovelLabel);
                 }
                 if (this.selectedPropertyNeighborhood) {
                     msg = msg.replace(/\{bairro\}/gi, this.selectedPropertyNeighborhood);
@@ -343,6 +355,9 @@
                 let phone = '';
                 if (this.selectedContactPhone) {
                     let digits = this.selectedContactPhone.replace(/\D/g, '');
+                    if ((digits.length === 11 || digits.length === 12) && digits.startsWith('0')) {
+                        digits = digits.slice(1);
+                    }
                     if (digits.length === 10 || digits.length === 11) {
                         digits = '55' + digits;
                     }
