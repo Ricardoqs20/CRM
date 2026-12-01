@@ -153,7 +153,8 @@ class SecurityHardeningLGPDTestCase(TestCase):
             'DEBUG': 'False',
             'SECRET_KEY': 'prod-valid-secret-key-for-reload-test-999',
             'WEBHOOK_API_KEY': 'prod-valid-webhook-key-for-reload-test-999',
-            'DATABASE_URL': 'sqlite:///tmp_prod_reload_test.sqlite3',
+            'DATABASE_URL': 'postgres://user:pass@rds.example.com:5432/imobicrm',
+            'ALLOW_LOCAL_MEDIA_IN_PROD': 'True',
         }
         with patch.dict(os.environ, env_overrides, clear=False):
             importlib.reload(project_settings)
@@ -171,7 +172,12 @@ class SecurityHardeningLGPDTestCase(TestCase):
             finally:
                 with patch.dict(
                     os.environ,
-                    {'DEBUG': 'True', 'DATABASE_URL': '', 'AWS_STORAGE_BUCKET_NAME': ''},
+                    {
+                        'DEBUG': 'True',
+                        'DATABASE_URL': '',
+                        'AWS_STORAGE_BUCKET_NAME': '',
+                        'ALLOW_LOCAL_MEDIA_IN_PROD': 'False',
+                    },
                     clear=False,
                 ):
                     importlib.reload(project_settings)
@@ -423,6 +429,10 @@ class Phase1AInfraAndDataSafetyTests(TestCase):
     def test_a16_debug_defaults_false_requires_database_url_and_supports_s3_iam_role(self):
         with self.assertRaises(ImproperlyConfigured):
             project_settings.validate_production_database(False, '')
+        with self.assertRaises(ImproperlyConfigured):
+            project_settings.validate_production_database(False, 'sqlite:///tmp.sqlite3')
+        with self.assertRaises(ImproperlyConfigured):
+            project_settings.validate_production_media(False, '', allow_local_media=False)
 
         env_absent_debug = dict(os.environ)
         env_absent_debug.pop('DEBUG', None)
@@ -437,22 +447,55 @@ class Phase1AInfraAndDataSafetyTests(TestCase):
                 with self.assertRaises(ImproperlyConfigured):
                     importlib.reload(project_settings)
 
-        # S3 com apenas AWS_STORAGE_BUCKET_NAME (IAM Role sem chaves estáticas)
-        env_s3_iam = {
+        # DEBUG=False com SQLite em DATABASE_URL deve levantar ImproperlyConfigured
+        env_sqlite_prod = {
             'DEBUG': 'False',
             'SECRET_KEY': 'prod-strong-secret-key-xyz-999',
             'WEBHOOK_API_KEY': 'prod-strong-webhook-key-xyz-999',
-            'DATABASE_URL': 'sqlite:///tmp_iam_test.sqlite3',
+            'DATABASE_URL': 'sqlite:///tmp.sqlite3',
+            'AWS_STORAGE_BUCKET_NAME': 'imobicrm-media-prod',
+        }
+        with patch.dict(os.environ, env_sqlite_prod, clear=False):
+            with patch('dotenv.load_dotenv', return_value=False):
+                with self.assertRaises(ImproperlyConfigured):
+                    importlib.reload(project_settings)
+
+        # DEBUG=False sem AWS_STORAGE_BUCKET_NAME e sem ALLOW_LOCAL_MEDIA_IN_PROD=True deve levantar ImproperlyConfigured
+        env_no_media_prod = {
+            'DEBUG': 'False',
+            'SECRET_KEY': 'prod-strong-secret-key-xyz-999',
+            'WEBHOOK_API_KEY': 'prod-strong-webhook-key-xyz-999',
+            'DATABASE_URL': 'postgres://user:pass@rds.example.com:5432/imobicrm',
+            'AWS_STORAGE_BUCKET_NAME': '',
+            'ALLOW_LOCAL_MEDIA_IN_PROD': 'False',
+        }
+        with patch.dict(os.environ, env_no_media_prod, clear=False):
+            with patch('dotenv.load_dotenv', return_value=False):
+                with self.assertRaises(ImproperlyConfigured):
+                    importlib.reload(project_settings)
+
+        # S3 com apenas AWS_STORAGE_BUCKET_NAME (IAM Role sem chaves estáticas)
+        env_s3_iam = dict(os.environ)
+        env_s3_iam.pop('EMAIL_BACKEND', None)
+        env_s3_iam.update({
+            'DEBUG': 'False',
+            'SECRET_KEY': 'prod-strong-secret-key-xyz-999',
+            'WEBHOOK_API_KEY': 'prod-strong-webhook-key-xyz-999',
+            'DATABASE_URL': 'postgres://user:pass@rds.example.com:5432/imobicrm',
             'AWS_STORAGE_BUCKET_NAME': 'imobicrm-media-prod',
             'AWS_ACCESS_KEY_ID': '',
             'AWS_SECRET_ACCESS_KEY': '',
             'AWS_S3_REGION_NAME': 'us-east-1',
-        }
+        })
         try:
-            with patch.dict(os.environ, env_s3_iam, clear=False):
+            with patch.dict(os.environ, env_s3_iam, clear=True):
                 with patch('dotenv.load_dotenv', return_value=False):
                     importlib.reload(project_settings)
                     self.assertFalse(project_settings.DEBUG)
+                    self.assertEqual(
+                        project_settings.EMAIL_BACKEND,
+                        'django.core.mail.backends.console.EmailBackend',
+                    )
                     self.assertEqual(
                         project_settings.STORAGES['default']['BACKEND'],
                         'storages.backends.s3.S3Storage',
@@ -464,7 +507,12 @@ class Phase1AInfraAndDataSafetyTests(TestCase):
         finally:
             with patch.dict(
                 os.environ,
-                {'DEBUG': 'True', 'DATABASE_URL': '', 'AWS_STORAGE_BUCKET_NAME': ''},
+                {
+                    'DEBUG': 'True',
+                    'DATABASE_URL': '',
+                    'AWS_STORAGE_BUCKET_NAME': '',
+                    'ALLOW_LOCAL_MEDIA_IN_PROD': 'False',
+                },
                 clear=False,
             ):
                 importlib.reload(project_settings)
@@ -752,6 +800,7 @@ class Phase1BSecurityTests(TestCase):
         )
 
         # 1. Admin isolation
+        from django.contrib.auth.models import Permission
         self.agent_b.is_staff = True
         self.agent_b.save(update_fields=['is_staff'])
         rf = RequestFactory()
@@ -765,7 +814,18 @@ class Phase1BSecurityTests(TestCase):
         self.assertIn(person_shared, p_qs_b)
         self.assertNotIn(person_only_a, p_qs_b)
         self.assertNotIn(person_unassigned, p_qs_b)
+        # Sem permissão core.view_person no modelo, has_view_permission deve negar
+        self.assertFalse(p_admin.has_view_permission(req_b, person_shared))
+        view_person_perm = Permission.objects.get(
+            codename='view_person',
+            content_type__app_label='core',
+        )
+        self.agent_b.user_permissions.add(view_person_perm)
+        self.agent_b = User.objects.get(pk=self.agent_b.pk)
+        req_b.user = self.agent_b
+
         self.assertTrue(p_admin.has_view_permission(req_b, person_shared))
+        self.assertFalse(p_admin.has_view_permission(req_b, person_only_a))
         self.assertFalse(p_admin.has_change_permission(req_b, person_shared))
         self.assertFalse(p_admin.has_delete_permission(req_b, person_shared))
         self.assertFalse(p_admin.has_delete_permission(req_a, person_shared))
@@ -2060,7 +2120,8 @@ class Phase2BIntegrationsConcurrencyHTTPTests(TestCase):
                 'DEBUG': 'False',
                 'SECRET_KEY': 'prod-strong-secret-key-fase2b-testing-999',
                 'WEBHOOK_API_KEY': 'prod-strong-webhook-key-fase2b-999',
-                'DATABASE_URL': 'sqlite:///tmp_fase2b.sqlite3',
+                'DATABASE_URL': 'postgres://user:pass@rds.example.com:5432/imobicrm',
+                'ALLOW_LOCAL_MEDIA_IN_PROD': 'True',
                 'REDIS_URL': '',
                 'CACHE_BACKEND': '',
             },
@@ -2073,7 +2134,16 @@ class Phase2BIntegrationsConcurrencyHTTPTests(TestCase):
                     'django.core.cache.backends.db.DatabaseCache',
                 )
             finally:
-                with patch.dict(os.environ, {'DEBUG': 'True', 'DATABASE_URL': '', 'REDIS_URL': ''}, clear=False):
+                with patch.dict(
+                    os.environ,
+                    {
+                        'DEBUG': 'True',
+                        'DATABASE_URL': '',
+                        'REDIS_URL': '',
+                        'ALLOW_LOCAL_MEDIA_IN_PROD': 'False',
+                    },
+                    clear=False,
+                ):
                     importlib.reload(project_settings)
 
     def test_a23_vrsync_xml_schema_and_stable_portal_media_urls(self):
@@ -2219,7 +2289,7 @@ class Phase3ABackendPerformanceTests(TestCase):
         self.assertFalse(loader.detect_conflicts())
         leaves = loader.graph.leaf_nodes('core')
         self.assertEqual(len(leaves), 1)
-        self.assertEqual(leaves[0][1], '0020_backfill_blind_index_and_normalize_preferences')
+        self.assertEqual(leaves[0][1], '0021_fase4a_document_textfield_and_key_custody_backfill')
 
         # Nenhuma migração posterior à 0003 deve usar default=1 em Pipeline/Stage ou DeleteModel em entidades core
         protected_models = {'person', 'pipeline', 'stage', 'property', 'propertylead', 'propertyvisit'}
@@ -2650,6 +2720,689 @@ class Phase3ABackendPerformanceTests(TestCase):
         self.assertFalse(storage.exists(name1))
         img0.refresh_from_db()
         self.assertTrue(img0.is_featured)
+
+
+class Phase4AProductionBlockersTests(TestCase):
+    """Testes de aceite da Fase 4A: bloqueadores de produção, isolamento, criptografia, rate limit e backfill."""
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+
+        self.superuser = User.objects.create_superuser(
+            username='p4a_super',
+            email='p4a_super@exemplo.com',
+            password='StrongPassword!123',
+        )
+        UserProfile.objects.create(user=self.superuser, role='manager', is_approved=True)
+
+        self.manager = User.objects.create_user(
+            username='p4a_manager',
+            email='p4a_manager@exemplo.com',
+            password='StrongPassword!123',
+        )
+        UserProfile.objects.create(user=self.manager, role='manager', is_approved=True)
+
+        self.agent_a = User.objects.create_user(
+            username='p4a_agent_a',
+            email='p4a_agent_a@exemplo.com',
+            password='StrongPassword!123',
+        )
+        UserProfile.objects.create(user=self.agent_a, role='agent', is_approved=True)
+
+        self.agent_b = User.objects.create_user(
+            username='p4a_agent_b',
+            email='p4a_agent_b@exemplo.com',
+            password='StrongPassword!123',
+        )
+        UserProfile.objects.create(user=self.agent_b, role='agent', is_approved=True)
+
+        self.pipeline = Pipeline.objects.create(name='Funil Fase 4A', is_default=True)
+        self.stage_open = Stage.objects.create(
+            pipeline=self.pipeline, name='1. Novo Lead', order=1, stage_type='open'
+        )
+
+    def tearDown(self):
+        cache.clear()
+
+    @override_settings(WEBHOOK_API_KEY='phase4a-webhook-secret')
+    def test_a2_webhook_no_global_phone_lookup_isolates_person_by_assigned_agent(self):
+        person_a = Person.objects.create(
+            name='Cliente A Carteira A',
+            phone='(98) 98888-7777',
+            email='clienteA@exemplo.com',
+            assigned_agent=self.agent_a,
+        )
+        prop_b = Property.objects.create(
+            code='P4AWEB01',
+            title='Apartamento Captado B',
+            neighborhood='Calhau',
+            sale_price=500000,
+            captured_by=self.agent_b,
+            status='available',
+        )
+
+        res = self.client.post(
+            '/api/webhooks/leads/',
+            data=json.dumps({
+                'name': 'Cliente B Mesmo Telefone',
+                'phone': '(98) 98888-7777',
+                'email': 'clienteB@exemplo.com',
+                'property_code': prop_b.code,
+                'origin': 'site',
+            }),
+            content_type='application/json',
+            HTTP_X_API_KEY='phase4a-webhook-secret',
+        )
+        self.assertEqual(res.status_code, 201)
+        payload = res.json()
+        self.assertEqual(payload['assigned_agent'], self.agent_b.username)
+
+        person_a.refresh_from_db()
+        self.assertEqual(person_a.email, 'clienteA@exemplo.com')
+        self.assertEqual(person_a.assigned_agent_id, self.agent_a.id)
+
+        lead_b = PropertyLead.objects.get(pk=payload['lead_id'])
+        person_b = lead_b.client
+        self.assertNotEqual(person_b.id, person_a.id)
+        self.assertEqual(person_b.assigned_agent_id, self.agent_b.id)
+        self.assertEqual(person_b.email, 'clienteB@exemplo.com')
+
+        self.client.force_login(self.agent_b)
+        self.assertEqual(
+            self.client.get(reverse('contact_detail', kwargs={'pk': person_a.id})).status_code,
+            404,
+        )
+        self.assertEqual(self.client.get(f'/api/persons/{person_a.id}/').status_code, 404)
+
+    def test_a3_c5_drf_serializer_relational_querysets_commission_stage_count_and_renderer(self):
+        from decimal import Decimal
+        from django.test import RequestFactory
+        from core.serializers import PropertyLeadSerializer, PropertySerializer, StageSerializer
+
+        owner_a = Person.objects.create(
+            name='Proprietario A Serializer',
+            phone='98981110001',
+            client_type='owner',
+            assigned_agent=self.agent_a,
+        )
+        owner_b = Person.objects.create(
+            name='Proprietario B Serializer',
+            phone='98981110002',
+            client_type='owner',
+            assigned_agent=self.agent_b,
+        )
+        buyer_only_a = Person.objects.create(
+            name='Comprador Exclusivo A',
+            phone='98981110003',
+            client_type='buyer',
+            assigned_agent=self.agent_a,
+        )
+        unassigned_owner = Person.objects.create(
+            name='Proprietario Sem Dono',
+            phone='98981110004',
+            client_type='owner',
+            assigned_agent=None,
+        )
+
+        prop_a = Property.objects.create(
+            code='P4ASERA1',
+            title='Imovel A Comissao Sigilosa',
+            neighborhood='Renascenca',
+            sale_price=800000,
+            agreed_commission_rate=Decimal('6.00'),
+            owner=owner_a,
+            captured_by=self.agent_a,
+            share_owner_contact=True,
+        )
+        PropertyLead.objects.create(
+            title='Lead A Stage Count',
+            client=buyer_only_a,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+        PropertyLead.objects.create(
+            title='Lead B Stage Count',
+            client=owner_b,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_b,
+        )
+
+        rf = RequestFactory()
+        req_b = rf.get('/api/')
+        req_b.user = self.agent_b
+        req_a = rf.get('/api/')
+        req_a.user = self.agent_a
+        req_mgr = rf.get('/api/')
+        req_mgr.user = self.manager
+
+        # 1. Querysets dos campos relacionais isolados por usuário (e vazios sem request)
+        prop_ser_b = PropertySerializer(context={'request': req_b})
+        owner_qs_b = prop_ser_b.fields['owner'].queryset
+        self.assertIn(owner_b, owner_qs_b)
+        self.assertNotIn(owner_a, owner_qs_b)
+        self.assertNotIn(unassigned_owner, owner_qs_b)
+        self.assertEqual(list(prop_ser_b.fields['captured_by'].queryset), [self.agent_b])
+
+        lead_ser_b = PropertyLeadSerializer(context={'request': req_b})
+        client_qs_b = lead_ser_b.fields['client'].queryset
+        self.assertIn(owner_b, client_qs_b)
+        self.assertNotIn(buyer_only_a, client_qs_b)
+        self.assertNotIn(unassigned_owner, client_qs_b)
+        self.assertEqual(list(lead_ser_b.fields['agent'].queryset), [self.agent_b])
+
+        prop_ser_no_req = PropertySerializer()
+        self.assertEqual(prop_ser_no_req.fields['owner'].queryset.count(), 0)
+        self.assertEqual(prop_ser_no_req.fields['captured_by'].queryset.count(), 0)
+
+        lead_ser_no_req = PropertyLeadSerializer()
+        self.assertEqual(lead_ser_no_req.fields['client'].queryset.count(), 0)
+        self.assertEqual(lead_ser_no_req.fields['agent'].queryset.count(), 0)
+
+        # 2. Comissão separada da privacidade do proprietário
+        data_b = PropertySerializer(prop_a, context={'request': req_b}).data
+        self.assertEqual(data_b['owner_name'], owner_a.name)
+        self.assertIsNone(data_b['agreed_commission_rate'])
+
+        data_a = PropertySerializer(prop_a, context={'request': req_a}).data
+        self.assertEqual(Decimal(str(data_a['agreed_commission_rate'])), Decimal('6.00'))
+
+        data_mgr = PropertySerializer(prop_a, context={'request': req_mgr}).data
+        self.assertEqual(Decimal(str(data_mgr['agreed_commission_rate'])), Decimal('6.00'))
+
+        # 3. StageSerializer.leads_count respeita carteira do corretor
+        stage_data_b = StageSerializer(self.stage_open, context={'request': req_b}).data
+        self.assertEqual(stage_data_b['leads_count'], 1)
+        stage_data_mgr = StageSerializer(self.stage_open, context={'request': req_mgr}).data
+        self.assertEqual(stage_data_mgr['leads_count'], 2)
+
+        # 4. DEBUG=False remove BrowsableAPIRenderer do DEFAULT_RENDERER_CLASSES
+        with patch.dict(
+            os.environ,
+            {
+                'DEBUG': 'False',
+                'SECRET_KEY': 'prod-strong-secret-key-p4a-renderer-999',
+                'WEBHOOK_API_KEY': 'prod-strong-webhook-key-p4a-renderer-999',
+                'DATABASE_URL': 'postgres://user:pass@rds.example.com:5432/imobicrm',
+                'ALLOW_LOCAL_MEDIA_IN_PROD': 'True',
+            },
+            clear=False,
+        ):
+            try:
+                importlib.reload(project_settings)
+                renderers = project_settings.REST_FRAMEWORK.get('DEFAULT_RENDERER_CLASSES', [])
+                self.assertEqual(renderers, ['rest_framework.renderers.JSONRenderer'])
+                self.assertNotIn('rest_framework.renderers.BrowsableAPIRenderer', renderers)
+            finally:
+                with patch.dict(
+                    os.environ,
+                    {
+                        'DEBUG': 'True',
+                        'DATABASE_URL': '',
+                        'ALLOW_LOCAL_MEDIA_IN_PROD': 'False',
+                    },
+                    clear=False,
+                ):
+                    importlib.reload(project_settings)
+
+    def test_c5_client_preference_write_blocked_for_readonly_shared_contact(self):
+        from decimal import Decimal
+
+        person_shared = Person.objects.create(
+            name='Titular Carteira A',
+            phone='98982220001',
+            assigned_agent=self.agent_a,
+        )
+        pref = ClientPreference.objects.create(
+            person=person_shared,
+            transaction_type='buy',
+            max_price=Decimal('500000.00'),
+            notes='Preferencia Original A',
+        )
+        PropertyLead.objects.create(
+            title='Lead Compartilhado B',
+            client=person_shared,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_b,
+        )
+
+        self.client.force_login(self.agent_b)
+        res = self.client.post(
+            reverse('client_preferences_save', kwargs={'person_id': person_shared.id}),
+            {
+                'transaction_type': 'rent',
+                'max_price': '999999',
+                'notes': 'Sobrescrita Indevida B',
+            },
+        )
+        self.assertEqual(res.status_code, 403)
+        pref.refresh_from_db()
+        self.assertEqual(pref.max_price, Decimal('500000.00'))
+        self.assertEqual(pref.notes, 'Preferencia Original A')
+
+    def test_stage_viewset_destroy_protected_error_returns_409(self):
+        client_person = Person.objects.create(
+            name='Cliente Stage Protect',
+            phone='98983330001',
+            assigned_agent=self.agent_a,
+        )
+        PropertyLead.objects.create(
+            title='Lead Bloqueando Stage',
+            client=client_person,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+
+        self.client.force_login(self.manager)
+        res = self.client.delete(f'/api/stages/{self.stage_open.id}/')
+        self.assertEqual(res.status_code, 409)
+        self.assertTrue(Stage.objects.filter(pk=self.stage_open.id).exists())
+
+    def test_m2_m10_reencrypt_sensitive_fields_with_dedicated_blind_index_and_dry_run_failure(self):
+        from io import StringIO
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+        from core.crypto import compute_blind_index
+
+        cpf_plain = '123.456.789-01'
+        with override_settings(
+            FIELD_ENCRYPTION_KEY='k1-phase4a',
+            FIELD_ENCRYPTION_KEYS=['k1-phase4a'],
+            FIELD_ENCRYPTION_KEY_VERSION='v1',
+            FIELD_BLIND_INDEX_KEY='bidx-v1',
+        ):
+            person = Person.objects.create(
+                name='Titular Rotacao Chave',
+                phone='98984440001',
+                cpf=cpf_plain,
+                assigned_agent=self.agent_a,
+            )
+            hash_v1 = person.cpf_hash
+            self.assertEqual(hash_v1, compute_blind_index(cpf_plain))
+
+        # Rotaciona apenas FIELD_ENCRYPTION_KEY (mantendo FIELD_BLIND_INDEX_KEY='bidx-v1')
+        with override_settings(
+            FIELD_ENCRYPTION_KEY='k2-phase4a',
+            FIELD_ENCRYPTION_KEYS=['k2-phase4a', 'k1-phase4a'],
+            FIELD_ENCRYPTION_KEY_VERSION='v2',
+            FIELD_BLIND_INDEX_KEY='bidx-v1',
+        ):
+            call_command('reencrypt_sensitive_fields', stdout=StringIO())
+            person.refresh_from_db()
+            self.assertEqual(person.cpf, cpf_plain)
+            self.assertEqual(person.cpf_hash, hash_v1)
+
+            self.client.force_login(self.agent_a)
+            res_search_1 = self.client.get(reverse('contact_list') + f'?q={cpf_plain}')
+            self.assertEqual(res_search_1.status_code, 200)
+            self.assertContains(res_search_1, person.name)
+
+        # Rotaciona também FIELD_BLIND_INDEX_KEY='bidx-v2' e recalcula hashes
+        with override_settings(
+            FIELD_ENCRYPTION_KEY='k2-phase4a',
+            FIELD_ENCRYPTION_KEYS=['k2-phase4a', 'k1-phase4a'],
+            FIELD_ENCRYPTION_KEY_VERSION='v2',
+            FIELD_BLIND_INDEX_KEY='bidx-v2',
+        ):
+            expected_v2 = compute_blind_index(cpf_plain)
+            self.assertNotEqual(expected_v2, hash_v1)
+            call_command('reencrypt_sensitive_fields', stdout=StringIO())
+            person.refresh_from_db()
+            self.assertEqual(person.cpf_hash, expected_v2)
+
+            res_search_2 = self.client.get(reverse('contact_list') + '?q=12345678901')
+            self.assertEqual(res_search_2.status_code, 200)
+            self.assertContains(res_search_2, person.name)
+
+        # --dry-run com chave inválida falha com CommandError
+        with override_settings(
+            FIELD_ENCRYPTION_KEY='wrong-only-key',
+            FIELD_ENCRYPTION_KEYS=['wrong-only-key'],
+            FIELD_ENCRYPTION_LEGACY_KEYS=[],
+            SECRET_KEY='wrong-fallback-secret',
+        ):
+            with self.assertRaises(CommandError):
+                call_command('reencrypt_sensitive_fields', dry_run=True, stdout=StringIO(), stderr=StringIO())
+
+    def test_healthcheck_ok_and_503_on_dependency_failure(self):
+        res_ok = self.client.get('/health/')
+        self.assertEqual(res_ok.status_code, 200)
+        self.assertEqual(res_ok.json(), {'status': 'ok', 'database': 'ok', 'cache': 'ok'})
+        self.assertEqual(res_ok['Cache-Control'], 'no-store')
+
+        with patch('core.views.cache.get', side_effect=RuntimeError('cache indisponível')):
+            res_cache_err = self.client.get('/health/')
+        self.assertEqual(res_cache_err.status_code, 503)
+        payload_cache_err = res_cache_err.json()
+        self.assertEqual(payload_cache_err['status'], 'error')
+        self.assertEqual(payload_cache_err['cache'], 'error')
+
+        with patch('core.views.connection.cursor', side_effect=RuntimeError('db indisponível')):
+            res_db_err = self.client.get('/health/')
+        self.assertEqual(res_db_err.status_code, 503)
+        payload_db_err = res_db_err.json()
+        self.assertEqual(payload_db_err['status'], 'error')
+        self.assertEqual(payload_db_err['database'], 'error')
+
+    def test_m4_auth_rate_limit_middleware_and_fixed_window_ttl(self):
+        import base64
+        import time
+        from django.test import RequestFactory
+        from core.security import check_rate_limit
+
+        valid_token = base64.b64encode(
+            f'{self.agent_a.username}:StrongPassword!123'.encode('utf-8')
+        ).decode('ascii')
+        valid_basic = f'Basic {valid_token}'
+        bad_basic = 'Basic aW52YWxpZDppbnZhbGlk'
+
+        # 12+ requisições GET em /api/persons/ com Basic válido -> nenhuma retorna 429
+        cache.clear()
+        for _ in range(12):
+            r_ok = self.client.get(
+                '/api/persons/',
+                HTTP_AUTHORIZATION=valid_basic,
+                REMOTE_ADDR='198.51.100.120',
+            )
+            self.assertEqual(r_ok.status_code, 200)
+
+        # 10 requisições com Basic inválido -> 401/403; 11ª -> 429
+        cache.clear()
+        for _ in range(10):
+            r_bad = self.client.get(
+                '/api/persons/',
+                HTTP_AUTHORIZATION=bad_basic,
+                REMOTE_ADDR='198.51.100.121',
+            )
+            self.assertIn(r_bad.status_code, (401, 403))
+        r_blocked = self.client.get(
+            '/api/persons/',
+            HTTP_AUTHORIZATION=bad_basic,
+            REMOTE_ADDR='198.51.100.121',
+        )
+        self.assertEqual(r_blocked.status_code, 429)
+
+        # Janela fixa de check_rate_limit não reseta/aumenta TTL do bucket existente
+        cache.clear()
+        rf = RequestFactory()
+        req = rf.get('/api/persons/', REMOTE_ADDR='198.51.100.122')
+        window = 60
+        base_bucket_start = (int(time.time() // window) + 1) * window
+        t0 = float(base_bucket_start + 10)
+        bucket = int(t0 // window)
+        expected_key = f'imobicrm_rl:p4a_fixed_win:ip:198.51.100.122:{bucket}'
+
+        with patch('core.security.cache.add', wraps=cache.add) as mock_add, \
+             patch('core.security.cache.incr', wraps=cache.incr) as mock_incr:
+            with patch('core.security.time.time', return_value=t0):
+                self.assertIsNone(check_rate_limit(req, 'p4a_fixed_win', 5, window, scope='ip'))
+
+            expire_info = getattr(cache, '_expire_info', None)
+            full_internal_key = cache.make_key(expected_key) if hasattr(cache, 'make_key') else None
+            initial_exp = expire_info.get(full_internal_key) if (expire_info is not None and full_internal_key) else None
+
+            with patch('core.security.time.time', return_value=t0 + 25.0):
+                self.assertIsNone(check_rate_limit(req, 'p4a_fixed_win', 5, window, scope='ip'))
+                self.assertIsNone(check_rate_limit(req, 'p4a_fixed_win', 5, window, scope='ip'))
+
+            self.assertEqual(mock_add.call_count, 3)
+            self.assertEqual(mock_add.call_args_list[0].args[0], expected_key)
+            self.assertEqual(mock_add.call_args_list[0].kwargs.get('timeout'), 50)
+            self.assertEqual(mock_incr.call_count, 2)
+            self.assertEqual(cache.get(expected_key), 3)
+            if initial_exp is not None:
+                self.assertEqual(expire_info.get(full_internal_key), initial_exp)
+
+    def test_0021_key_custody_backfill_idempotency(self):
+        from django.apps import apps as global_apps
+        from core.models import PropertyKeyCustody, PropertyKeyMovement
+
+        mig_0021 = importlib.import_module(
+            'core.migrations.0021_fase4a_document_textfield_and_key_custody_backfill'
+        )
+        client_person = Person.objects.create(
+            name='Cliente Chave Legada',
+            phone='98985550001',
+            assigned_agent=self.agent_a,
+        )
+        lead = PropertyLead.objects.create(
+            title='Lead Chave Legada',
+            client=client_person,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+        prop = Property.objects.create(
+            code='P4AKEY01',
+            title='Imovel Chave Legada',
+            neighborhood='Calhau',
+            sale_price=650000,
+            captured_by=self.agent_a,
+        )
+        withdrawn_dt = timezone.now() - timedelta(hours=2)
+        visit = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop,
+            agent=self.agent_a,
+            scheduled_date=timezone.now() + timedelta(hours=1),
+            status='confirmed',
+            key_status='with_agent',
+            key_withdrawn_at=withdrawn_dt,
+        )
+        self.assertFalse(PropertyKeyCustody.objects.filter(property=prop).exists())
+
+        schema_editor = connection.schema_editor()
+        mig_0021.backfill_documents_and_legacy_key_custody(global_apps, schema_editor)
+        mig_0021.backfill_documents_and_legacy_key_custody(global_apps, schema_editor)
+
+        custody = PropertyKeyCustody.objects.get(property=prop)
+        self.assertEqual(custody.status, 'with_agent')
+        self.assertEqual(custody.current_holder_id, self.agent_a.id)
+        self.assertEqual(custody.current_visit_id, visit.id)
+        movements = PropertyKeyMovement.objects.filter(
+            property=prop,
+            visit=visit,
+            action='withdraw',
+        )
+        self.assertEqual(movements.count(), 1)
+
+    def test_c1_c3_seed_commands_collision_safety_and_strict_guards(self):
+        from io import StringIO
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+        from core.management.commands.seed_ricardo import DEMO_TAG as SEED_RICARDO_TAG
+
+        # C1: seed_ricardo com colisão real de email/código não adiciona marca demo nem apaga no --clear
+        real_person = Person.objects.create(
+            name='Cliente Real Colisao Email',
+            phone='98986660001',
+            email='cliente1@seed-ricardo.demo.local',
+            assigned_agent=self.agent_a,
+            lgpd_origin='cadastro_manual',
+        )
+        real_prop = Property.objects.create(
+            code='SRD0001',
+            title='Imovel Real Colisao Codigo',
+            description='Imóvel real da imobiliária sem tag demo.',
+            neighborhood='Renascenca',
+            sale_price=720000,
+            owner=real_person,
+            captured_by=self.agent_a,
+        )
+
+        with override_settings(DEBUG=True):
+            call_command('seed_ricardo', stdout=StringIO(), stderr=StringIO())
+            real_person.refresh_from_db()
+            real_prop.refresh_from_db()
+            self.assertEqual(real_person.lgpd_origin, 'cadastro_manual')
+            self.assertNotIn(SEED_RICARDO_TAG, real_prop.description)
+
+            call_command('seed_ricardo', clear=True, stdout=StringIO(), stderr=StringIO())
+            self.assertTrue(Person.objects.filter(pk=real_person.pk).exists())
+            self.assertTrue(Property.objects.filter(pk=real_prop.pk).exists())
+            real_prop.refresh_from_db()
+            self.assertNotIn(SEED_RICARDO_TAG, real_prop.description)
+
+        # C3: seed_demo_ricardo bloqueia DEBUG=False, usuário inativo e --clear sem usuário
+        with override_settings(DEBUG=False):
+            with self.assertRaises(CommandError):
+                call_command('seed_demo_ricardo', stdout=StringIO())
+
+        with override_settings(DEBUG=True):
+            inactive_ricardo = User.objects.create_user(
+                username='ricardo_inativo_c3',
+                email='ricardoqsantiago20@gmail.com',
+                password='StrongPassword!123',
+                is_active=False,
+            )
+            with self.assertRaises(CommandError):
+                call_command('seed_demo_ricardo', stdout=StringIO())
+            inactive_ricardo.refresh_from_db()
+            self.assertFalse(inactive_ricardo.is_active)
+
+            inactive_ricardo.delete()
+            call_command('seed_demo_ricardo', clear=True, stdout=StringIO())
+            self.assertFalse(User.objects.filter(email__iexact='ricardoqsantiago20@gmail.com').exists())
+
+    @override_settings(GOOGLE_CLIENT_ID='p4a-google-cid', GOOGLE_CLIENT_SECRET='p4a-google-secret')
+    def test_c4_a10_unverified_google_email_and_unapproved_user_rejected(self):
+        from unittest.mock import MagicMock
+
+        # 1. google_login_callback sem email_verified=True rejeita
+        session = self.client.session
+        session['google_oauth_state'] = 'p4a-state-xyz'
+        session.save()
+
+        token_resp = MagicMock()
+        token_resp.read.return_value = json.dumps({'access_token': 'tok-123'}).encode('utf-8')
+        token_resp.__enter__.return_value = token_resp
+        token_resp.__exit__.return_value = False
+
+        userinfo_resp = MagicMock()
+        userinfo_resp.read.return_value = json.dumps({
+            'sub': 'sub-unverified-01',
+            'email': 'unverified@exemplo.com',
+            'email_verified': False,
+        }).encode('utf-8')
+        userinfo_resp.__enter__.return_value = userinfo_resp
+        userinfo_resp.__exit__.return_value = False
+
+        with patch('core.views.urllib.request.urlopen', side_effect=[token_resp, userinfo_resp]):
+            res_google = self.client.get('/login/google/callback/?state=p4a-state-xyz&code=code-123')
+        self.assertEqual(res_google.status_code, 302)
+        self.assertIn('/login/', res_google['Location'])
+        self.assertNotIn('_auth_user_id', self.client.session)
+        self.assertFalse(User.objects.filter(email__iexact='unverified@exemplo.com').exists())
+        self.assertTrue(
+            SecurityAuditLog.objects.filter(
+                action='unauthorized_access',
+                target='unverified@exemplo.com',
+            ).exists()
+        )
+
+        # 2. crm_login_view e visit_ical_feed_view rejeitam usuário com is_approved=False
+        pending_user = User.objects.create_user(
+            username='p4a_pending_user',
+            email='p4a_pending@exemplo.com',
+            password='StrongPassword!123',
+        )
+        UserProfile.objects.create(user=pending_user, role='agent', is_approved=False)
+
+        res_login = self.client.post(
+            reverse('crm_login'),
+            {'email': pending_user.username, 'password': 'StrongPassword!123'},
+        )
+        self.assertEqual(res_login.status_code, 200)
+        self.assertNotIn('_auth_user_id', self.client.session)
+        self.assertTrue(
+            SecurityAuditLog.objects.filter(
+                action='login_failed',
+                target=pending_user.username,
+            ).exists()
+        )
+
+        integration = CalendarIntegration.objects.create(user=pending_user)
+        res_ical = self.client.get(
+            reverse('visit_ical_feed', kwargs={'token': integration.ical_token})
+        )
+        self.assertEqual(res_ical.status_code, 403)
+        self.assertTrue(
+            SecurityAuditLog.objects.filter(
+                action='unauthorized_access',
+                target=f'visit_ical_feed ({pending_user.username})',
+            ).exists()
+        )
+
+    def test_a1_a7_person_admin_reveal_audit_and_calendar_integration_admin_user_immutable(self):
+        from django.contrib import admin
+        from django.test import RequestFactory
+        from core.admin import CalendarIntegrationAdmin
+
+        # 1. PersonAdmin com superuser oculta CPF/documento por padrão e audita ?reveal_document=1
+        person_doc = Person.objects.create(
+            name='Titular Documento Admin',
+            phone='(98) 98777-1122',
+            document='123.456.789-01',
+            cpf='123.456.789-01',
+            assigned_agent=self.agent_a,
+        )
+        self.client.force_login(self.superuser)
+        change_url = f'/admin/core/person/{person_doc.id}/change/'
+
+        res_masked = self.client.get(change_url)
+        self.assertEqual(res_masked.status_code, 200)
+        self.assertNotContains(res_masked, '123.456.789-01')
+        self.assertNotContains(res_masked, 'name="document"')
+        self.assertNotContains(res_masked, 'name="cpf"')
+        self.assertContains(res_masked, '***.456.789-**')
+        self.assertFalse(
+            SecurityAuditLog.objects.filter(
+                action='sensitive_document_reveal',
+                target=f'Admin Person #{person_doc.id}',
+            ).exists()
+        )
+
+        res_reveal = self.client.get(f'{change_url}?reveal_document=1')
+        self.assertEqual(res_reveal.status_code, 200)
+        self.assertContains(res_reveal, 'name="document"')
+        self.assertContains(res_reveal, 'name="cpf"')
+        self.assertContains(res_reveal, '123.456.789-01')
+        self.assertTrue(
+            SecurityAuditLog.objects.filter(
+                action='sensitive_document_reveal',
+                target=f'Admin Person #{person_doc.id}',
+            ).exists()
+        )
+
+        # 2. CalendarIntegrationAdmin torna 'user' readonly e imutável para não-gestor
+        cal_b = CalendarIntegration.objects.create(user=self.agent_b)
+        self.agent_b.is_staff = True
+        self.agent_b.save(update_fields=['is_staff'])
+
+        rf = RequestFactory()
+        req_b = rf.get('/admin/core/calendarintegration/')
+        req_b.user = self.agent_b
+        req_mgr = rf.get('/admin/core/calendarintegration/')
+        req_mgr.user = self.manager
+
+        cal_admin = CalendarIntegrationAdmin(CalendarIntegration, admin.site)
+        self.assertIn('user', cal_admin.get_readonly_fields(req_b, cal_b))
+        self.assertNotIn('user', cal_admin.get_readonly_fields(req_mgr, cal_b))
+
+        user_field = cal_admin.formfield_for_foreignkey(
+            CalendarIntegration._meta.get_field('user'), req_b
+        )
+        self.assertEqual(list(user_field.queryset), [self.agent_b])
+
+        cal_b.user = self.agent_a
+        cal_admin.save_model(req_b, cal_b, form=None, change=True)
+        cal_b.refresh_from_db()
+        self.assertEqual(cal_b.user_id, self.agent_b.id)
+
 
 
 

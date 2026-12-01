@@ -1,3 +1,4 @@
+from django.contrib.auth.models import User
 from rest_framework import serializers
 from .models import (
     Person, Company, ClientPreference,
@@ -8,6 +9,7 @@ from .models import (
 )
 from .security import (
     can_access_person,
+    get_accessible_persons_qs,
     get_permitted_owners_qs,
     is_user_manager,
 )
@@ -97,11 +99,39 @@ class PropertySerializer(serializers.ModelSerializer):
             'images', 'created_at', 'updated_at',
         ]
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        user = self._get_request_user()
+        if not self.fields:
+            return
+        is_auth = bool(user and user.is_authenticated)
+        if 'owner' in self.fields and hasattr(self.fields['owner'], 'queryset'):
+            self.fields['owner'].queryset = (
+                get_permitted_owners_qs(user) if is_auth else Person.objects.none()
+            )
+        if 'captured_by' in self.fields and hasattr(self.fields['captured_by'], 'queryset'):
+            if is_auth:
+                self.fields['captured_by'].queryset = (
+                    User.objects.all() if is_user_manager(user) else User.objects.filter(pk=user.pk)
+                )
+            else:
+                self.fields['captured_by'].queryset = User.objects.none()
+
     def _get_request_user(self):
+        request = self.context.get('request')
+        if request is None:
+            return None
         if not hasattr(self, '_cached_request_user'):
-            request = self.context.get('request')
             self._cached_request_user = getattr(request, 'user', None)
         return self._cached_request_user
+
+    def _is_request_user_manager(self) -> bool:
+        user = self._get_request_user()
+        if not (user and user.is_authenticated):
+            return False
+        if not hasattr(self, '_cached_is_manager'):
+            self._cached_is_manager = bool(is_user_manager(user))
+        return self._cached_is_manager
 
     def _can_view_owner(self, instance):
         user = self._get_request_user()
@@ -116,6 +146,12 @@ class PropertySerializer(serializers.ModelSerializer):
             cache[cache_key] = bool(instance.can_view_owner(user))
         return cache[cache_key]
 
+    def _can_view_commission(self, instance) -> bool:
+        user = self._get_request_user()
+        if not (user and user.is_authenticated):
+            return False
+        return bool(instance.captured_by_id == user.id or self._is_request_user_manager())
+
     def get_owner_name(self, obj):
         if not self._can_view_owner(obj):
             return None
@@ -123,10 +159,12 @@ class PropertySerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         allowed_owner = self._can_view_owner(instance)
+        allowed_commission = self._can_view_commission(instance)
         data = super().to_representation(instance)
         if not allowed_owner:
             data['owner'] = None
             data['owner_name'] = None
+        if not allowed_commission:
             data['agreed_commission_rate'] = None
         return data
 
@@ -148,11 +186,19 @@ class PropertySerializer(serializers.ModelSerializer):
 
 
 class StageSerializer(serializers.ModelSerializer):
-    leads_count = serializers.IntegerField(source='leads.count', read_only=True)
+    leads_count = serializers.SerializerMethodField()
 
     class Meta:
         model = Stage
         fields = '__all__'
+
+    def get_leads_count(self, obj):
+        user = getattr(self.context.get('request'), 'user', None)
+        if not (user and user.is_authenticated):
+            return 0
+        if is_user_manager(user):
+            return obj.leads.count()
+        return obj.leads.filter(agent=user).count()
 
 
 class PipelineSerializer(serializers.ModelSerializer):
@@ -187,6 +233,24 @@ class PropertyLeadSerializer(serializers.ModelSerializer):
             'last_contact_at', 'closed_at', 'is_followup_overdue',
             'created_at', 'updated_at',
         ]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not self.fields:
+            return
+        user = getattr(self.context.get('request'), 'user', None)
+        is_auth = bool(user and user.is_authenticated)
+        if 'client' in self.fields and hasattr(self.fields['client'], 'queryset'):
+            self.fields['client'].queryset = (
+                get_accessible_persons_qs(user) if is_auth else Person.objects.none()
+            )
+        if 'agent' in self.fields and hasattr(self.fields['agent'], 'queryset'):
+            if is_auth:
+                self.fields['agent'].queryset = (
+                    User.objects.all() if is_user_manager(user) else User.objects.filter(pk=user.pk)
+                )
+            else:
+                self.fields['agent'].queryset = User.objects.none()
 
     def validate_client(self, value):
         request = self.context.get('request')

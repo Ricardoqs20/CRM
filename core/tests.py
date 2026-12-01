@@ -1132,7 +1132,8 @@ class SeedDemoRicardoCommandTestCase(TestCase):
             lgpd_origin='cadastro_manual',
         )
 
-        call_command('seed_demo_ricardo')
+        with override_settings(DEBUG=True):
+            call_command('seed_demo_ricardo')
         self.assertGreaterEqual(Person.objects.filter(assigned_agent=user).count(), 26)
         self.assertGreaterEqual(Property.objects.filter(captured_by=user).count(), 20)
         self.assertGreaterEqual(PropertyLead.objects.filter(agent=user).count(), 25)
@@ -1147,7 +1148,8 @@ class SeedDemoRicardoCommandTestCase(TestCase):
         )
 
         # Reexecução não duplica registros
-        call_command('seed_demo_ricardo')
+        with override_settings(DEBUG=True):
+            call_command('seed_demo_ricardo')
         self.assertEqual(
             (
                 Person.objects.filter(assigned_agent=user).count(),
@@ -1158,7 +1160,8 @@ class SeedDemoRicardoCommandTestCase(TestCase):
         )
 
         # --clear remove apenas registros demo e preserva o contato real
-        call_command('seed_demo_ricardo', clear=True)
+        with override_settings(DEBUG=True):
+            call_command('seed_demo_ricardo', clear=True)
         self.assertTrue(Person.objects.filter(pk=real_person.pk).exists())
         self.assertEqual(Person.objects.filter(assigned_agent=user).count(), 1)
         self.assertEqual(Property.objects.filter(captured_by=user).count(), 0)

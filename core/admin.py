@@ -25,6 +25,7 @@ from .security import (
     get_accessible_persons_qs,
     get_permitted_owners_qs,
     is_user_manager,
+    log_security_event,
 )
 
 
@@ -32,19 +33,19 @@ class ManagerOnlyAdminMixin:
     """Restringe acesso no Django Admin exclusivamente a gestores/superusuários."""
 
     def has_module_permission(self, request):
-        return is_user_manager(request.user)
+        return super().has_module_permission(request) and is_user_manager(request.user)
 
     def has_view_permission(self, request, obj=None):
-        return is_user_manager(request.user)
+        return super().has_view_permission(request, obj) and is_user_manager(request.user)
 
     def has_add_permission(self, request):
-        return is_user_manager(request.user)
+        return super().has_add_permission(request) and is_user_manager(request.user)
 
     def has_change_permission(self, request, obj=None):
-        return is_user_manager(request.user)
+        return super().has_change_permission(request, obj) and is_user_manager(request.user)
 
     def has_delete_permission(self, request, obj=None):
-        return is_user_manager(request.user)
+        return super().has_delete_permission(request, obj) and is_user_manager(request.user)
 
 
 @admin.register(UserProfile)
@@ -74,15 +75,64 @@ def admin_anonymize_persons(modeladmin, request, queryset):
 
 @admin.register(Person)
 class PersonAdmin(admin.ModelAdmin):
-    list_display = ['name', 'phone', 'email', 'masked_doc_col', 'client_type', 'lgpd_consent', 'assigned_agent', 'created_at']
+    list_display = ['name', 'phone', 'email', 'masked_doc_col', 'masked_cpf_col', 'client_type', 'lgpd_consent', 'assigned_agent', 'created_at']
     list_filter = ['client_type', 'lgpd_consent', 'assigned_agent', 'created_at']
     search_fields = ['name', 'phone', 'email']
     inlines = [ClientPreferenceInline]
     actions = [admin_anonymize_persons]
 
     def masked_doc_col(self, obj):
+        if not obj:
+            return '—'
         return obj.masked_document or '—'
     masked_doc_col.short_description = 'CPF / CNPJ'
+
+    def masked_cpf_col(self, obj):
+        if not obj:
+            return '—'
+        return obj.masked_cpf or '—'
+    masked_cpf_col.short_description = 'CPF'
+
+    def _can_reveal_sensitive_doc(self, request) -> bool:
+        user = getattr(request, 'user', None)
+        if not user or not getattr(user, 'is_authenticated', False):
+            return False
+        is_authorized = bool(
+            user.is_superuser
+            or (is_user_manager(user) and user.has_perm('core.change_person'))
+        )
+        if not is_authorized:
+            return False
+        return (
+            request.GET.get('reveal_document') == '1'
+            or request.POST.get('reveal_document') == '1'
+        )
+
+    def get_exclude(self, request, obj=None):
+        excluded = list(super().get_exclude(request, obj) or [])
+        if obj is not None and not self._can_reveal_sensitive_doc(request):
+            for field_name in ('document', 'cpf'):
+                if field_name not in excluded:
+                    excluded.append(field_name)
+        return excluded
+
+    def get_readonly_fields(self, request, obj=None):
+        readonly = list(super().get_readonly_fields(request, obj) or [])
+        if obj is not None:
+            for field_name in ('masked_doc_col', 'masked_cpf_col'):
+                if field_name not in readonly:
+                    readonly.append(field_name)
+        return readonly
+
+    def change_view(self, request, object_id, form_url='', extra_context=None):
+        if self._can_reveal_sensitive_doc(request):
+            log_security_event(
+                action='sensitive_document_reveal',
+                target=f'Admin Person #{object_id}',
+                details='Visualização/edição de documento integral (CPF/CNPJ) no Django Admin.',
+                request=request,
+            )
+        return super().change_view(request, object_id, form_url=form_url, extra_context=extra_context)
 
     def get_queryset(self, request):
         if is_user_manager(request.user):
@@ -90,16 +140,22 @@ class PersonAdmin(admin.ModelAdmin):
         return get_accessible_persons_qs(request.user)
 
     def has_view_permission(self, request, obj=None):
+        if not super().has_view_permission(request, obj):
+            return False
         if obj is None:
             return True
         return can_access_person(request.user, obj)
 
     def has_change_permission(self, request, obj=None):
+        if not super().has_change_permission(request, obj):
+            return False
         if obj is None:
             return True
         return can_edit_person(request.user, obj)
 
     def has_delete_permission(self, request, obj=None):
+        if not super().has_delete_permission(request, obj):
+            return False
         if obj is None:
             return is_user_manager(request.user)
         return can_delete_person(request.user, obj)
@@ -195,16 +251,22 @@ class PropertyAdmin(admin.ModelAdmin):
         return qs.filter(captured_by=request.user)
 
     def has_view_permission(self, request, obj=None):
+        if not super().has_view_permission(request, obj):
+            return False
         if obj is None:
             return True
         return can_edit_property(request.user, obj)
 
     def has_change_permission(self, request, obj=None):
+        if not super().has_change_permission(request, obj):
+            return False
         if obj is None:
             return True
         return can_edit_property(request.user, obj)
 
     def has_delete_permission(self, request, obj=None):
+        if not super().has_delete_permission(request, obj):
+            return False
         if obj is None:
             return True
         return can_edit_property(request.user, obj)
@@ -292,16 +354,22 @@ class PropertyLeadAdmin(admin.ModelAdmin):
         return qs.filter(agent=request.user)
 
     def has_view_permission(self, request, obj=None):
+        if not super().has_view_permission(request, obj):
+            return False
         if obj is None:
             return True
         return can_access_lead(request.user, obj)
 
     def has_change_permission(self, request, obj=None):
+        if not super().has_change_permission(request, obj):
+            return False
         if obj is None:
             return True
         return can_access_lead(request.user, obj)
 
     def has_delete_permission(self, request, obj=None):
+        if not super().has_delete_permission(request, obj):
+            return False
         if obj is None:
             return True
         return can_access_lead(request.user, obj)
@@ -342,16 +410,22 @@ class ActivityAdmin(admin.ModelAdmin):
         return qs.filter(Q(assigned_to=request.user) | Q(lead__agent=request.user)).distinct()
 
     def has_view_permission(self, request, obj=None):
+        if not super().has_view_permission(request, obj):
+            return False
         if obj is None:
             return True
         return can_access_task(request.user, obj)
 
     def has_change_permission(self, request, obj=None):
+        if not super().has_change_permission(request, obj):
+            return False
         if obj is None:
             return True
         return can_access_task(request.user, obj)
 
     def has_delete_permission(self, request, obj=None):
+        if not super().has_delete_permission(request, obj):
+            return False
         if obj is None:
             return True
         return can_access_task(request.user, obj)
@@ -392,16 +466,22 @@ class PropertyVisitAdmin(admin.ModelAdmin):
         return qs.filter(Q(agent=request.user) | Q(lead__agent=request.user)).distinct()
 
     def has_view_permission(self, request, obj=None):
+        if not super().has_view_permission(request, obj):
+            return False
         if obj is None:
             return True
         return can_access_visit(request.user, obj)
 
     def has_change_permission(self, request, obj=None):
+        if not super().has_change_permission(request, obj):
+            return False
         if obj is None:
             return True
         return can_access_visit(request.user, obj)
 
     def has_delete_permission(self, request, obj=None):
+        if not super().has_delete_permission(request, obj):
+            return False
         if obj is None:
             return True
         return can_access_visit(request.user, obj)
@@ -434,16 +514,22 @@ class WhatsAppTemplateAdmin(admin.ModelAdmin):
         return qs.filter(created_by=request.user, is_global=False)
 
     def has_view_permission(self, request, obj=None):
+        if not super().has_view_permission(request, obj):
+            return False
         if obj is None:
             return True
         return can_edit_whatsapp_template(request.user, obj)
 
     def has_change_permission(self, request, obj=None):
+        if not super().has_change_permission(request, obj):
+            return False
         if obj is None:
             return True
         return can_edit_whatsapp_template(request.user, obj)
 
     def has_delete_permission(self, request, obj=None):
+        if not super().has_delete_permission(request, obj):
+            return False
         if obj is None:
             return True
         return can_edit_whatsapp_template(request.user, obj)
@@ -485,17 +571,49 @@ class CalendarIntegrationAdmin(admin.ModelAdmin):
             return qs
         return qs.filter(user=request.user)
 
+    def get_readonly_fields(self, request, obj=None):
+        readonly = list(super().get_readonly_fields(request, obj) or [])
+        if not (request.user.is_superuser or is_user_manager(request.user)):
+            if 'user' not in readonly:
+                readonly.append('user')
+        return readonly
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'user' and not (request.user.is_superuser or is_user_manager(request.user)):
+            kwargs['queryset'] = User.objects.filter(pk=request.user.pk)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def save_model(self, request, obj, form, change):
+        if not (request.user.is_superuser or is_user_manager(request.user)):
+            if not change:
+                obj.user = request.user
+            else:
+                original_user_id = (
+                    CalendarIntegration.objects.filter(pk=obj.pk)
+                    .values_list('user_id', flat=True)
+                    .first()
+                )
+                if original_user_id is not None:
+                    obj.user_id = original_user_id
+        super().save_model(request, obj, form, change)
+
     def has_view_permission(self, request, obj=None):
+        if not super().has_view_permission(request, obj):
+            return False
         if obj is None:
             return True
         return is_user_manager(request.user) or obj.user_id == request.user.id
 
     def has_change_permission(self, request, obj=None):
+        if not super().has_change_permission(request, obj):
+            return False
         if obj is None:
             return True
         return is_user_manager(request.user) or obj.user_id == request.user.id
 
     def has_delete_permission(self, request, obj=None):
+        if not super().has_delete_permission(request, obj):
+            return False
         if obj is None:
             return True
         return is_user_manager(request.user) or obj.user_id == request.user.id

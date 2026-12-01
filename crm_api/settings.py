@@ -36,10 +36,33 @@ def validate_production_database(debug: bool, database_url: str) -> None:
     """Garante no startup que DEBUG=False nunca faça fallback silencioso para SQLite."""
     if debug:
         return
-    if not (database_url or '').strip():
+    cleaned_url = (database_url or '').strip()
+    if not cleaned_url:
         raise ImproperlyConfigured(
             'Configuração insegura: DATABASE_URL ausente com DEBUG=False. '
             'Configure o banco de produção (PostgreSQL/RDS); fallback para SQLite é proibido em produção.'
+        )
+    lower_url = cleaned_url.lower()
+    scheme = lower_url.split('://', 1)[0] if '://' in lower_url else lower_url
+    if lower_url.startswith('sqlite:') or 'sqlite3' in scheme or scheme == 'sqlite':
+        raise ImproperlyConfigured(
+            'Configuração insegura: DATABASE_URL aponta para SQLite com DEBUG=False. '
+            'Configure o banco de produção (PostgreSQL/RDS); uso de SQLite é proibido em produção.'
+        )
+
+
+def validate_production_media(
+    debug: bool,
+    bucket_name: str,
+    allow_local_media: bool = False,
+) -> None:
+    """Garante em produção que mídias usem S3 ou permissão explícita para disco local."""
+    if debug:
+        return
+    if not (bucket_name or '').strip() and not allow_local_media:
+        raise ImproperlyConfigured(
+            'Configuração insegura: AWS_STORAGE_BUCKET_NAME ausente com DEBUG=False. '
+            'Configure o bucket S3 de mídia ou defina ALLOW_LOCAL_MEDIA_IN_PROD=True explicitamente.'
         )
 
 
@@ -77,6 +100,10 @@ WEBHOOK_API_KEY = os.environ.get('WEBHOOK_API_KEY', DEV_DEFAULT_WEBHOOK_KEY)
 FIELD_ENCRYPTION_KEY = os.environ.get('FIELD_ENCRYPTION_KEY', '').strip()
 FIELD_ENCRYPTION_KEY_VERSION = os.environ.get('FIELD_ENCRYPTION_KEY_VERSION', 'v1').strip() or 'v1'
 FIELD_ENCRYPTION_KEYS = [k.strip() for k in os.environ.get('FIELD_ENCRYPTION_KEYS', '').split(',') if k.strip()]
+FIELD_ENCRYPTION_LEGACY_KEYS = [k.strip() for k in os.environ.get('FIELD_ENCRYPTION_LEGACY_KEYS', '').split(',') if k.strip()]
+# Em ausência de FIELD_BLIND_INDEX_KEY, faz fallback estável para SECRET_KEY
+# (mantido desacoplado da rotação de FIELD_ENCRYPTION_KEY / FIELD_ENCRYPTION_KEYS).
+FIELD_BLIND_INDEX_KEY = os.environ.get('FIELD_BLIND_INDEX_KEY', '').strip()
 
 validate_production_secrets(DEBUG, SECRET_KEY, WEBHOOK_API_KEY)
 
@@ -208,6 +235,10 @@ REST_FRAMEWORK = {
         'user': os.environ.get('DRF_THROTTLE_USER', '120/minute'),
     },
 }
+if not DEBUG:
+    REST_FRAMEWORK['DEFAULT_RENDERER_CLASSES'] = [
+        'rest_framework.renderers.JSONRenderer',
+    ]
 
 # Password validation
 AUTH_PASSWORD_VALIDATORS = [
@@ -247,6 +278,8 @@ MEDIA_ROOT = BASE_DIR / 'media'
 AWS_ACCESS_KEY_ID = os.environ.get('AWS_ACCESS_KEY_ID', '').strip()
 AWS_SECRET_ACCESS_KEY = os.environ.get('AWS_SECRET_ACCESS_KEY', '').strip()
 AWS_STORAGE_BUCKET_NAME = os.environ.get('AWS_STORAGE_BUCKET_NAME', '').strip()
+ALLOW_LOCAL_MEDIA_IN_PROD = os.environ.get('ALLOW_LOCAL_MEDIA_IN_PROD', 'False').strip().lower() in ('1', 'true', 'yes', 'on')
+validate_production_media(DEBUG, AWS_STORAGE_BUCKET_NAME, ALLOW_LOCAL_MEDIA_IN_PROD)
 AWS_S3_REGION_NAME = os.environ.get('AWS_S3_REGION_NAME', 'us-east-1').strip()
 AWS_S3_CUSTOM_DOMAIN = os.environ.get('AWS_S3_CUSTOM_DOMAIN', '').strip() or None
 AWS_S3_FILE_OVERWRITE = False
@@ -285,14 +318,7 @@ if AWS_STORAGE_BUCKET_NAME:
     }
 
 # Email
-MAILERS = {
-    'default': {
-        'BACKEND': os.environ.get(
-            'EMAIL_BACKEND',
-            'django.core.mail.backends.console.EmailBackend',
-        ),
-    },
-}
+EMAIL_BACKEND = os.environ.get('EMAIL_BACKEND', 'django.core.mail.backends.console.EmailBackend')
 
 # Origens confiáveis CSRF
 _env_csrf_origins = [

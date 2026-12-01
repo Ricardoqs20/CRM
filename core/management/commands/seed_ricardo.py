@@ -1,8 +1,10 @@
 import datetime
 import io
+import logging
 import os
 import random
 import secrets
+import sys
 
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -25,6 +27,8 @@ DEMO_EMAIL_DOMAIN = '@seed-ricardo.demo.local'
 DEMO_PROP_PREFIX = 'SRD'
 DEMO_LGPD_ORIGIN = 'seed_ricardo_demo'
 DEMO_PIPELINE_NAME = 'Padrão [SEED-RICARDO]'
+
+logger = logging.getLogger(__name__)
 
 # Lista de bairros de São Luís - MA
 NEIGHBORHOODS = ['Renascença', 'Calhau', "Ponta d'Areia", "Olho d'Água", 'Cohama', 'Turu']
@@ -83,19 +87,37 @@ def create_contacts(user, count=15):
         email = f"cliente{i + 1}{DEMO_EMAIL_DOMAIN}"
         phone = random_phone()
         client_type = random.choice(['buyer', 'renter', 'owner'])
-        person, was_created = Person.objects.get_or_create(
-            email=email,
-            defaults={
-                'name': name,
-                'phone': phone,
-                'client_type': client_type,
-                'assigned_agent': user,
-                'lgpd_origin': DEMO_LGPD_ORIGIN,
-            },
-        )
-        if not was_created and person.lgpd_origin != DEMO_LGPD_ORIGIN:
-            person.lgpd_origin = DEMO_LGPD_ORIGIN
-            person.save(update_fields=['lgpd_origin'])
+
+        existing_person = Person.objects.filter(email=email).first()
+        if existing_person is not None:
+            if existing_person.lgpd_origin != DEMO_LGPD_ORIGIN:
+                msg = (
+                    f"Aviso [seed_ricardo]: contato real '{email}' (id={existing_person.id}) "
+                    f"já existe com lgpd_origin='{existing_person.lgpd_origin}'; ignorado sem alteração."
+                )
+                logger.warning(msg)
+                print(msg, file=sys.stderr)
+                continue
+            person = existing_person
+        else:
+            person, was_created = Person.objects.get_or_create(
+                email=email,
+                defaults={
+                    'name': name,
+                    'phone': phone,
+                    'client_type': client_type,
+                    'assigned_agent': user,
+                    'lgpd_origin': DEMO_LGPD_ORIGIN,
+                },
+            )
+            if not was_created and person.lgpd_origin != DEMO_LGPD_ORIGIN:
+                msg = (
+                    f"Aviso [seed_ricardo]: contato real '{email}' (id={person.id}) "
+                    f"já existe com lgpd_origin='{person.lgpd_origin}'; ignorado sem alteração."
+                )
+                logger.warning(msg)
+                print(msg, file=sys.stderr)
+                continue
 
         if person.client_type in ['buyer', 'renter']:
             ClientPreference.objects.get_or_create(
@@ -124,32 +146,51 @@ def create_properties(user, owners, count=12):
         sale_price = random.choice([250000, 350000, 500000, 750000]) if random.choice([True, False]) else 0
         rental_price = random.choice([1500, 2000, 2500, 3000]) if sale_price == 0 else 0
         status = random.choice(['available', 'reserved', 'sold', 'rented'])
-        owner = random.choice(owners)
-        prop, prop_created = Property.objects.get_or_create(
-            code=code,
-            defaults={
-                'title': title,
-                'description': f"{DEMO_TAG} Imóvel fictício gerado para testes.",
-                'property_type': prop_type,
-                'transaction_type': 'sale' if sale_price > 0 else 'rent',
-                'status': status,
-                'sale_price': sale_price,
-                'rental_price': rental_price,
-                'neighborhood': neighborhood,
-                'city': 'São Luís',
-                'state': 'MA',
-                'bedrooms': random.randint(1, 4),
-                'bathrooms': random.randint(1, 3),
-                'parking_spaces': random.randint(0, 2),
-                'usable_area': random.randint(50, 200),
-                'total_area': random.randint(60, 250),
-                'owner': owner,
-                'captured_by': user,
-            },
-        )
-        if not prop_created and DEMO_TAG not in (prop.description or ''):
-            prop.description = f"{DEMO_TAG} {prop.description or ''}".strip()
-            prop.save(update_fields=['description'])
+        owner = random.choice(owners) if owners else None
+
+        existing_prop = Property.objects.filter(code=code).first()
+        if existing_prop is not None:
+            if DEMO_TAG not in (existing_prop.description or ''):
+                msg = (
+                    f"Aviso [seed_ricardo]: imóvel real '{code}' (id={existing_prop.id}) "
+                    f"não possui marca '{DEMO_TAG}'; ignorado sem alteração."
+                )
+                logger.warning(msg)
+                print(msg, file=sys.stderr)
+                continue
+            prop = existing_prop
+            prop_created = False
+        else:
+            prop, prop_created = Property.objects.get_or_create(
+                code=code,
+                defaults={
+                    'title': title,
+                    'description': f"{DEMO_TAG} Imóvel fictício gerado para testes.",
+                    'property_type': prop_type,
+                    'transaction_type': 'sale' if sale_price > 0 else 'rent',
+                    'status': status,
+                    'sale_price': sale_price,
+                    'rental_price': rental_price,
+                    'neighborhood': neighborhood,
+                    'city': 'São Luís',
+                    'state': 'MA',
+                    'bedrooms': random.randint(1, 4),
+                    'bathrooms': random.randint(1, 3),
+                    'parking_spaces': random.randint(0, 2),
+                    'usable_area': random.randint(50, 200),
+                    'total_area': random.randint(60, 250),
+                    'owner': owner,
+                    'captured_by': user,
+                },
+            )
+            if not prop_created and DEMO_TAG not in (prop.description or ''):
+                msg = (
+                    f"Aviso [seed_ricardo]: imóvel real '{code}' (id={prop.id}) "
+                    f"não possui marca '{DEMO_TAG}'; ignorado sem alteração."
+                )
+                logger.warning(msg)
+                print(msg, file=sys.stderr)
+                continue
 
         if prop_created or not prop.images.exists():
             for j in range(random.randint(1, 2)):
@@ -193,6 +234,8 @@ def get_or_create_default_pipeline():
 
 def create_leads(user, contacts, properties, pipeline, count=15):
     """Cria leads de demonstração de forma idempotente."""
+    if not contacts or not properties:
+        return []
     stages = list(Stage.objects.filter(pipeline=pipeline).order_by('order'))
     created = []
     for i in range(count):
@@ -226,6 +269,8 @@ def create_leads(user, contacts, properties, pipeline, count=15):
 
 def create_visits(user, leads, properties, count=8):
     """Cria visitas de demonstração marcadas com key_notes=DEMO_TAG."""
+    if not leads or not properties:
+        return []
     existing = list(
         PropertyVisit.objects.filter(lead__title__startswith=DEMO_TAG, key_notes=DEMO_TAG)
     )
@@ -253,6 +298,8 @@ def create_visits(user, leads, properties, count=8):
 
 def create_activities(user, leads, properties, count=10):
     """Cria tarefas de demonstração de forma idempotente."""
+    if not leads or not properties:
+        return []
     created = []
     for i in range(count):
         title = f"{DEMO_TAG} Atividade {i + 1}"
@@ -328,25 +375,46 @@ class Command(BaseCommand):
                     | models.Q(lgpd_origin=DEMO_LGPD_ORIGIN)
                 )
 
-                PropertyVisit.objects.filter(
-                    models.Q(key_notes=DEMO_TAG)
-                    | models.Q(lead__in=demo_leads)
-                    | models.Q(visit_property__in=demo_props)
-                ).delete()
+                PropertyVisit.objects.filter(key_notes=DEMO_TAG).delete()
                 Activity.objects.filter(
                     models.Q(title__startswith=DEMO_TAG)
-                    | models.Q(lead__in=demo_leads)
-                    | models.Q(related_property__in=demo_props)
+                    | models.Q(description__contains=DEMO_TAG)
                 ).delete()
-                InteractionLog.objects.filter(lead__in=demo_leads).delete()
-                demo_leads.delete()
+
+                safe_lead_ids = list(
+                    demo_leads.filter(visits__isnull=True, activities__isnull=True)
+                    .values_list('id', flat=True)
+                    .distinct()
+                )
+                demo_leads_safe = PropertyLead.objects.filter(id__in=safe_lead_ids)
+                InteractionLog.objects.filter(lead__in=demo_leads_safe).delete()
+                demo_leads_safe.delete()
+
+                safe_prop_ids = list(
+                    demo_props.filter(
+                        interested_leads__isnull=True,
+                        visits__isnull=True,
+                        activities__isnull=True,
+                    )
+                    .values_list('id', flat=True)
+                    .distinct()
+                )
+                demo_props_safe = Property.objects.filter(id__in=safe_prop_ids)
                 PropertyImage.objects.filter(
                     models.Q(image__icontains='seed_ricardo_')
-                    | models.Q(property__in=demo_props)
+                    | models.Q(property__in=demo_props_safe)
                 ).delete()
-                demo_props.delete()
-                ClientPreference.objects.filter(person__in=demo_persons).delete()
-                demo_persons.delete()
+                demo_props_safe.delete()
+
+                safe_person_ids = list(
+                    demo_persons.filter(leads__isnull=True, owned_properties__isnull=True)
+                    .values_list('id', flat=True)
+                    .distinct()
+                )
+                demo_persons_safe = Person.objects.filter(id__in=safe_person_ids)
+                ClientPreference.objects.filter(person__in=demo_persons_safe).delete()
+                demo_persons_safe.delete()
+
                 WhatsAppTemplate.objects.filter(title__startswith=DEMO_TAG).delete()
 
                 for demo_pipeline in Pipeline.objects.filter(name=DEMO_PIPELINE_NAME):

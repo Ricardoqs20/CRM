@@ -1,6 +1,6 @@
 from django.db import models
 from django.contrib.auth.models import User
-from core.crypto import EncryptedCharField, compute_blind_index, mask_document
+from core.crypto import EncryptedTextField, compute_blind_index, mask_document
 
 
 class Person(models.Model):
@@ -24,9 +24,9 @@ class Person(models.Model):
     email = models.EmailField(blank=True, null=True, verbose_name='E-mail')
     phone = models.CharField(max_length=50, blank=True, default='', verbose_name='Telefone / WhatsApp')
     secondary_phone = models.CharField(max_length=50, blank=True, null=True, verbose_name='Telefone Secundário')
-    document = EncryptedCharField(max_length=255, blank=True, null=True, verbose_name='CPF / CNPJ')
+    document = EncryptedTextField(blank=True, null=True, verbose_name='CPF / CNPJ')
     document_hash = models.CharField(max_length=64, blank=True, default='', db_index=True, editable=False, verbose_name='Índice Cego Documento')
-    cpf = EncryptedCharField(max_length=255, blank=True, null=True, verbose_name='CPF')
+    cpf = EncryptedTextField(blank=True, null=True, verbose_name='CPF')
     cpf_hash = models.CharField(max_length=64, blank=True, default='', db_index=True, editable=False, verbose_name='Índice Cego CPF')
     profession = models.CharField(max_length=120, blank=True, null=True, verbose_name='Profissão')
     birth_date = models.DateField(blank=True, null=True, verbose_name='Data de Nascimento')
@@ -96,7 +96,7 @@ class Company(models.Model):
     """Cadastro de Empresas, Imobiliárias Parceiras e Construtoras"""
     name = models.CharField(max_length=255, verbose_name='Razão Social / Nome')
     trade_name = models.CharField(max_length=255, blank=True, null=True, verbose_name='Nome Fantasia')
-    cnpj = EncryptedCharField(max_length=255, blank=True, null=True, verbose_name='CNPJ')
+    cnpj = EncryptedTextField(blank=True, null=True, verbose_name='CNPJ')
     contact_name = models.CharField(max_length=255, blank=True, null=True, verbose_name='Pessoa de Contato')
     email = models.EmailField(blank=True, null=True, verbose_name='E-mail')
     phone = models.CharField(max_length=50, blank=True, null=True, verbose_name='Telefone')

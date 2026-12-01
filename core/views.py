@@ -15,10 +15,12 @@ from django.contrib import messages
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.models import User
+from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.paginator import Paginator
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models import Avg, Case, Count, Prefetch, Q, Sum, When
+from django.db.models.deletion import ProtectedError
 from django.db.models.functions import Coalesce
 from django.http import (
     FileResponse,
@@ -75,6 +77,7 @@ from .security import (
     get_accessible_persons_qs,
     get_permitted_owners_qs,
     get_safe_redirect_url,
+    is_user_approved,
     is_user_manager,
     log_security_event,
     rate_limit,
@@ -158,6 +161,15 @@ class PersonViewSet(viewsets.ModelViewSet):
             })
         instance.delete()
 
+    def destroy(self, request, *args, **kwargs):
+        try:
+            return super().destroy(request, *args, **kwargs)
+        except ProtectedError:
+            return Response(
+                {'detail': 'Não é possível excluir este contato pois existem registros vinculados a ele.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
 
 class StageViewSet(viewsets.ModelViewSet):
     queryset = Stage.objects.all()
@@ -168,6 +180,15 @@ class StageViewSet(viewsets.ModelViewSet):
         super().check_permissions(request)
         if request.method not in permissions.SAFE_METHODS and not is_user_manager(request.user):
             raise PermissionDenied('Apenas gestores podem alterar etapas do funil.')
+
+    def destroy(self, request, *args, **kwargs):
+        try:
+            return super().destroy(request, *args, **kwargs)
+        except ProtectedError:
+            return Response(
+                {'detail': 'Não é possível excluir esta etapa pois existem leads vinculados a ela.'},
+                status=status.HTTP_409_CONFLICT,
+            )
 
 
 class PropertyLeadViewSet(viewsets.ModelViewSet):
@@ -2449,10 +2470,16 @@ def lead_webhook_ingest_view(request):
         normalized_phone = normalize_phone(phone)
         client = None
         if normalized_phone:
-            if assigned_agent:
-                client = find_person_by_phone(phone, queryset=get_accessible_persons_qs(assigned_agent))
-            if client is None:
-                client = find_person_by_phone(phone)
+            if assigned_agent is not None:
+                client = find_person_by_phone(
+                    phone,
+                    queryset=Person.objects.filter(assigned_agent=assigned_agent),
+                )
+            else:
+                client = find_person_by_phone(
+                    phone,
+                    queryset=Person.objects.filter(assigned_agent__isnull=True),
+                )
 
         if client is None:
             raw_consent = data.get('lgpd_consent') if 'lgpd_consent' in data else data.get('consent')
@@ -3151,6 +3178,15 @@ def client_preferences_save_view(request, person_id):
     if not can_access_person(request.user, person):
         raise Http404("Contato não encontrado na sua carteira.")
 
+    if not can_edit_person(request.user, person):
+        log_security_event(
+            action='unauthorized_access',
+            target=f'ClientPreference Person #{person_id}',
+            details='Tentativa bloqueada de alterar preferências de contato fora da titularidade do corretor.',
+            request=request,
+        )
+        return HttpResponseForbidden('Você não tem permissão para alterar preferências deste contato.')
+
     safe_ref = get_safe_redirect_url(request, request.META.get('HTTP_REFERER'), reverse('contact_list'))
 
     raw_locations = request.POST.get('preferred_locations', '')
@@ -3411,19 +3447,30 @@ def crm_login_view(request):
                 if u and u.username != login_id:
                     user = authenticate(request, username=u.username, password=password)
             if user is not None:
-                login(request, user)
-                if not hasattr(user, 'profile') or not UserProfile.objects.filter(user=user).exists():
-                    UserProfile.objects.get_or_create(user=user, defaults={'role': 'agent'})
-                log_security_event(
-                    action='login_success',
-                    target=user.username,
-                    details='Login realizado com sucesso no portal ImobiCRM.',
-                    user=user,
-                    request=request,
-                )
-                raw_next = request.POST.get('next') or request.GET.get('next') or '/'
-                return redirect(get_safe_redirect_url(request, raw_next, '/'))
-            error = 'E-mail/usuário ou senha incorretos.'
+                if not is_user_approved(user):
+                    log_security_event(
+                        action='login_failed',
+                        target=user.username,
+                        details='Tentativa bloqueada de login por senha para conta inativa ou pendente de aprovação.',
+                        user=user,
+                        request=request,
+                    )
+                    error = 'Sua conta está inativa ou aguardando aprovação de um gestor.'
+                else:
+                    login(request, user)
+                    if not hasattr(user, 'profile') or not UserProfile.objects.filter(user=user).exists():
+                        UserProfile.objects.get_or_create(user=user, defaults={'role': 'agent'})
+                    log_security_event(
+                        action='login_success',
+                        target=user.username,
+                        details='Login realizado com sucesso no portal ImobiCRM.',
+                        user=user,
+                        request=request,
+                    )
+                    raw_next = request.POST.get('next') or request.GET.get('next') or '/'
+                    return redirect(get_safe_redirect_url(request, raw_next, '/'))
+            else:
+                error = 'E-mail/usuário ou senha incorretos.'
         else:
             log_security_event(
                 action='login_failed',
@@ -3546,7 +3593,7 @@ def google_login_callback(request):
         messages.error(request, 'Google não retornou e-mail.')
         return redirect('crm_login')
 
-    if info.get('email_verified') is False:
+    if info.get('email_verified') is not True:
         log_security_event(
             action='unauthorized_access',
             target=email,
@@ -3601,7 +3648,7 @@ def google_login_callback(request):
             messages.error(request, 'Identificador Google não confere com a conta vinculada.')
             return redirect('crm_login')
 
-    if not user.is_active or not profile.is_approved:
+    if not is_user_approved(user):
         log_security_event(
             action='login_failed',
             target=user.username,
@@ -3732,17 +3779,20 @@ def visit_ical_feed_view(request, token):
     Entrega o feed iCalendar (.ics) de visitas exclusivo para o corretor (ou gestor).
     Permite assinatura única via webcal:// no Apple Calendário, Outlook ou Google Calendar.
     """
-    integration = get_object_or_404(CalendarIntegration.objects.select_related('user'), ical_token=token)
+    integration = get_object_or_404(
+        CalendarIntegration.objects.select_related('user', 'user__profile'),
+        ical_token=token,
+    )
     user = integration.user
-    if not user.is_active:
+    if not is_user_approved(user):
         log_security_event(
             action='unauthorized_access',
             target=f'visit_ical_feed ({user.username})',
-            details='Acesso bloqueado ao feed iCal de usuário inativo.',
+            details='Acesso bloqueado ao feed iCal de usuário inativo ou não aprovado.',
             user=user,
             request=request,
         )
-        return HttpResponseForbidden('Feed iCal indisponível para usuário inativo.')
+        return HttpResponseForbidden('Feed iCal indisponível para usuário inativo ou não aprovado.')
 
     log_security_event(
         action='data_export',
@@ -3916,3 +3966,41 @@ def selector_properties_search_view(request):
         'has_more': page_obj.has_next(),
         'total': paginator.count,
     })
+
+
+def healthcheck_view(request):
+    """Healthcheck (/health/) verificando conectividade real com banco de dados e cache."""
+    if request.method not in ('GET', 'HEAD'):
+        return HttpResponseNotAllowed(['GET', 'HEAD'])
+
+    db_ok = False
+    cache_ok = False
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT 1')
+            row = cursor.fetchone()
+            db_ok = bool(row and row[0] == 1)
+    except Exception:
+        db_ok = False
+
+    probe_key = f'imobicrm_health_{uuid.uuid4().hex}'
+    probe_val = uuid.uuid4().hex
+    try:
+        cache.set(probe_key, probe_val, timeout=10)
+        cache_ok = (cache.get(probe_key) == probe_val)
+        cache.delete(probe_key)
+    except Exception:
+        cache_ok = False
+
+    is_healthy = db_ok and cache_ok
+    response = JsonResponse(
+        {
+            'status': 'ok' if is_healthy else 'error',
+            'database': 'ok' if db_ok else 'error',
+            'cache': 'ok' if cache_ok else 'error',
+        },
+        status=200 if is_healthy else 503,
+    )
+    response['Cache-Control'] = 'no-store'
+    return response

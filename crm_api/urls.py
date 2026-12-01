@@ -25,7 +25,8 @@ from core.views import (
     crm_login_view, crm_logout_view, google_login_start, google_login_callback,
     google_calendar_connect_view, google_calendar_callback_view,
     google_calendar_sync_now_view, visit_ical_feed_view, visit_ical_rotate_token_view,
-    selector_leads_search_view, selector_properties_search_view
+    selector_leads_search_view, selector_properties_search_view,
+    healthcheck_view,
 )
 from core.views_reports import (
     reports_index_view,
@@ -40,6 +41,9 @@ router.register(r'leads', PropertyLeadViewSet)
 router.register(r'properties', PropertyViewSet)
 
 urlpatterns = [
+    # Healthcheck
+    path('health/', healthcheck_view, name='healthcheck'),
+
     # Autenticação frontend & Privacidade (LGPD)
     path('login/', crm_login_view, name='crm_login'),
     path('logout/', crm_logout_view, name='crm_logout'),

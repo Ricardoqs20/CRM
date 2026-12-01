@@ -10,12 +10,10 @@ def main():
         arg == '--settings' or arg.startswith('--settings=')
         for arg in sys.argv[1:]
     )
-    default_settings = (
-        'crm_api.settings_test'
-        if 'test' in sys.argv[1:] and not has_settings_flag
-        else 'crm_api.settings'
-    )
-    os.environ.setdefault('DJANGO_SETTINGS_MODULE', default_settings)
+    if 'test' in sys.argv[1:] and not has_settings_flag:
+        os.environ['DJANGO_SETTINGS_MODULE'] = 'crm_api.settings_test'
+    else:
+        os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'crm_api.settings')
     try:
         from django.core.management import execute_from_command_line
     except ImportError as exc:

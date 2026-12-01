@@ -293,13 +293,26 @@ def mask_email(val) -> str:
     return f'{masked_local}@{domain}'
 
 
+def _get_blind_index_key() -> str:
+    """
+    Retorna a chave dedicada para blind index (FIELD_BLIND_INDEX_KEY), fazendo fallback
+    estável para SECRET_KEY (nunca FIELD_ENCRYPTION_KEY) ou chave padrão local.
+    """
+    dedicated = str(getattr(settings, 'FIELD_BLIND_INDEX_KEY', '') or '').strip()
+    if dedicated:
+        return dedicated
+    secret_key = str(getattr(settings, 'SECRET_KEY', '') or '').strip()
+    if secret_key:
+        return secret_key
+    return 'imobicrm-default-blind-index-key'
+
+
 def compute_blind_index(val) -> str:
     """Calcula blind index determinístico (HMAC-SHA256) sobre dígitos de CPF/CNPJ."""
     digits = re.sub(r'\D', '', str(val or ''))
     if not digits:
         return ''
-    materials = _get_key_materials()
-    key_material = materials[0] if materials else 'imobicrm-default-blind-index-key'
+    key_material = _get_blind_index_key()
     return hmac.new(
         key_material.encode('utf-8'),
         b'imobicrm-doc-bidx-v1:' + digits.encode('utf-8'),

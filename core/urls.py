@@ -2,6 +2,7 @@ from django.urls import path
 from . import views, views_reports
 
 urlpatterns = [
+    path('health/', views.healthcheck_view, name='healthcheck'),
     path('dashboard/meta/', views.update_monthly_goal_view, name='update_monthly_goal'),
     path('properties/import-url/', views.property_import_url_view, name='property_import_url'),
     path('privacidade/', views.privacy_policy_view, name='privacy_policy'),

@@ -548,6 +548,7 @@ def _fetch_url_bytes(url: str) -> tuple[bytes, str, str]:
     for redirect_count in range(max_redirects + 1):
         normalized_url, _hostname, _port, pinned_ip, _scheme = resolve_and_validate_public_url(current_url)
         opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
             _PinnedHTTPHandler(pinned_ip),
             _PinnedHTTPSHandler(pinned_ip),
             _NoRedirectHandler(),

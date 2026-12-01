@@ -1,11 +1,14 @@
 import io
+import os
 import random
+import secrets
 from datetime import timedelta
 from decimal import Decimal
 
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.utils import timezone
 from PIL import Image, ImageDraw
@@ -139,6 +142,23 @@ DEMO_TEMPLATES = [
 ]
 
 
+def _assert_local_sqlite_environment() -> None:
+    """Bloqueia execução fora de ambiente local (DEBUG=True e SQLite local)."""
+    db_conf = settings.DATABASES.get('default', {})
+    db_engine = db_conf.get('ENGINE', '')
+    db_host = (db_conf.get('HOST') or '').strip()
+    is_local_sqlite = (
+        bool(settings.DEBUG)
+        and db_engine == 'django.db.backends.sqlite3'
+        and db_host in ('', 'localhost', '127.0.0.1')
+    )
+    if not is_local_sqlite:
+        raise CommandError(
+            'Execução recusada por segurança: seed_demo_ricardo só pode rodar '
+            'em ambiente local com DEBUG=True e SQLite.'
+        )
+
+
 def _make_demo_image(code: str, variant: int, palette: tuple[int, int, int]) -> ContentFile:
     img = Image.new('RGB', (800, 600), color=palette)
     draw = ImageDraw.Draw(img)
@@ -169,18 +189,19 @@ class Command(BaseCommand):
         user = User.objects.filter(email__iexact=TARGET_EMAIL).first()
         if not user:
             base_username = 'ricardo' if not User.objects.filter(username='ricardo').exists() else 'ricardoqsantiago20'
+            password = os.environ.get('SEED_DEMO_PASSWORD', '').strip() or secrets.token_urlsafe(16)
             user = User.objects.create_user(
                 username=base_username,
                 email=TARGET_EMAIL,
-                password='RicardoDemo@2026',
+                password=password,
                 first_name='Ricardo',
                 last_name='Santiago',
             )
             self.stdout.write(self.style.WARNING(f'Usuário {TARGET_EMAIL} criado (username={user.username}).'))
-        else:
-            if not user.is_active:
-                user.is_active = True
-                user.save(update_fields=['is_active'])
+        elif not user.is_active:
+            raise CommandError(
+                'Conta alvo existente está inativa; seed_demo_ricardo não reativa contas inativas.'
+            )
 
         UserProfile.objects.get_or_create(user=user, defaults={'role': 'agent'})
         return user
@@ -227,13 +248,51 @@ class Command(BaseCommand):
             )
         )
 
+    def _clear_orphan_demo_data(self):
+        demo_leads = PropertyLead.objects.filter(client__lgpd_origin=DEMO_ORIGIN)
+        del_logs, _ = InteractionLog.objects.filter(lead__in=demo_leads).delete()
+        del_acts, _ = Activity.objects.filter(
+            description__contains=DEMO_TAG,
+            title__startswith=DEMO_TPL_PREFIX,
+        ).delete()
+        del_visits, _ = PropertyVisit.objects.filter(
+            meeting_point__startswith=DEMO_TAG,
+        ).delete()
+        del_leads, _ = demo_leads.delete()
+        del_imgs, _ = PropertyImage.objects.filter(
+            property__code__startswith=DEMO_PROP_PREFIX,
+            property__description__contains=DEMO_TAG,
+        ).delete()
+        del_props, _ = Property.objects.filter(
+            code__startswith=DEMO_PROP_PREFIX,
+            description__contains=DEMO_TAG,
+        ).delete()
+        del_prefs, _ = ClientPreference.objects.filter(person__lgpd_origin=DEMO_ORIGIN).delete()
+        del_persons, _ = Person.objects.filter(lgpd_origin=DEMO_ORIGIN).delete()
+        del_tpls, _ = WhatsAppTemplate.objects.filter(title__startswith=DEMO_TPL_PREFIX).delete()
+
+        self.stdout.write(
+            self.style.WARNING(
+                f'Limpeza de registros demo órfãos concluída (usuário {TARGET_EMAIL} não encontrado): '
+                f'Persons={del_persons}, Prefs={del_prefs}, Properties={del_props} (Imgs={del_imgs}), '
+                f'Leads={del_leads}, Visits={del_visits}, Activities={del_acts}, '
+                f'Logs={del_logs}, Templates={del_tpls}.'
+            )
+        )
+
     @transaction.atomic
     def handle(self, *args, **options):
-        user = self._get_or_create_target_user()
+        _assert_local_sqlite_environment()
 
         if options.get('clear'):
-            self._clear_demo_data(user)
+            user = User.objects.filter(email__iexact=TARGET_EMAIL).first()
+            if user is not None:
+                self._clear_demo_data(user)
+            else:
+                self._clear_orphan_demo_data()
             return
+
+        user = self._get_or_create_target_user()
 
         now = timezone.now()
         pipeline, stages_by_order = self._ensure_pipeline_and_stages()

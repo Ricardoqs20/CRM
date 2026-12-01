@@ -3,6 +3,7 @@ import ipaddress
 import json
 import logging
 import re
+import time
 from django.conf import settings
 from django.core.cache import cache
 from django.db import transaction
@@ -345,6 +346,22 @@ def is_user_manager(user) -> bool:
     return UserProfile.objects.filter(user=user, role='manager').exists()
 
 
+def is_user_approved(user) -> bool:
+    """Verifica se o usuário está ativo e aprovado para operação no CRM."""
+    if not user or not getattr(user, 'is_active', False):
+        return False
+    if getattr(user, 'is_superuser', False):
+        return True
+    approved = (
+        UserProfile.objects.filter(user=user)
+        .values_list('is_approved', flat=True)
+        .first()
+    )
+    if approved is not None:
+        return bool(approved)
+    return True
+
+
 def can_access_lead(user, lead: PropertyLead) -> bool:
     """Garante que não-gestores acessem apenas leads de sua própria carteira."""
     if not user or not user.is_authenticated:
@@ -514,6 +531,80 @@ def can_edit_whatsapp_template(user, template) -> bool:
 # RATE LIMITING NA APLICAÇÃO (django.core.cache)
 # ==========================================
 
+def _get_rate_limit_bucket(
+    request,
+    key_prefix: str,
+    window_seconds: int,
+    scope: str = 'ip',
+) -> tuple[str, int]:
+    """Calcula a chave do bucket de janela fixa e o TTL restante sem reset de janela."""
+    req_user = getattr(request, 'user', None)
+    if scope == 'user_or_ip' and req_user is not None and getattr(req_user, 'is_authenticated', False):
+        identifier = f'user:{req_user.pk}'
+    else:
+        identifier = f'ip:{get_client_ip(request)}'
+
+    now = time.time()
+    safe_window = max(1, int(window_seconds))
+    bucket = int(now // safe_window)
+    remaining_ttl = max(1, int(((bucket + 1) * safe_window) - now))
+    cache_key = f'imobicrm_rl:{key_prefix}:{identifier}:{bucket}'
+    return cache_key, remaining_ttl
+
+
+def _build_rate_limit_response(request, retry_after: int) -> HttpResponse:
+    """Constrói resposta HTTP 429 (JSON ou texto) com cabeçalho Retry-After."""
+    req_path = getattr(request, 'path', '') or ''
+    retry_headers = {'Retry-After': str(max(1, int(retry_after)))}
+    content_type = getattr(request, 'content_type', '') or ''
+    headers = getattr(request, 'headers', {}) or {}
+    accept_header = headers.get('Accept', '') if hasattr(headers, 'get') else ''
+    wants_json = (
+        req_path.startswith('/api/')
+        or content_type == 'application/json'
+        or 'application/json' in accept_header
+    )
+    if wants_json:
+        return JsonResponse(
+            {'error': 'Muitas requisições. Aguarde alguns instantes e tente novamente.'},
+            status=429,
+            headers=retry_headers,
+        )
+    return HttpResponse(
+        'Muitas tentativas realizadas. Por segurança, aguarde um minuto antes de tentar novamente.',
+        status=429,
+        content_type='text/plain; charset=utf-8',
+        headers=retry_headers,
+    )
+
+
+def get_rate_limit_response_if_blocked(
+    request,
+    key_prefix: str,
+    max_requests: int,
+    window_seconds: int,
+    scope: str = 'ip',
+) -> HttpResponse | None:
+    """
+    Verifica se o limite da janela fixa atual já foi atingido sem incrementar o contador.
+    Retorna HTTP 429 se bloqueado (registrando SecurityAuditLog) ou None caso contrário.
+    """
+    cache_key, remaining_ttl = _get_rate_limit_bucket(
+        request, key_prefix, window_seconds, scope=scope
+    )
+    current = cache.get(cache_key)
+    if current is not None and int(current or 0) >= max_requests:
+        req_path = getattr(request, 'path', '') or ''
+        log_security_event(
+            action='rate_limit_exceeded',
+            target=f'{key_prefix} ({sanitize_audit_text(req_path)})',
+            details=f'Bloqueio ativo: {int(current)}/{max_requests} falhas em {window_seconds}s.',
+            request=request,
+        )
+        return _build_rate_limit_response(request, remaining_ttl)
+    return None
+
+
 def check_rate_limit(
     request,
     key_prefix: str,
@@ -522,25 +613,26 @@ def check_rate_limit(
     scope: str = 'ip',
 ) -> HttpResponse | None:
     """
-    Avalia e incrementa o contador de rate limit em cache para a requisição atual.
+    Avalia e incrementa o contador de rate limit em janela fixa no cache (sem reset de TTL).
     Retorna uma resposta HTTP 429 quando excedido (registrando SecurityAuditLog) ou None.
     """
-    req_user = getattr(request, 'user', None)
-    if scope == 'user_or_ip' and req_user is not None and getattr(req_user, 'is_authenticated', False):
-        identifier = f'user:{req_user.pk}'
-    else:
-        identifier = f'ip:{get_client_ip(request)}'
+    cache_key, remaining_ttl = _get_rate_limit_bucket(
+        request, key_prefix, window_seconds, scope=scope
+    )
 
-    cache_key = f'imobicrm_rl:{key_prefix}:{identifier}'
-
-    if cache.add(cache_key, 1, timeout=window_seconds):
+    if cache.add(cache_key, 1, timeout=remaining_ttl):
         current_count = 1
     else:
         try:
             current_count = cache.incr(cache_key)
         except ValueError:
-            cache.set(cache_key, 1, timeout=window_seconds)
-            current_count = 1
+            if cache.add(cache_key, 1, timeout=remaining_ttl):
+                current_count = 1
+            else:
+                try:
+                    current_count = cache.incr(cache_key)
+                except ValueError:
+                    current_count = int(cache.get(cache_key) or 1)
 
     if current_count > max_requests:
         req_path = getattr(request, 'path', '') or ''
@@ -550,27 +642,7 @@ def check_rate_limit(
             details=f'Limite excedido: {current_count}/{max_requests} requisições em {window_seconds}s.',
             request=request,
         )
-        retry_headers = {'Retry-After': str(window_seconds)}
-        content_type = getattr(request, 'content_type', '') or ''
-        headers = getattr(request, 'headers', {}) or {}
-        accept_header = headers.get('Accept', '') if hasattr(headers, 'get') else ''
-        wants_json = (
-            req_path.startswith('/api/')
-            or content_type == 'application/json'
-            or 'application/json' in accept_header
-        )
-        if wants_json:
-            return JsonResponse(
-                {'error': 'Muitas requisições. Aguarde alguns instantes e tente novamente.'},
-                status=429,
-                headers=retry_headers,
-            )
-        return HttpResponse(
-            'Muitas tentativas realizadas. Por segurança, aguarde um minuto antes de tentar novamente.',
-            status=429,
-            content_type='text/plain; charset=utf-8',
-            headers=retry_headers,
-        )
+        return _build_rate_limit_response(request, remaining_ttl)
 
     return None
 

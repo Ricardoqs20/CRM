@@ -1,4 +1,4 @@
-from .security import check_rate_limit
+from .security import check_rate_limit, get_rate_limit_response_if_blocked
 
 
 class AuthenticatedNoStoreMiddleware:
@@ -81,20 +81,23 @@ class AuthRateLimitMiddleware:
 
         is_api_path = path.startswith('/api/')
         if is_api_path:
+            limited = get_rate_limit_response_if_blocked(
+                request, 'drf_auth_failed', 10, 60, scope='ip'
+            )
+            if limited is not None:
+                return limited
+
+        response = self.get_response(request)
+
+        if is_api_path:
+            status_code = getattr(response, 'status_code', None)
             meta = getattr(request, 'META', {}) or {}
             has_auth_header = bool((meta.get('HTTP_AUTHORIZATION') or '').strip())
             user = getattr(request, 'user', None)
             is_authenticated = bool(user is not None and getattr(user, 'is_authenticated', False))
-            if has_auth_header and not is_authenticated:
-                limited = check_rate_limit(request, 'drf_auth', 10, 60, scope='ip')
+            if status_code == 401 or (status_code == 403 and has_auth_header and not is_authenticated):
+                limited = check_rate_limit(request, 'drf_auth_failed', 10, 60, scope='ip')
                 if limited is not None:
                     return limited
-
-        response = self.get_response(request)
-
-        if is_api_path and getattr(response, 'status_code', None) == 401:
-            limited = check_rate_limit(request, 'drf_auth_failed', 10, 60, scope='ip')
-            if limited is not None:
-                return limited
 
         return response
