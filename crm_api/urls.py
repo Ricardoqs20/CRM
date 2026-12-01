@@ -10,7 +10,7 @@ from core.views import (
     lead_anonymize_lgpd_view,
     property_list_view, property_detail_view,
     property_create_view, property_edit_view, property_quick_create_view,
-    property_import_url_view,
+    property_import_url_view, property_next_code_view,
     visit_schedule_view, visit_schedule_create_view, visit_create_from_lead_view,
     visit_update_status_view, visit_key_action_view,
     visit_whatsapp_confirm_view,
@@ -121,6 +121,7 @@ urlpatterns = [
 
     # Admin & REST API
     path('admin/', admin.site.urls),
+    path('api/properties/next-code/', property_next_code_view, name='property_next_code'),
     path('api/', include(router.urls)),
     path('api/selectors/leads/', selector_leads_search_view, name='selector_leads_search'),
     path('api/selectors/properties/', selector_properties_search_view, name='selector_properties_search'),

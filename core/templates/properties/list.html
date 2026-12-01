@@ -75,11 +75,9 @@
                     <label for="property-filter-type" class="block font-semibold text-slate-600 mb-1">Tipo</label>
                     <select id="property-filter-type" name="property_type" class="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B] text-xs">
                         <option value="">Todos os Tipos</option>
-                        <option value="apartment" {% if current_type == 'apartment' %}selected{% endif %}>Apartamento</option>
-                        <option value="house" {% if current_type == 'house' %}selected{% endif %}>Casa / Sobrado</option>
-                        <option value="penthouse" {% if current_type == 'penthouse' %}selected{% endif %}>Cobertura</option>
-                        <option value="land" {% if current_type == 'land' %}selected{% endif %}>Terreno / Lote</option>
-                        <option value="commercial" {% if current_type == 'commercial' %}selected{% endif %}>Comercial</option>
+                        {% for code, label in property_type_choices %}
+                        <option value="{{ code }}" {% if current_type == code %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
                     </select>
                 </div>
 
@@ -113,10 +111,12 @@
                 </div>
 
                 <div>
-                    <label for="property-filter-captures" class="block font-semibold text-slate-600 mb-1">Captação</label>
-                    <select id="property-filter-captures" name="my_captures" class="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B] text-xs">
-                        <option value="">Toda a Imobiliária</option>
-                        <option value="true" {% if current_my_captures == 'true' %}selected{% endif %}>Minhas Captações</option>
+                    <label for="property-filter-scope" class="block font-semibold text-slate-600 mb-1">Visibilidade</label>
+                    <select id="property-filter-scope" name="scope" class="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B] text-xs">
+                        <option value="mine" {% if current_scope == 'mine' %}selected{% endif %}>Meus imóveis</option>
+                        <option value="team" {% if current_scope == 'team' %}selected{% endif %}>Imóveis da equipe / parceiros</option>
+                        <option value="mine_and_team" {% if current_scope == 'mine_and_team' %}selected{% endif %}>Meus + Equipe</option>
+                        {% if is_manager %}<option value="all" {% if current_scope == 'all' %}selected{% endif %}>Toda a Imobiliária</option>{% endif %}
                     </select>
                 </div>
 

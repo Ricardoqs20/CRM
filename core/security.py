@@ -514,9 +514,115 @@ def find_person_by_phone(phone: str, queryset=None):
     return None
 
 
+def get_user_team_id(user) -> int | None:
+    """Retorna o ID da equipe ativa vinculada ao usuário autenticado, ou None."""
+    if not user or not getattr(user, 'is_authenticated', False):
+        return None
+    return (
+        UserProfile.objects.filter(
+            user=user,
+            team__isnull=False,
+            team__is_active=True,
+        )
+        .values_list('team_id', flat=True)
+        .first()
+    )
+
+
+def get_accessible_properties_qs(user, scope: str = 'mine'):
+    """
+    Retorna QuerySet de Property visíveis ao usuário conforme escopo ('mine', 'team',
+    'mine_and_team' ou 'all'), isolando imóveis não compartilhados de outros corretores.
+    """
+    if not user or not getattr(user, 'is_authenticated', False):
+        return Property.objects.none()
+
+    team_id = get_user_team_id(user)
+
+    if is_user_manager(user):
+        if scope == 'mine':
+            return Property.objects.filter(captured_by=user)
+        if scope == 'team':
+            if team_id:
+                return Property.objects.filter(
+                    share_with_team=True,
+                    captured_by__profile__team_id=team_id,
+                    captured_by__profile__team__is_active=True,
+                ).exclude(captured_by=user)
+            return Property.objects.none()
+        if scope == 'mine_and_team':
+            if team_id:
+                return Property.objects.filter(
+                    Q(captured_by=user)
+                    | Q(
+                        share_with_team=True,
+                        captured_by__profile__team_id=team_id,
+                        captured_by__profile__team__is_active=True,
+                    )
+                ).distinct()
+            return Property.objects.filter(captured_by=user)
+        return Property.objects.all()
+
+    if scope == 'mine':
+        return Property.objects.filter(captured_by=user)
+    if scope == 'team':
+        if team_id:
+            return Property.objects.filter(
+                share_with_team=True,
+                captured_by__profile__team_id=team_id,
+                captured_by__profile__team__is_active=True,
+            ).exclude(captured_by=user)
+        return Property.objects.none()
+    if scope in ('mine_and_team', 'all'):
+        if team_id:
+            return Property.objects.filter(
+                Q(captured_by=user)
+                | Q(
+                    share_with_team=True,
+                    captured_by__profile__team_id=team_id,
+                    captured_by__profile__team__is_active=True,
+                )
+            ).distinct()
+        return Property.objects.filter(captured_by=user)
+    return Property.objects.filter(captured_by=user)
+
+
+def can_view_property(user, prop: Property) -> bool:
+    """Permite visualizar imóvel próprio, de equipe compartilhada ativa, ou se gestor."""
+    if not user or not getattr(user, 'is_authenticated', False) or prop is None:
+        return False
+    if is_user_manager(user) or prop.captured_by_id == user.id:
+        return True
+    if prop.share_with_team and prop.captured_by_id:
+        user_team_id = get_user_team_id(user)
+        if user_team_id is None:
+            return False
+        capturer_team_id = (
+            UserProfile.objects.filter(
+                user_id=prop.captured_by_id,
+                team__isnull=False,
+                team__is_active=True,
+            )
+            .values_list('team_id', flat=True)
+            .first()
+        )
+        return capturer_team_id is not None and user_team_id == capturer_team_id
+    return False
+
+
+def can_view_property_commission(user, prop: Property) -> bool:
+    """Apenas gestores/administradores ou o corretor captador podem ver a comissão combinada."""
+    return bool(
+        user
+        and getattr(user, 'is_authenticated', False)
+        and prop is not None
+        and (is_user_manager(user) or prop.captured_by_id == user.id)
+    )
+
+
 def can_edit_property(user, prop: Property) -> bool:
     """Apenas gestores/administradores ou o corretor captador podem editar/excluir o imóvel."""
-    if not user or not user.is_authenticated:
+    if not user or not user.is_authenticated or prop is None:
         return False
     if is_user_manager(user):
         return True

@@ -1,28 +1,65 @@
 {% extends 'base.html' %}
-{% load crm_filters l10n %}
+{% load static crm_filters l10n %}
 
 {% block title %}{% if property %}Editar Imóvel {{ property.code }}{% else %}Novo Imóvel (Ficha Completa){% endif %} - IMOBICRM{% endblock %}
 {% block header_title %}🏠 {% if property %}Editar Imóvel: <span class="font-mono text-emerald-600 ml-1">{{ property.code }}</span>{% else %}Cadastrar Novo Imóvel{% endif %}{% endblock %}
 
 {% block content %}
-<div class="max-w-4xl mx-auto">
-    <div class="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 sm:p-8">
-        
-        <div class="flex items-center justify-between pb-4 border-b border-slate-200 mb-6">
+{{ type_to_prefix_map|json_script:"property-type-prefix-map" }}
+{{ error_tabs|json_script:"property-error-tabs" }}
+
+<div class="max-w-4xl mx-auto"
+     x-data="propertyFormController({
+         initialTab: '{{ active_tab|default:"basic"|escapejs }}',
+         initialAutoCode: {% if form_values %}{% if form_values.auto_code == '1' %}true{% else %}false{% endif %}{% elif not property %}true{% else %}false{% endif %},
+         nextCodeUrl: '{% url "property_next_code" %}'
+     })">
+    <div class="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 sm:p-8">
+
+        <!-- Cabeçalho -->
+        <div class="flex items-center justify-between pb-4 border-b border-slate-200 mb-5">
             <div>
                 <h2 class="text-lg font-bold text-slate-800">
                     {% if property %}Editar Ficha Técnica do Imóvel{% else %}Ficha Completa de Captação e Imóvel{% endif %}
                 </h2>
-                <p class="text-xs text-slate-500 mt-0.5">Preencha os dados completos da propriedade para o catálogo e cruzamento com leads.</p>
+                <p class="text-xs text-slate-500 mt-0.5">Preencha os dados por etapa para o catálogo, portal e cruzamento com leads.</p>
             </div>
-            <a href="{% if property %}{% url 'property_detail' property.id %}{% else %}{% url 'property_list' %}{% endif %}" 
+            <a href="{% if property %}{% url 'property_detail' property.id %}{% else %}{% url 'property_list' %}{% endif %}"
                class="text-xs font-semibold text-slate-500 hover:text-slate-800 bg-slate-100 hover:bg-slate-200 px-3 py-2 rounded-xl transition">
                 Voltar
             </a>
         </div>
 
-        <form method="POST" enctype="multipart/form-data" class="space-y-6">
+        <!-- Barra de Abas Navegáveis -->
+        <div role="tablist" aria-label="Etapas do cadastro de imóvel"
+             class="grid grid-cols-2 sm:grid-cols-5 gap-2 mb-6 bg-slate-50 p-2 rounded-xl border border-slate-200">
+            <template x-for="tab in tabs" :key="tab.id">
+                <button type="button"
+                        role="tab"
+                        :id="'tab-btn-' + tab.id"
+                        :aria-selected="(activeTab === tab.id).toString()"
+                        :aria-controls="'tab-panel-' + tab.id"
+                        @click="setTab(tab.id)"
+                        :class="[
+                            activeTab === tab.id
+                                ? 'bg-[#01125B] text-white shadow-xs font-bold border-[#01125B]'
+                                : (hasTabError(tab.id)
+                                    ? 'bg-red-50 text-red-700 border-red-400 hover:bg-red-100 font-semibold'
+                                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100 hover:text-slate-800 font-semibold')
+                        ]"
+                        class="relative px-3 py-2.5 rounded-lg border text-xs text-left transition flex items-center justify-between gap-1.5">
+                    <span class="truncate" x-text="tab.label"></span>
+                    <span x-show="hasTabError(tab.id)" x-cloak
+                          class="w-2 h-2 rounded-full bg-red-500 shrink-0"
+                          title="Esta aba possui campos com erro ou pendência"></span>
+                </button>
+            </template>
+        </div>
+
+        <form id="property-form" method="POST" enctype="multipart/form-data" novalidate @submit="handleSubmit($event)" class="space-y-6">
             {% csrf_token %}
+            <input type="hidden" name="active_tab" :value="activeTab">
+            <input type="hidden" name="auto_code" :value="autoCode ? '1' : '0'">
 
             {% if form_errors %}
             <div class="p-4 bg-red-50 border border-red-200 rounded-xl text-red-800 space-y-1.5" role="alert">
@@ -38,334 +75,540 @@
             </div>
             {% endif %}
 
-            <!-- Importador Assistido Multi-Portal -->
-            <div class="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3"
-                 x-data="{
-                     importUrl: '',
-                     loading: false,
-                     feedback: '',
-                     feedbackType: '',
-                     previewImage: '',
-                     async importFromPortal() {
-                         if (!this.importUrl.trim()) {
-                             this.feedbackType = 'error';
-                             this.feedback = 'Cole o link completo do anúncio (ex.: OLX, VivaReal, ZAP).';
-                             return;
-                         }
-                         this.loading = true;
-                         this.feedback = '';
-                         try {
-                             const resp = await fetch('{% url 'property_import_url' %}', {
-                                 method: 'POST',
-                                 headers: {
-                                     'Content-Type': 'application/json',
-                                     'X-CSRFToken': '{{ csrf_token }}'
-                                 },
-                                 body: JSON.stringify({ url: this.importUrl.trim() })
-                             });
-                             const payload = await resp.json();
-                             if (!resp.ok || !payload.success) {
+            <!-- Banner de Validação Client-Side -->
+            <div x-show="clientValidationMessage" x-cloak
+                 class="p-4 bg-red-50 border border-red-200 rounded-xl text-red-800 flex items-start gap-2.5 text-xs" role="alert">
+                <i data-lucide="alert-triangle" class="w-4 h-4 text-red-600 shrink-0 mt-0.5"></i>
+                <div>
+                    <p class="font-bold text-red-700">Campo obrigatório pendente</p>
+                    <p x-text="clientValidationMessage" class="mt-0.5"></p>
+                </div>
+            </div>
+
+            <!-- ABA 1: 1. Básico e Código -->
+            <section id="tab-panel-basic"
+                     data-tab-panel="basic"
+                     role="tabpanel"
+                     aria-labelledby="tab-btn-basic"
+                     x-show="activeTab === 'basic'"
+                     class="space-y-5">
+
+                <!-- Importador Assistido Multi-Portal (Discreto / Expansível) -->
+                <div class="bg-slate-50 border border-slate-200 rounded-xl overflow-hidden"
+                     x-data="{
+                         expanded: false,
+                         importUrl: '',
+                         loading: false,
+                         feedback: '',
+                         feedbackType: '',
+                         previewImage: '',
+                         async importFromPortal() {
+                             if (!this.importUrl.trim()) {
                                  this.feedbackType = 'error';
-                                 this.feedback = payload.error || 'Não foi possível importar este link automaticamente.';
+                                 this.feedback = 'Cole o link completo do anúncio (ex.: OLX, VivaReal, ZAP).';
                                  return;
                              }
-                             const d = payload.data || {};
-                             const setVal = (name, val) => {
-                                 if (val === null || val === undefined || val === '') return;
-                                 const el = document.querySelector(`[name='${name}']`);
-                                 if (el) el.value = val;
-                             };
-                             setVal('title', d.title);
-                             setVal('description', d.description);
-                             setVal('neighborhood', d.neighborhood);
-                             setVal('bedrooms', d.bedrooms);
-                             setVal('suites', d.suites);
-                             setVal('bathrooms', d.bathrooms);
-                             setVal('parking_spaces', d.parking_spaces);
-                             setVal('usable_area', d.area_m2);
-                             if (d.transaction_type) setVal('transaction_type', d.transaction_type);
-                             if (d.price_formatted) {
-                                 const priceField = d.transaction_type === 'rent' ? 'rental_price' : 'sale_price';
-                                 const el = document.querySelector(`[name='${priceField}']`);
-                                 if (el) {
-                                     el.value = typeof formatMoneyInputString === 'function'
-                                         ? formatMoneyInputString(d.price_formatted)
-                                         : d.price_formatted;
+                             this.loading = true;
+                             this.feedback = '';
+                             try {
+                                 const resp = await fetch('{% url "property_import_url" %}', {
+                                     method: 'POST',
+                                     headers: {
+                                         'Content-Type': 'application/json',
+                                         'X-CSRFToken': '{{ csrf_token }}'
+                                     },
+                                     body: JSON.stringify({ url: this.importUrl.trim() })
+                                 });
+                                 const payload = await resp.json();
+                                 if (!resp.ok || !payload.success) {
+                                     this.feedbackType = 'error';
+                                     this.feedback = payload.error || 'Não foi possível importar este link automaticamente.';
+                                     return;
                                  }
+                                 const d = payload.data || {};
+                                 const setVal = (name, val) => {
+                                     if (val === null || val === undefined || val === '') return;
+                                     const el = document.querySelector(`[name='${name}']`);
+                                     if (el) el.value = val;
+                                 };
+                                 setVal('title', d.title);
+                                 setVal('description', d.description);
+                                 setVal('neighborhood', d.neighborhood);
+                                 setVal('bedrooms', d.bedrooms);
+                                 setVal('suites', d.suites);
+                                 setVal('bathrooms', d.bathrooms);
+                                 setVal('parking_spaces', d.parking_spaces);
+                                 setVal('usable_area', d.area_m2);
+                                 if (d.transaction_type) setVal('transaction_type', d.transaction_type);
+                                 if (d.price_formatted) {
+                                     const priceField = d.transaction_type === 'rent' ? 'rental_price' : 'sale_price';
+                                     const el = document.querySelector(`[name='${priceField}']`);
+                                     if (el) {
+                                         el.value = typeof formatMoneyInputString === 'function'
+                                             ? formatMoneyInputString(d.price_formatted)
+                                             : d.price_formatted;
+                                     }
+                                 }
+                                 this.previewImage = d.image_url || '';
+                                 this.feedbackType = 'success';
+                                 this.feedback = payload.message || 'Dados preenchidos para revisão.';
+                             } catch (err) {
+                                 this.feedbackType = 'error';
+                                 this.feedback = 'Erro de conexão ao tentar importar o anúncio.';
+                             } finally {
+                                 this.loading = false;
                              }
-                             this.previewImage = d.image_url || '';
-                             this.feedbackType = 'success';
-                             this.feedback = payload.message || 'Dados preenchidos para revisão.';
-                         } catch (err) {
-                             this.feedbackType = 'error';
-                             this.feedback = 'Erro de conexão ao tentar importar o anúncio.';
-                         } finally {
-                             this.loading = false;
                          }
-                     }
-                 }">
-                <div class="flex items-center justify-between gap-2">
-                    <div>
-                        <h3 class="text-xs font-bold text-[#01125B] uppercase tracking-wider flex items-center gap-1.5">
+                     }">
+                    <button type="button"
+                            @click="expanded = !expanded"
+                            class="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-slate-100/70 transition">
+                        <span class="text-xs font-bold text-[#01125B] uppercase tracking-wider flex items-center gap-1.5">
                             <i data-lucide="link" class="w-3.5 h-3.5"></i>
                             <span>Importação Assistida de Anúncio</span>
-                        </h3>
-                        <p class="text-[11px] text-slate-500 mt-0.5">Cole o link de um anúncio para preencher os campos automaticamente e revisar antes de salvar.</p>
-                    </div>
-                </div>
-
-                <div class="flex flex-col sm:flex-row gap-2">
-                    <input type="url"
-                           x-model="importUrl"
-                           @keydown.enter.prevent="importFromPortal()"
-                           placeholder="Link do anúncio (OLX, VivaReal, ZAP, etc.)"
-                           class="flex-1 px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl outline-none focus:ring-2 focus:ring-[#01125B]">
-                    <button type="button"
-                            @click="importFromPortal()"
-                            :disabled="loading"
-                            class="px-4 py-2 text-xs font-bold text-white bg-[#01125B] hover:bg-primary-800 disabled:opacity-60 rounded-xl transition flex items-center justify-center gap-1.5 whitespace-nowrap">
-                        <i data-lucide="download-cloud" class="w-3.5 h-3.5" x-show="!loading"></i>
-                        <span x-text="loading ? 'Importando...' : 'Importar Link'"></span>
+                            <span class="text-[11px] font-medium normal-case text-slate-500 ml-1">(Opcional)</span>
+                        </span>
+                        <i data-lucide="chevron-down" class="w-4 h-4 text-slate-500 transition-transform" :class="expanded ? 'rotate-180' : ''"></i>
                     </button>
-                </div>
 
-                <template x-if="feedback">
-                    <div :class="feedbackType === 'success' ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-amber-50 text-amber-800 border-amber-200'"
-                         class="px-3 py-2 rounded-lg border text-xs font-medium"
-                         x-text="feedback"></div>
-                </template>
+                    <div x-show="expanded" x-cloak class="px-4 pb-4 pt-1 border-t border-slate-200 space-y-3">
+                        <p class="text-[11px] text-slate-500">Cole o link de um anúncio (OLX, VivaReal, ZAP, etc.) para preencher os campos automaticamente e revisar antes de salvar.</p>
+                        <div>
+                            <label for="property-import-url-input" class="block text-xs font-semibold text-slate-700 mb-1">Link do Anúncio (Opcional)</label>
+                            <div class="flex flex-col sm:flex-row gap-2">
+                                <input id="property-import-url-input"
+                                       type="url"
+                                       x-model="importUrl"
+                                       @keydown.enter.prevent="importFromPortal()"
+                                       placeholder="https://..."
+                                       class="flex-1 px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl outline-none focus:ring-2 focus:ring-[#01125B]">
+                                <button type="button"
+                                        @click="importFromPortal()"
+                                        :disabled="loading"
+                                        class="px-4 py-2 text-xs font-bold text-white bg-[#01125B] hover:bg-[#021a80] disabled:opacity-60 rounded-xl transition flex items-center justify-center gap-1.5 whitespace-nowrap">
+                                    <i data-lucide="download-cloud" class="w-3.5 h-3.5" x-show="!loading"></i>
+                                    <span x-text="loading ? 'Importando...' : 'Importar Link'"></span>
+                                </button>
+                            </div>
+                        </div>
 
-                <template x-if="previewImage">
-                    <div class="flex items-center gap-3 pt-1">
-                        <img :src="previewImage" alt="Pré-visualização do anúncio" class="w-16 h-12 object-cover rounded-lg border border-slate-200 bg-white">
-                        <span class="text-[11px] text-slate-500">Imagem de capa detectada no anúncio (faça o upload das fotos definitivas na seção 6 se desejar).</span>
-                    </div>
-                </template>
-            </div>
+                        <template x-if="feedback">
+                            <div :class="feedbackType === 'success' ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-amber-50 text-amber-800 border-amber-200'"
+                                 class="px-3 py-2 rounded-lg border text-xs font-medium"
+                                 x-text="feedback"></div>
+                        </template>
 
-            <!-- Seção 1: Identificação Básica -->
-            <div>
-                <h3 class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">1. Identificação & Tipo</h3>
-                <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Código de Referência *</label>
-                        <input type="text" name="code" value="{% if form_values %}{{ form_values.code }}{% else %}{{ property.code|default:'' }}{% endif %}" required placeholder="Ex: AP0105"
-                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-emerald-500">
-                    </div>
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Tipo de Imóvel *</label>
-                        <select name="property_type" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none">
-                            {% for code, label in property_type_choices %}
-                            <option value="{{ code }}" {% if form_values %}{% if form_values.property_type == code %}selected{% endif %}{% elif property %}{% if property.property_type == code %}selected{% endif %}{% elif code == 'apartment' %}selected{% endif %}>{{ label }}</option>
-                            {% endfor %}
-                        </select>
-                    </div>
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Finalidade *</label>
-                        <select name="transaction_type" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none">
-                            {% for code, label in transaction_type_choices %}
-                            <option value="{{ code }}" {% if form_values %}{% if form_values.transaction_type == code %}selected{% endif %}{% elif property %}{% if property.transaction_type == code %}selected{% endif %}{% elif code == 'sale' %}selected{% endif %}>{{ label }}</option>
-                            {% endfor %}
-                        </select>
+                        <template x-if="previewImage">
+                            <div class="flex items-center gap-3 pt-1">
+                                <img :src="previewImage" alt="Pré-visualização do anúncio" class="w-16 h-12 object-cover rounded-lg border border-slate-200 bg-white">
+                                <span class="text-[11px] text-slate-500">Imagem de capa detectada no anúncio (faça o upload das fotos definitivas na aba 5 se desejar).</span>
+                            </div>
+                        </template>
                     </div>
                 </div>
 
-                <div class="mt-4">
-                    <label class="block text-xs font-semibold text-slate-700 mb-1">Título do Anúncio *</label>
-                    <input type="text" name="title" value="{% if form_values %}{{ form_values.title }}{% else %}{{ property.title|default:'' }}{% endif %}" required placeholder="Ex: Apartamento 3 quartos com varanda gourmet no Renascença II"
-                           class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-emerald-500">
-                </div>
+                <div>
+                    <h3 class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">Identificação &amp; Código</h3>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                        <div>
+                            <label for="id_property_type" class="block text-xs font-semibold text-slate-700 mb-1">Tipo de Imóvel *</label>
+                            <select id="id_property_type" name="property_type" required
+                                    @change="onPropertyTypeChange($event.target.value)"
+                                    class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B] bg-white">
+                                {% for code, label in property_type_choices %}
+                                <option value="{{ code }}" {% if form_values %}{% if form_values.property_type == code %}selected{% endif %}{% elif property %}{% if property.property_type == code %}selected{% endif %}{% elif code == 'apartment' %}selected{% endif %}>{{ label }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
 
-                <div class="mt-4">
-                    <label class="block text-xs font-semibold text-slate-700 mb-1">Descrição Comercial</label>
-                    <textarea name="description" rows="3" placeholder="Detalhes, diferenciais e diferenciais da localização..."
-                              class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-emerald-500">{% if form_values %}{{ form_values.description }}{% else %}{{ property.description|default:'' }}{% endif %}</textarea>
-                </div>
-            </div>
+                        <div>
+                            <label for="id_code_prefix" class="block text-xs font-semibold text-slate-700 mb-1">Prefixo (Opcional)</label>
+                            <select id="id_code_prefix" name="code_prefix"
+                                    @change="onPrefixChange($event.target.value)"
+                                    class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B] bg-white">
+                                {% for prefix_code, prefix_label in code_prefix_choices %}
+                                <option value="{{ prefix_code }}" {% if form_values %}{% if form_values.code_prefix == prefix_code %}selected{% endif %}{% elif selected_prefix == prefix_code %}selected{% elif not property and prefix_code == 'AP' %}selected{% endif %}>{{ prefix_label }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
 
-            <!-- Seção 2: Valores Financeiros -->
-            <div class="pt-4 border-t border-slate-200">
-                <h3 class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">2. Valores Financeiros</h3>
-                <div class="grid grid-cols-2 sm:grid-cols-4 gap-4">
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Valor Venda (R$)</label>
-                        <input type="text" inputmode="decimal" data-money-input name="sale_price" value="{% if form_values %}{{ form_values.sale_price }}{% else %}{{ property.sale_price|brl_input }}{% endif %}" placeholder="0"
-                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none tabular-nums">
+                        <div>
+                            <label for="id_code" class="block text-xs font-semibold text-slate-700 mb-1">Código de Referência *</label>
+                            <input id="id_code" type="text" name="code"
+                                   value="{% if form_values %}{{ form_values.code }}{% else %}{{ property.code|default:suggested_code|default:'' }}{% endif %}"
+                                   required
+                                   @input="autoCode = false"
+                                   placeholder="Ex: AP0001"
+                                   class="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
+                        </div>
+
+                        <div>
+                            <label for="id_transaction_type" class="block text-xs font-semibold text-slate-700 mb-1">Finalidade *</label>
+                            <select id="id_transaction_type" name="transaction_type" required
+                                    class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B] bg-white">
+                                {% for code, label in transaction_type_choices %}
+                                <option value="{{ code }}" {% if form_values %}{% if form_values.transaction_type == code %}selected{% endif %}{% elif property %}{% if property.transaction_type == code %}selected{% endif %}{% elif code == 'sale' %}selected{% endif %}>{{ label }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
                     </div>
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Valor Locação (R$)</label>
-                        <input type="text" inputmode="decimal" data-money-input name="rental_price" value="{% if form_values %}{{ form_values.rental_price }}{% else %}{{ property.rental_price|brl_input }}{% endif %}" placeholder="0"
-                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none tabular-nums">
+
+                    <div class="mt-4">
+                        <label for="id_title" class="block text-xs font-semibold text-slate-700 mb-1">Título do Anúncio *</label>
+                        <input id="id_title" type="text" name="title"
+                               value="{% if form_values %}{{ form_values.title }}{% else %}{{ property.title|default:'' }}{% endif %}"
+                               required
+                               placeholder="Ex: Apartamento 3 quartos com varanda gourmet no Renascença II"
+                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
                     </div>
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Condomínio (R$)</label>
-                        <input type="text" inputmode="decimal" data-money-input name="condo_fee" value="{% if form_values %}{{ form_values.condo_fee }}{% else %}{{ property.condo_fee|brl_input }}{% endif %}" placeholder="0"
-                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none tabular-nums">
-                    </div>
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">IPTU (R$)</label>
-                        <input type="text" inputmode="decimal" data-money-input name="iptu" value="{% if form_values %}{{ form_values.iptu }}{% else %}{{ property.iptu|brl_input }}{% endif %}" placeholder="0"
-                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none tabular-nums">
+
+                    <div class="mt-4">
+                        <label for="id_description" class="block text-xs font-semibold text-slate-700 mb-1">Descrição Comercial (Opcional)</label>
+                        <textarea id="id_description" name="description" rows="3" placeholder="Detalhes, acabamentos e diferenciais da localização..."
+                                  class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">{% if form_values %}{{ form_values.description }}{% else %}{{ property.description|default:'' }}{% endif %}</textarea>
                     </div>
                 </div>
-            </div>
+            </section>
 
-            <!-- Seção 3: Localização -->
-            <div class="pt-4 border-t border-slate-200">
-                <h3 class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">3. Localização & Endereço</h3>
-                <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <!-- ABA 2: 2. Localização -->
+            <section id="tab-panel-location"
+                     data-tab-panel="location"
+                     role="tabpanel"
+                     aria-labelledby="tab-btn-location"
+                     x-show="activeTab === 'location'"
+                     x-cloak
+                     class="space-y-4">
+
+                <h3 class="text-xs font-bold text-slate-400 uppercase tracking-wider">Localização &amp; Endereço</h3>
+
+                <!-- CEP + ViaCEP -->
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 items-start">
+                    <div>
+                        <label for="property-cep-input" class="block text-xs font-semibold text-slate-700 mb-1">CEP (Opcional)</label>
+                        <div class="flex gap-2">
+                            <input type="text"
+                                   id="property-cep-input"
+                                   name="cep"
+                                   maxlength="9"
+                                   inputmode="numeric"
+                                   value="{% if form_values %}{{ form_values.cep }}{% elif property %}{{ property.cep|default:property.zip_code|default:'' }}{% endif %}"
+                                   @input="onCepInput($event)"
+                                   placeholder="00000-000"
+                                   class="flex-1 min-w-0 px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
+                            <button type="button"
+                                    @click="lookupCep(true)"
+                                    :disabled="cepLoading"
+                                    class="px-3 py-2 text-xs font-bold text-white bg-[#01125B] hover:bg-[#021a80] disabled:opacity-60 rounded-lg transition whitespace-nowrap">
+                                <span x-text="cepLoading ? 'Buscando...' : 'Buscar CEP'"></span>
+                            </button>
+                        </div>
+                        <p x-show="cepFeedback" x-cloak
+                           :class="cepFeedbackType === 'success' ? 'text-emerald-700' : (cepFeedbackType === 'error' ? 'text-red-600' : 'text-slate-500')"
+                           class="text-[11px] font-medium mt-1"
+                           x-text="cepFeedback"></p>
+                    </div>
+
                     <div class="sm:col-span-2">
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Nome do Edifício / Condomínio</label>
-                        <input type="text" name="building_name" value="{% if form_values %}{{ form_values.building_name }}{% else %}{{ property.building_name|default:'' }}{% endif %}" placeholder="Ex: Edifício Grand Park"
-                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none">
-                    </div>
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Bairro *</label>
-                        <input type="text" name="neighborhood" value="{% if form_values %}{{ form_values.neighborhood }}{% else %}{{ property.neighborhood|default:'' }}{% endif %}" required placeholder="Ex: Renascença"
-                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none">
+                        <label for="id_building_name" class="block text-xs font-semibold text-slate-700 mb-1">Nome do Edifício / Condomínio (Opcional)</label>
+                        <input id="id_building_name" type="text" name="building_name"
+                               value="{% if form_values %}{{ form_values.building_name }}{% else %}{{ property.building_name|default:'' }}{% endif %}"
+                               placeholder="Ex: Edifício Grand Park"
+                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
                     </div>
                 </div>
 
-                <div class="grid grid-cols-1 sm:grid-cols-4 gap-4 mt-3">
+                <div class="grid grid-cols-1 sm:grid-cols-4 gap-4">
                     <div class="sm:col-span-2">
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Rua / Logradouro</label>
-                        <input type="text" name="street" value="{% if form_values %}{{ form_values.street }}{% else %}{{ property.street|default:'' }}{% endif %}" placeholder="Rua dos Colibris"
-                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none">
+                        <label for="id_street" class="block text-xs font-semibold text-slate-700 mb-1">Rua / Logradouro (Opcional)</label>
+                        <input id="id_street" type="text" name="street"
+                               value="{% if form_values %}{{ form_values.street }}{% else %}{{ property.street|default:'' }}{% endif %}"
+                               placeholder="Rua dos Colibris"
+                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
                     </div>
                     <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Número</label>
-                        <input type="text" name="number" value="{% if form_values %}{{ form_values.number }}{% else %}{{ property.number|default:'' }}{% endif %}" placeholder="123"
-                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none">
+                        <label for="id_number" class="block text-xs font-semibold text-slate-700 mb-1">Número (Opcional)</label>
+                        <input id="id_number" type="text" name="number"
+                               value="{% if form_values %}{{ form_values.number }}{% else %}{{ property.number|default:'' }}{% endif %}"
+                               placeholder="123"
+                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
                     </div>
                     <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Cidade / UF</label>
-                        <input type="text" name="city" value="{% if form_values %}{{ form_values.city }}{% else %}{{ property.city|default:'São Luís' }}{% endif %}" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none">
-                    </div>
-                </div>
-            </div>
-
-            <!-- Seção 4: Características e Diferenciais -->
-            <div class="pt-4 border-t border-slate-200">
-                <h3 class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">4. Características Físicas</h3>
-                <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Área Privativa (m²)</label>
-                        <input type="number" step="0.01" name="usable_area" value="{% if form_values %}{{ form_values.usable_area }}{% elif property %}{{ property.usable_area|unlocalize }}{% else %}0.00{% endif %}" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none">
-                    </div>
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Quartos</label>
-                        <input type="number" name="bedrooms" value="{% if form_values %}{{ form_values.bedrooms }}{% elif property %}{{ property.bedrooms }}{% else %}3{% endif %}" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none">
-                    </div>
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Suítes</label>
-                        <input type="number" name="suites" value="{% if form_values %}{{ form_values.suites }}{% elif property %}{{ property.suites }}{% else %}1{% endif %}" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none">
-                    </div>
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Banheiros</label>
-                        <input type="number" name="bathrooms" value="{% if form_values %}{{ form_values.bathrooms }}{% elif property %}{{ property.bathrooms }}{% else %}2{% endif %}" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none">
-                    </div>
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Vagas</label>
-                        <input type="number" name="parking_spaces" value="{% if form_values %}{{ form_values.parking_spaces }}{% elif property %}{{ property.parking_spaces }}{% else %}2{% endif %}" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none">
+                        <label for="id_complement" class="block text-xs font-semibold text-slate-700 mb-1">Complemento / Bloco / Apt (Opcional)</label>
+                        <input id="id_complement" type="text" name="complement"
+                               value="{% if form_values %}{{ form_values.complement }}{% else %}{{ property.complement|default:'' }}{% endif %}"
+                               placeholder="Bloco B, Apt 402"
+                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
                     </div>
                 </div>
 
-                <div class="mt-4">
-                    <label class="block text-xs font-semibold text-slate-700 mb-2">Diferenciais e Comodidades</label>
-                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                        <label class="flex items-center gap-2 p-2 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer">
-                            <input type="checkbox" name="morning_sun" {% if form_values %}{% if form_values.morning_sun %}checked{% endif %}{% elif property.morning_sun %}checked{% endif %} class="rounded text-emerald-600">
-                            <span>Sol da Manhã (Nascente)</span>
-                        </label>
-                        <label class="flex items-center gap-2 p-2 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer">
-                            <input type="checkbox" name="gourmet_balcony" {% if form_values %}{% if form_values.gourmet_balcony %}checked{% endif %}{% elif property.gourmet_balcony %}checked{% endif %} class="rounded text-emerald-600">
-                            <span>Varanda Gourmet</span>
-                        </label>
-                        <label class="flex items-center gap-2 p-2 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer">
-                            <input type="checkbox" name="pets_allowed" {% if form_values %}{% if form_values.pets_allowed %}checked{% endif %}{% elif property.pets_allowed %}checked{% endif %} class="rounded text-emerald-600">
-                            <span>Aceita Pets</span>
-                        </label>
-                        <label class="flex items-center gap-2 p-2 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer">
-                            <input type="checkbox" name="pool" {% if form_values %}{% if form_values.pool %}checked{% endif %}{% elif property.pool %}checked{% endif %} class="rounded text-emerald-600">
-                            <span>Piscina</span>
-                        </label>
-                        <label class="flex items-center gap-2 p-2 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer">
-                            <input type="checkbox" name="gym" {% if form_values %}{% if form_values.gym %}checked{% endif %}{% elif property.gym %}checked{% endif %} class="rounded text-emerald-600">
-                            <span>Academia</span>
-                        </label>
-                        <label class="flex items-center gap-2 p-2 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer">
-                            <input type="checkbox" name="elevator" {% if form_values %}{% if form_values.elevator %}checked{% endif %}{% elif property.elevator %}checked{% endif %} class="rounded text-emerald-600">
-                            <span>Elevador</span>
-                        </label>
-                        <label class="flex items-center gap-2 p-2 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer">
-                            <input type="checkbox" name="furnished" {% if form_values %}{% if form_values.furnished %}checked{% endif %}{% elif property.furnished %}checked{% endif %} class="rounded text-emerald-600">
-                            <span>Mobiliado</span>
-                        </label>
+                <div class="grid grid-cols-1 sm:grid-cols-4 gap-4">
+                    <div class="sm:col-span-2">
+                        <label for="id_neighborhood" class="block text-xs font-semibold text-slate-700 mb-1">Bairro *</label>
+                        <input id="id_neighborhood" type="text" name="neighborhood"
+                               value="{% if form_values %}{{ form_values.neighborhood }}{% else %}{{ property.neighborhood|default:'' }}{% endif %}"
+                               required
+                               placeholder="Ex: Renascença"
+                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
+                    </div>
+                    <div>
+                        <label for="id_city" class="block text-xs font-semibold text-slate-700 mb-1">Cidade (Opcional)</label>
+                        <input id="id_city" type="text" name="city"
+                               value="{% if form_values %}{{ form_values.city }}{% elif property %}{{ property.city|default:'' }}{% else %}São Luís{% endif %}"
+                               placeholder="São Luís"
+                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
+                    </div>
+                    <div>
+                        <label for="id_state" class="block text-xs font-semibold text-slate-700 mb-1">UF (Opcional)</label>
+                        <input id="id_state" type="text" name="state" maxlength="2"
+                               value="{% if form_values %}{{ form_values.state }}{% elif property %}{{ property.state|default:'' }}{% else %}MA{% endif %}"
+                               placeholder="MA"
+                               class="w-full px-3 py-2 text-sm uppercase border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
                     </div>
                 </div>
-            </div>
+            </section>
 
-            <!-- Seção 5: Captação & Chaves -->
-            <div class="pt-4 border-t border-slate-200">
-                <h3 class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">5. Captação & Chaves</h3>
-                <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Localização das Chaves</label>
-                        <input type="text" name="key_location" value="{% if form_values %}{{ form_values.key_location }}{% else %}{{ property.key_location|default:'Portaria' }}{% endif %}" placeholder="Ex: Portaria / Imobiliária Gaveta 2"
-                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none">
+            <!-- ABA 3: 3. Características e Diferenciais -->
+            <section id="tab-panel-features"
+                     data-tab-panel="features"
+                     role="tabpanel"
+                     aria-labelledby="tab-btn-features"
+                     x-show="activeTab === 'features'"
+                     x-cloak
+                     class="space-y-5">
+
+                <div>
+                    <h3 class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">Características Físicas</h3>
+                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                        <div>
+                            <label for="id_usable_area" class="block text-xs font-semibold text-slate-700 mb-1">Área Privativa (m²) (Opcional)</label>
+                            <input id="id_usable_area" type="number" step="0.01" min="0" name="usable_area"
+                                   value="{% if form_values %}{{ form_values.usable_area }}{% elif property %}{{ property.usable_area|unlocalize }}{% else %}0.00{% endif %}"
+                                   class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
+                        </div>
+                        <div>
+                            <label for="id_total_area" class="block text-xs font-semibold text-slate-700 mb-1">Área Total (m²) (Opcional)</label>
+                            <input id="id_total_area" type="number" step="0.01" min="0" name="total_area"
+                                   value="{% if form_values %}{{ form_values.total_area }}{% elif property %}{{ property.total_area|unlocalize }}{% else %}0.00{% endif %}"
+                                   class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
+                        </div>
+                        <div>
+                            <label for="id_bedrooms" class="block text-xs font-semibold text-slate-700 mb-1">Quartos (Opcional)</label>
+                            <input id="id_bedrooms" type="number" min="0" name="bedrooms"
+                                   value="{% if form_values %}{{ form_values.bedrooms }}{% elif property %}{{ property.bedrooms }}{% else %}3{% endif %}"
+                                   class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
+                        </div>
+                        <div>
+                            <label for="id_suites" class="block text-xs font-semibold text-slate-700 mb-1">Suítes (Opcional)</label>
+                            <input id="id_suites" type="number" min="0" name="suites"
+                                   value="{% if form_values %}{{ form_values.suites }}{% elif property %}{{ property.suites }}{% else %}1{% endif %}"
+                                   class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
+                        </div>
+                        <div>
+                            <label for="id_bathrooms" class="block text-xs font-semibold text-slate-700 mb-1">Banheiros (Opcional)</label>
+                            <input id="id_bathrooms" type="number" min="0" name="bathrooms"
+                                   value="{% if form_values %}{{ form_values.bathrooms }}{% elif property %}{{ property.bathrooms }}{% else %}2{% endif %}"
+                                   class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
+                        </div>
+                        <div>
+                            <label for="id_parking_spaces" class="block text-xs font-semibold text-slate-700 mb-1">Vagas de Garagem (Opcional)</label>
+                            <input id="id_parking_spaces" type="number" min="0" name="parking_spaces"
+                                   value="{% if form_values %}{{ form_values.parking_spaces }}{% elif property %}{{ property.parking_spaces }}{% else %}2{% endif %}"
+                                   class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
+                        </div>
+                        <div class="col-span-2">
+                            <label for="id_floor" class="block text-xs font-semibold text-slate-700 mb-1">Andar / Posição (Opcional)</label>
+                            <input id="id_floor" type="text" name="floor"
+                                   value="{% if form_values %}{{ form_values.floor }}{% else %}{{ property.floor|default:'' }}{% endif %}"
+                                   placeholder="Ex: 8º andar / Frente"
+                                   class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
+                        </div>
                     </div>
+                </div>
+
+                <!-- Diferenciais -->
+                <div class="pt-4 border-t border-slate-200 space-y-4">
                     <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Comissão Acordada (%)</label>
-                        <input type="number" step="0.01" name="agreed_commission_rate" value="{% if form_values %}{{ form_values.agreed_commission_rate }}{% elif property %}{{ property.agreed_commission_rate|unlocalize }}{% else %}5.00{% endif %}"
-                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none">
-                    </div>
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Status</label>
-                        <select name="status" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none">
-                            {% for code, label in status_choices %}
-                            <option value="{{ code }}" {% if form_values %}{% if form_values.status == code %}selected{% endif %}{% elif property %}{% if property.status == code %}selected{% endif %}{% elif code == 'available' %}selected{% endif %}>{{ label }}</option>
+                        <span class="block text-xs font-bold text-slate-700 mb-2">Diferenciais (Opcional)</span>
+
+                        <!-- Subgrupo Vista do Sol -->
+                        <div class="mb-3 p-3 bg-slate-50 rounded-xl border border-slate-200">
+                            <span class="block text-xs font-semibold text-slate-700 mb-2">Vista do Sol (Opcional)</span>
+                            <div class="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+                                <label class="flex items-center gap-2 p-2 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer">
+                                    <input type="radio" name="sun_position" value=""
+                                           {% if form_values %}{% if not form_values.sun_position %}checked{% endif %}{% elif property %}{% if not property.sun_position and not property.morning_sun %}checked{% endif %}{% else %}checked{% endif %}
+                                           class="text-[#01125B] focus:ring-[#01125B]">
+                                    <span class="text-slate-500">Não informado</span>
+                                </label>
+                                {% for code, label in sun_position_choices %}
+                                <label class="flex items-center gap-2 p-2 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer">
+                                    <input type="radio" name="sun_position" value="{{ code }}"
+                                           {% if form_values %}{% if form_values.sun_position == code %}checked{% endif %}{% elif property %}{% if property.sun_position == code or not property.sun_position and property.morning_sun and code == 'morning_sun' %}checked{% endif %}{% endif %}
+                                           class="text-[#01125B] focus:ring-[#01125B]">
+                                    <span>{{ label }}</span>
+                                </label>
+                                {% endfor %}
+                            </div>
+                        </div>
+
+                        <!-- Subgrupo Checkboxes de Diferenciais -->
+                        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5 text-xs">
+                            {% for code, label in differential_choices %}
+                            <label class="flex items-center gap-2 p-2.5 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer">
+                                <input type="checkbox" name="extra_features" value="{{ code }}"
+                                       {% if selected_extra_features %}{% if code in selected_extra_features %}checked{% endif %}{% elif form_values and code in form_values.extra_features %}checked{% elif property and code in property.extra_features %}checked{% endif %}
+                                       class="rounded text-[#01125B] focus:ring-[#01125B]">
+                                <span>{{ label }}</span>
+                            </label>
                             {% endfor %}
-                        </select>
+                        </div>
                     </div>
                 </div>
 
-                <div class="mt-4">
-                    <label class="block text-xs font-semibold text-slate-700 mb-1">Proprietário do Imóvel</label>
-                    <select name="owner" data-sort="alpha" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-emerald-500">
-                        <option value="">— Sem proprietário vinculado —</option>
-                        {% for owner_person in owners %}
-                            <option value="{{ owner_person.id }}" {% if form_values %}{% if form_values.owner_id == owner_person.id %}selected{% endif %}{% elif property.owner_id == owner_person.id %}selected{% endif %}>
-                                {{ owner_person.name }} ({{ owner_person.get_client_type_display }})
-                            </option>
+                <!-- Características Externas -->
+                <div class="pt-4 border-t border-slate-200">
+                    <span class="block text-xs font-bold text-slate-700 mb-2">Características Externas (Opcional)</span>
+                    <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5 text-xs">
+                        {% for code, label in external_feature_choices %}
+                        <label class="flex items-center gap-2 p-2.5 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer">
+                            <input type="checkbox" name="external_features" value="{{ code }}"
+                                   {% if selected_external_features %}{% if code in selected_external_features %}checked{% endif %}{% elif form_values and code in form_values.external_features %}checked{% elif property and code in property.external_features %}checked{% endif %}
+                                   class="rounded text-[#01125B] focus:ring-[#01125B]">
+                            <span>{{ label }}</span>
+                        </label>
                         {% endfor %}
-                    </select>
-                    <p class="text-[11px] text-slate-400 mt-1">Vincule o contato que detém a posse ou propriedade deste imóvel.</p>
-                </div>
-
-                <div class="mt-4 flex flex-col sm:flex-row gap-4">
-                    <label class="flex items-center gap-2 text-xs font-medium cursor-pointer">
-                        <input type="checkbox" name="is_exclusive" {% if form_values %}{% if form_values.is_exclusive %}checked{% endif %}{% elif property.is_exclusive %}checked{% endif %} class="rounded text-emerald-600">
-                        <span>Contrato de Exclusividade</span>
-                    </label>
-                    <label class="flex items-center gap-2 text-xs font-medium cursor-pointer">
-                        <input type="checkbox" name="share_owner_contact" {% if form_values %}{% if form_values.share_owner_contact %}checked{% endif %}{% elif property.share_owner_contact %}checked{% endif %} class="rounded text-emerald-600">
-                        <span>Liberar Contato do Proprietário para toda a Equipe</span>
-                    </label>
-                </div>
-            </div>
-
-            <!-- Seção 6: Fotos do Imóvel -->
-            <div class="pt-4 border-t border-slate-200">
-                <div class="flex items-center justify-between mb-3">
-                    <div>
-                        <h3 class="text-xs font-bold text-slate-400 uppercase tracking-wider">6. Fotos do Imóvel</h3>
-                        <p class="text-xs text-slate-500 mt-0.5">Faça upload de fotos para divulgação comercial e apresentação aos clientes.</p>
                     </div>
+                </div>
+            </section>
+
+            <!-- ABA 4: 4. Valores e Comercial -->
+            <section id="tab-panel-commercial"
+                     data-tab-panel="commercial"
+                     role="tabpanel"
+                     aria-labelledby="tab-btn-commercial"
+                     x-show="activeTab === 'commercial'"
+                     x-cloak
+                     class="space-y-5">
+
+                <div>
+                    <h3 class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">Valores Financeiros</h3>
+                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                        <div>
+                            <label for="id_sale_price" class="block text-xs font-semibold text-slate-700 mb-1">Valor de Venda (R$) (Opcional)</label>
+                            <input id="id_sale_price" type="text" inputmode="decimal" data-money-input name="sale_price"
+                                   value="{% if form_values %}{{ form_values.sale_price }}{% else %}{{ property.sale_price|brl_input }}{% endif %}"
+                                   placeholder="0"
+                                   class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B] tabular-nums">
+                        </div>
+                        <div>
+                            <label for="id_rental_price" class="block text-xs font-semibold text-slate-700 mb-1">Valor de Locação (R$) (Opcional)</label>
+                            <input id="id_rental_price" type="text" inputmode="decimal" data-money-input name="rental_price"
+                                   value="{% if form_values %}{{ form_values.rental_price }}{% else %}{{ property.rental_price|brl_input }}{% endif %}"
+                                   placeholder="0"
+                                   class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B] tabular-nums">
+                        </div>
+                        <div>
+                            <label for="id_condo_fee" class="block text-xs font-semibold text-slate-700 mb-1">Condomínio (R$) (Opcional)</label>
+                            <input id="id_condo_fee" type="text" inputmode="decimal" data-money-input name="condo_fee"
+                                   value="{% if form_values %}{{ form_values.condo_fee }}{% else %}{{ property.condo_fee|brl_input }}{% endif %}"
+                                   placeholder="0"
+                                   class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B] tabular-nums">
+                        </div>
+                        <div>
+                            <label for="id_iptu" class="block text-xs font-semibold text-slate-700 mb-1">IPTU (R$) (Opcional)</label>
+                            <input id="id_iptu" type="text" inputmode="decimal" data-money-input name="iptu"
+                                   value="{% if form_values %}{{ form_values.iptu }}{% else %}{{ property.iptu|brl_input }}{% endif %}"
+                                   placeholder="0"
+                                   class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B] tabular-nums">
+                        </div>
+                    </div>
+                </div>
+
+                <div class="pt-4 border-t border-slate-200">
+                    <h3 class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">Comercial &amp; Captação</h3>
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                        <div>
+                            <label for="id_key_location" class="block text-xs font-semibold text-slate-700 mb-1">Localização das Chaves (Opcional)</label>
+                            <input id="id_key_location" type="text" name="key_location"
+                                   value="{% if form_values %}{{ form_values.key_location }}{% elif property %}{{ property.key_location|default:'' }}{% else %}Portaria{% endif %}"
+                                   placeholder="Ex: Portaria / Imobiliária Gaveta 2"
+                                   class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
+                        </div>
+                        <div>
+                            <label for="id_agreed_commission_rate" class="block text-xs font-semibold text-slate-700 mb-1">Comissão Acordada (%) (Opcional)</label>
+                            <input id="id_agreed_commission_rate" type="number" step="0.01" min="0" name="agreed_commission_rate"
+                                   value="{% if form_values %}{{ form_values.agreed_commission_rate }}{% elif property %}{{ property.agreed_commission_rate|unlocalize }}{% else %}5.00{% endif %}"
+                                   class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
+                        </div>
+                        <div>
+                            <label for="id_status" class="block text-xs font-semibold text-slate-700 mb-1">Status (Opcional)</label>
+                            <select id="id_status" name="status" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B] bg-white">
+                                {% for code, label in status_choices %}
+                                <option value="{{ code }}" {% if form_values %}{% if form_values.status == code %}selected{% endif %}{% elif property %}{% if property.status == code %}selected{% endif %}{% elif code == 'available' %}selected{% endif %}>{{ label }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="mt-4">
+                        <label for="id_owner" class="block text-xs font-semibold text-slate-700 mb-1">Proprietário do Imóvel (Opcional)</label>
+                        <select id="id_owner" name="owner" data-sort="alpha"
+                                class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B] bg-white">
+                            <option value="">— Sem proprietário vinculado —</option>
+                            {% for owner_person in owners %}
+                            <option value="{{ owner_person.id }}" {% if form_values %}{% if form_values.owner_id == owner_person.id or form_values.owner_id == owner_person.id|stringformat:'s' %}selected{% endif %}{% elif property and property.owner_id == owner_person.id %}selected{% endif %}>
+                                {{ owner_person.name }}
+                            </option>
+                            {% endfor %}
+                        </select>
+                        <p class="text-[11px] text-slate-400 mt-1">Vincule o contato que detém a posse ou propriedade deste imóvel.</p>
+                    </div>
+
+                    <div class="mt-4 space-y-2.5">
+                        <label class="flex items-center gap-2 text-xs font-medium cursor-pointer">
+                            <input type="checkbox" name="is_exclusive"
+                                   {% if form_values %}{% if form_values.is_exclusive %}checked{% endif %}{% elif property.is_exclusive %}checked{% endif %}
+                                   class="rounded text-[#01125B] focus:ring-[#01125B]">
+                            <span>Contrato de Exclusividade (Opcional)</span>
+                        </label>
+
+                        <div>
+                            <label class="flex items-center gap-2 text-xs font-medium cursor-pointer">
+                                <input type="checkbox" name="share_with_team"
+                                       {% if form_values %}{% if form_values.share_with_team %}checked{% endif %}{% elif property.share_with_team %}checked{% endif %}
+                                       class="rounded text-[#01125B] focus:ring-[#01125B]">
+                                <span>Compartilhar com a equipe (Opcional)</span>
+                            </label>
+                            <p class="text-[11px] text-slate-400 pl-6 mt-0.5">Libera visualização somente leitura deste imóvel para colegas da mesma equipe (sem exibir comissão acordada).</p>
+                        </div>
+
+                        <label class="flex items-center gap-2 text-xs font-medium cursor-pointer">
+                            <input type="checkbox" name="share_owner_contact"
+                                   {% if form_values %}{% if form_values.share_owner_contact %}checked{% endif %}{% elif property.share_owner_contact %}checked{% endif %}
+                                   class="rounded text-[#01125B] focus:ring-[#01125B]">
+                            <span>Liberar Contato do Proprietário para toda a Equipe (Opcional)</span>
+                        </label>
+                    </div>
+                </div>
+            </section>
+
+            <!-- ABA 5: 5. Fotos e Observações -->
+            <section id="tab-panel-media"
+                     data-tab-panel="media"
+                     role="tabpanel"
+                     aria-labelledby="tab-btn-media"
+                     x-show="activeTab === 'media'"
+                     x-cloak
+                     class="space-y-5">
+
+                <div>
+                    <h3 class="text-xs font-bold text-slate-400 uppercase tracking-wider">Fotos do Imóvel</h3>
+                    <p class="text-xs text-slate-500 mt-0.5">Faça upload de fotos em formato paisagem (16:9). Você pode recortar e ajustar o enquadramento antes de salvar.</p>
                 </div>
 
                 {% if property and property.images.exists %}
-                <div class="mb-5">
-                    <label class="block text-xs font-semibold text-slate-700 mb-2">Fotos Cadastradas ({{ property.images.count }})</label>
+                <div class="pb-4 border-b border-slate-200">
+                    <label class="block text-xs font-semibold text-slate-700 mb-2">Fotos Cadastradas ({{ property.images.count }}) (Opcional)</label>
                     <p class="text-[11px] text-slate-400 mb-3">Selecione qual imagem será a Foto de Capa principal ou marque as fotos que deseja excluir ao salvar.</p>
                     <div class="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-3">
                         {% for img in property.images.all %}
@@ -396,7 +639,7 @@
 
                 <div>
                     <label class="block text-xs font-semibold text-slate-700 mb-1">
-                        {% if property and property.images.exists %}Adicionar Novas Fotos{% else %}Upload de Fotos{% endif %}
+                        {% if property and property.images.exists %}Adicionar Novas Fotos (Opcional){% else %}Upload de Fotos (Opcional){% endif %}
                     </label>
                     <input id="property-images-input" type="file" name="images" multiple accept="image/*" class="sr-only"
                            style="position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;">
@@ -408,92 +651,352 @@
                         </label>
                         <span id="property-images-status" class="text-xs font-medium text-slate-500 tabular-nums">Nenhuma imagem selecionada</span>
                     </div>
-                    <div id="property-images-preview" class="hidden grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-3 mt-3"></div>
-                    <p class="text-[11px] text-slate-400 mt-1.5">Você pode selecionar múltiplas imagens simultaneamente (JPG, PNG, WEBP). Se nenhuma capa estiver definida, a primeira imagem enviada se tornará a capa automaticamente.</p>
+                    <div id="property-images-preview" class="hidden grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 mt-3"></div>
+                    <p class="text-[11px] text-slate-400 mt-1.5">Você pode adicionar imagens em múltiplas seleções (JPG, PNG, WEBP). Se nenhuma capa estiver definida, a primeira imagem enviada se tornará a capa automaticamente.</p>
+                </div>
+
+                <!-- Observações Internas / Livres -->
+                <div class="pt-4 border-t border-slate-200">
+                    <label for="id_observations" class="block text-xs font-semibold text-slate-700 mb-1">Observações Internas / Livres (Opcional)</label>
+                    <textarea id="id_observations" name="observations" rows="4"
+                              placeholder="Anotações internas sobre negociação, documentação, horários de visita ou condições do proprietário..."
+                              class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">{% if form_values %}{{ form_values.observations }}{% else %}{{ property.observations|default:'' }}{% endif %}</textarea>
+                </div>
+            </section>
+
+            <!-- Rodapé de Navegação entre Abas e Salvamento -->
+            <div class="pt-6 border-t border-slate-200 flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-3">
+                <div class="flex items-center gap-2">
+                    <button type="button"
+                            @click="prevTab()"
+                            :disabled="currentTabIndex === 0"
+                            class="px-4 py-2.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed rounded-xl transition inline-flex items-center gap-1.5">
+                        <i data-lucide="chevron-left" class="w-4 h-4"></i>
+                        <span>Anterior</span>
+                    </button>
+                    <button type="button"
+                            @click="nextTab()"
+                            :disabled="currentTabIndex === tabs.length - 1"
+                            class="px-4 py-2.5 text-xs font-semibold text-[#01125B] bg-[#01125B]/10 hover:bg-[#01125B]/20 disabled:opacity-40 disabled:cursor-not-allowed rounded-xl transition inline-flex items-center gap-1.5">
+                        <span>Próximo</span>
+                        <i data-lucide="chevron-right" class="w-4 h-4"></i>
+                    </button>
+                </div>
+
+                <div class="flex items-center justify-end gap-3">
+                    <a href="{% url 'property_list' %}" class="px-5 py-2.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl transition">
+                        Cancelar
+                    </a>
+                    <button type="submit" class="px-6 py-2.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 rounded-xl shadow-md transition">
+                        Salvar Imóvel
+                    </button>
                 </div>
             </div>
-
-            <!-- Botões de Salvar -->
-            <div class="pt-6 border-t border-slate-200 flex items-center justify-end gap-3">
-                <a href="{% url 'property_list' %}" class="px-5 py-2.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl transition">
-                    Cancelar
-                </a>
-                <button type="submit" class="px-6 py-2.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 rounded-xl shadow-md transition">
-                    Salvar Imóvel
-                </button>
-            </div>
         </form>
+    </div>
+</div>
+
+<!-- Modal Interativo de Recorte 16:9 -->
+<div id="property-crop-modal"
+     role="dialog"
+     aria-modal="true"
+     aria-labelledby="property-crop-modal-title"
+     class="hidden fixed inset-0 z-[70] items-center justify-center bg-slate-900/75 backdrop-blur-xs p-4 overflow-y-auto">
+    <div class="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-2xl p-5 sm:p-6 space-y-4 my-auto">
+        <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+            <div>
+                <h3 id="property-crop-modal-title" class="text-sm font-bold text-slate-800">Recortar Imagem na Proporção 16:9</h3>
+                <p id="crop-file-name" class="text-[11px] text-slate-500 truncate max-w-md mt-0.5"></p>
+            </div>
+            <button type="button" id="crop-close-btn" aria-label="Fechar modal de recorte"
+                    class="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition">
+                <i data-lucide="x" class="w-5 h-5"></i>
+            </button>
+        </div>
+
+        <div class="bg-slate-900 rounded-xl overflow-hidden border border-slate-200 flex items-center justify-center">
+            <canvas id="property-crop-canvas"
+                    width="640"
+                    height="360"
+                    style="touch-action: none;"
+                    class="w-full aspect-video cursor-grab active:cursor-grabbing block"></canvas>
+        </div>
+
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50 p-3 rounded-xl border border-slate-200">
+            <div class="flex items-center gap-3 flex-1">
+                <label for="crop-zoom-range" class="text-xs font-semibold text-slate-700 whitespace-nowrap">Zoom:</label>
+                <input id="crop-zoom-range" type="range" min="1" max="3" step="0.05" value="1"
+                       class="flex-1 accent-[#01125B] cursor-pointer">
+                <span id="crop-zoom-value" class="text-xs font-mono font-bold text-slate-700 w-10 text-right tabular-nums">1.0x</span>
+            </div>
+            <button type="button" id="crop-reset-btn"
+                    class="px-3 py-1.5 text-xs font-semibold text-slate-600 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg transition">
+                Centralizar
+            </button>
+        </div>
+
+        <p class="text-[11px] text-slate-400">Arraste a imagem dentro do quadro para reposicionar e use o controle de zoom para ajustar o enquadramento 16:9.</p>
+
+        <div class="flex justify-end gap-2 pt-2 border-t border-slate-100">
+            <button type="button" id="crop-cancel-btn"
+                    class="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl transition">
+                Cancelar
+            </button>
+            <button type="button" id="crop-apply-btn"
+                    class="px-5 py-2 text-xs font-bold text-white bg-[#01125B] hover:bg-[#021a80] rounded-xl shadow-xs transition">
+                Aplicar Recorte
+            </button>
+        </div>
     </div>
 </div>
 {% endblock %}
 
 {% block extra_scripts %}
 <script>
-    (function () {
-        const input = document.getElementById('property-images-input');
-        const statusEl = document.getElementById('property-images-status');
-        const previewEl = document.getElementById('property-images-preview');
-        if (!input || !statusEl || !previewEl) return;
+    function propertyFormController(config) {
+        let parsedMap = {};
+        try {
+            const rawMap = document.getElementById('property-type-prefix-map');
+            parsedMap = rawMap ? (JSON.parse(rawMap.textContent || '{}') || {}) : {};
+        } catch (e) {
+            parsedMap = {};
+        }
+        const fallbackMap = {
+            apartment: 'AP',
+            house: 'CA',
+            land: 'TE',
+            studio: 'FL',
+            commercial_room: 'SC',
+            commercial: 'IC',
+            inn: 'PO',
+            hotel: 'HT',
+            rural: 'CH',
+            penthouse: 'CO',
+            other: 'OT'
+        };
+        const typeToPrefixMap = Object.keys(parsedMap).length ? parsedMap : fallbackMap;
 
-        let activeUrls = [];
-
-        function revokeActiveUrls() {
-            activeUrls.forEach(function (url) {
-                URL.revokeObjectURL(url);
-            });
-            activeUrls = [];
+        let serverErrorTabs = [];
+        try {
+            const rawTabs = document.getElementById('property-error-tabs');
+            const parsed = rawTabs ? JSON.parse(rawTabs.textContent || '[]') : [];
+            serverErrorTabs = Array.isArray(parsed) ? parsed : [];
+        } catch (e) {
+            serverErrorTabs = [];
         }
 
-        input.addEventListener('change', function () {
-            revokeActiveUrls();
-            previewEl.innerHTML = '';
+        const validTabs = ['basic', 'location', 'features', 'commercial', 'media'];
+        const initialTab = validTabs.includes(config.initialTab) ? config.initialTab : 'basic';
 
-            const files = Array.from(input.files || []);
-            if (files.length === 0) {
-                statusEl.textContent = 'Nenhuma imagem selecionada';
-                previewEl.classList.add('hidden');
-                return;
-            }
+        return {
+            tabs: [
+                { id: 'basic', label: '1. Básico e Código' },
+                { id: 'location', label: '2. Localização' },
+                { id: 'features', label: '3. Características e Diferenciais' },
+                { id: 'commercial', label: '4. Valores e Comercial' },
+                { id: 'media', label: '5. Fotos e Observações' }
+            ],
+            activeTab: initialTab,
+            autoCode: Boolean(config.initialAutoCode),
+            nextCodeUrl: config.nextCodeUrl || '',
+            serverErrorTabs: serverErrorTabs,
+            clientErrorTabs: [],
+            clientValidationMessage: '',
+            cepLoading: false,
+            cepFeedback: '',
+            cepFeedbackType: '',
+            lastAutoCep: '',
 
-            statusEl.textContent = files.length === 1
-                ? '1 imagem selecionada'
-                : files.length + ' imagens selecionadas';
-            previewEl.classList.remove('hidden');
+            init() {
+                if (this.autoCode) {
+                    const codeInput = document.querySelector('#property-form [name="code"]');
+                    const prefixSelect = document.querySelector('#property-form [name="code_prefix"]');
+                    if (codeInput && !codeInput.value.trim() && prefixSelect) {
+                        this.fetchNextCode(prefixSelect.value);
+                    }
+                }
+            },
 
-            files.forEach(function (file) {
-                const card = document.createElement('div');
-                card.className = 'border border-slate-200 rounded-xl overflow-hidden bg-slate-50 flex flex-col justify-between shadow-xs';
+            get currentTabIndex() {
+                return this.tabs.findIndex(t => t.id === this.activeTab);
+            },
 
-                const thumbWrap = document.createElement('div');
-                thumbWrap.className = 'aspect-video w-full overflow-hidden bg-slate-100';
+            setTab(tabId) {
+                if (validTabs.includes(tabId)) {
+                    this.activeTab = tabId;
+                }
+            },
 
-                if (file.type && file.type.startsWith('image/')) {
-                    const objectUrl = URL.createObjectURL(file);
-                    activeUrls.push(objectUrl);
+            prevTab() {
+                const idx = this.currentTabIndex;
+                if (idx > 0) {
+                    this.activeTab = this.tabs[idx - 1].id;
+                }
+            },
 
-                    const img = document.createElement('img');
-                    img.src = objectUrl;
-                    img.alt = file.name;
-                    img.className = 'w-full h-full object-cover';
-                    thumbWrap.appendChild(img);
+            nextTab() {
+                const idx = this.currentTabIndex;
+                if (idx >= 0 && idx < this.tabs.length - 1) {
+                    this.activeTab = this.tabs[idx + 1].id;
+                }
+            },
+
+            hasTabError(tabId) {
+                return this.serverErrorTabs.includes(tabId) || this.clientErrorTabs.includes(tabId);
+            },
+
+            async fetchNextCode(prefix) {
+                if (!this.nextCodeUrl || !prefix) return;
+                try {
+                    const resp = await fetch(this.nextCodeUrl + '?prefix=' + encodeURIComponent(prefix), {
+                        credentials: 'same-origin'
+                    });
+                    if (!resp.ok) return;
+                    const data = await resp.json();
+                    const nextCode = data && (data.code || data.next_code);
+                    if (nextCode && this.autoCode) {
+                        const codeInput = document.querySelector('#property-form [name="code"]');
+                        if (codeInput) {
+                            codeInput.value = nextCode;
+                        }
+                    }
+                } catch (err) {
+                    // Falha silenciosa mantendo preenchimento manual disponível
+                }
+            },
+
+            onPropertyTypeChange(propertyType) {
+                if (!this.autoCode) return;
+                const mappedPrefix = typeToPrefixMap[propertyType] || 'AP';
+                const prefixSelect = document.querySelector('#property-form [name="code_prefix"]');
+                if (prefixSelect) {
+                    prefixSelect.value = mappedPrefix;
+                }
+                this.fetchNextCode(mappedPrefix);
+            },
+
+            onPrefixChange(prefix) {
+                if (!this.autoCode) return;
+                this.fetchNextCode(prefix);
+            },
+
+            formatCep(raw) {
+                const digits = String(raw || '').replace(/\D/g, '').slice(0, 8);
+                if (digits.length > 5) {
+                    return digits.slice(0, 5) + '-' + digits.slice(5);
+                }
+                return digits;
+            },
+
+            onCepInput(event) {
+                const inputEl = event.target;
+                const formatted = this.formatCep(inputEl.value);
+                if (inputEl.value !== formatted) {
+                    inputEl.value = formatted;
+                }
+                const digits = formatted.replace(/\D/g, '');
+                if (digits.length < 8) {
+                    this.cepFeedback = '';
+                    this.cepFeedbackType = '';
+                    this.lastAutoCep = '';
+                    return;
+                }
+                if (digits.length === 8 && digits !== this.lastAutoCep) {
+                    this.lastAutoCep = digits;
+                    this.lookupCep(false);
+                }
+            },
+
+            async lookupCep(isManual) {
+                const cepInput = document.getElementById('property-cep-input');
+                if (!cepInput) return;
+                const digits = String(cepInput.value || '').replace(/\D/g, '').slice(0, 8);
+                if (digits.length !== 8) {
+                    if (isManual) {
+                        this.cepFeedbackType = 'error';
+                        this.cepFeedback = 'Informe um CEP válido com 8 dígitos.';
+                    }
+                    return;
                 }
 
-                const caption = document.createElement('div');
-                caption.className = 'p-2 bg-white border-t border-slate-100';
+                this.cepLoading = true;
+                this.cepFeedbackType = 'info';
+                this.cepFeedback = 'Consultando endereço pelo CEP...';
 
-                const nameEl = document.createElement('p');
-                nameEl.className = 'text-[11px] font-medium text-slate-700 truncate';
-                nameEl.title = file.name;
-                nameEl.textContent = file.name;
+                try {
+                    const resp = await fetch('https://viacep.com.br/ws/' + digits + '/json/');
+                    if (!resp.ok) {
+                        throw new Error('HTTP ' + resp.status);
+                    }
+                    const data = await resp.json();
+                    if (data && data.erro === true) {
+                        this.cepFeedbackType = 'error';
+                        this.cepFeedback = 'CEP não encontrado. Preencha o endereço manualmente.';
+                        return;
+                    }
 
-                caption.appendChild(nameEl);
-                card.appendChild(thumbWrap);
-                card.appendChild(caption);
-                previewEl.appendChild(card);
-            });
-        });
+                    const setField = (name, value) => {
+                        if (!value) return;
+                        const el = document.querySelector('#property-form [name="' + name + '"]');
+                        if (el) el.value = value;
+                    };
+                    setField('street', data.logradouro);
+                    setField('neighborhood', data.bairro);
+                    setField('city', data.localidade);
+                    setField('state', data.uf);
 
-        window.addEventListener('beforeunload', revokeActiveUrls);
-    })();
+                    this.cepFeedbackType = 'success';
+                    this.cepFeedback = 'Endereço preenchido automaticamente via ViaCEP.';
+                } catch (err) {
+                    this.cepFeedbackType = 'error';
+                    this.cepFeedback = 'Não foi possível consultar o ViaCEP agora. Preencha o endereço manualmente.';
+                } finally {
+                    this.cepLoading = false;
+                }
+            },
+
+            handleSubmit(event) {
+                const form = event.target;
+                this.clientErrorTabs = [];
+                this.clientValidationMessage = '';
+
+                const requiredFields = Array.from(form.querySelectorAll('input[required], select[required], textarea[required]'));
+                let firstInvalid = null;
+
+                requiredFields.forEach((el) => {
+                    if (typeof el.checkValidity === 'function' && !el.checkValidity()) {
+                        if (!firstInvalid) {
+                            firstInvalid = el;
+                        }
+                        const panel = el.closest('[data-tab-panel]');
+                        const tabId = panel ? panel.getAttribute('data-tab-panel') : null;
+                        if (tabId && !this.clientErrorTabs.includes(tabId)) {
+                            this.clientErrorTabs.push(tabId);
+                        }
+                    }
+                });
+
+                if (firstInvalid) {
+                    event.preventDefault();
+                    const panel = firstInvalid.closest('[data-tab-panel]');
+                    const tabId = panel ? panel.getAttribute('data-tab-panel') : 'basic';
+                    const fieldLabel = firstInvalid.id
+                        ? (form.querySelector('label[for="' + firstInvalid.id + '"]')?.textContent || '').replace('*', '').trim()
+                        : (firstInvalid.getAttribute('name') || 'obrigatório');
+
+                    this.activeTab = validTabs.includes(tabId) ? tabId : 'basic';
+                    this.clientValidationMessage = 'Preencha o campo "' + fieldLabel + '" antes de salvar o imóvel.';
+
+                    this.$nextTick(() => {
+                        firstInvalid.focus();
+                        if (typeof firstInvalid.scrollIntoView === 'function') {
+                            firstInvalid.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        }
+                    });
+                }
+            }
+        };
+    }
 </script>
+<script src="{% static 'js/property_image_cropper.js' %}"></script>
 {% endblock %}

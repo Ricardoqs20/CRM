@@ -1,4 +1,4 @@
-from .users import UserProfile
+from .users import Team, UserProfile
 from .clients import Person, Company, ClientPreference
 from .properties import Property, PropertyImage
 from .leads import Pipeline, Stage, PropertyLead
@@ -21,6 +21,7 @@ from .integrations import (
 from .security import SecurityAuditLog
 
 __all__ = [
+    'Team',
     'UserProfile',
     'Person',
     'Company',

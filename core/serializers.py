@@ -82,18 +82,19 @@ class PropertySerializer(serializers.ModelSerializer):
     class Meta:
         model = Property
         fields = [
-            'id', 'code', 'title', 'description',
+            'id', 'code', 'title', 'description', 'observations',
             'property_type', 'property_type_display',
             'transaction_type', 'transaction_type_display',
             'status', 'status_display',
             'sale_price', 'rental_price', 'condo_fee', 'iptu',
             'building_name', 'street', 'number', 'complement',
-            'neighborhood', 'city', 'state', 'zip_code',
+            'neighborhood', 'city', 'state', 'cep', 'zip_code',
             'usable_area', 'total_area', 'bedrooms', 'suites',
             'bathrooms', 'parking_spaces', 'floor',
             'pets_allowed', 'gourmet_balcony', 'pool', 'gym',
-            'elevator', 'morning_sun', 'furnished', 'extra_features',
-            'owner', 'owner_name', 'captured_by', 'captured_by_name',
+            'elevator', 'morning_sun', 'sun_position', 'furnished',
+            'extra_features', 'external_features',
+            'owner', 'owner_name', 'captured_by', 'captured_by_name', 'share_with_team',
             'is_exclusive', 'exclusivity_start', 'exclusivity_end',
             'agreed_commission_rate', 'share_owner_contact', 'key_location',
             'images', 'created_at', 'updated_at',

@@ -216,3 +216,42 @@ def parse_strict_bool(value, default: bool = False) -> bool:
             return False
         return default
     return default
+
+
+_OTHER_CHOICE_RE = re.compile(r'\boutr[oa]s?\b', re.IGNORECASE)
+
+
+def format_cep(raw_value: str | None) -> str:
+    """Normaliza CEP brasileiro para XXXXX-XXX quando houver 8 dígitos."""
+    cleaned = str(raw_value or '').strip()
+    if not cleaned:
+        return ''
+    digits = re.sub(r'\D', '', cleaned)
+    if len(digits) == 8:
+        return f'{digits[:5]}-{digits[5:8]}'
+    return cleaned[:9]
+
+
+def order_choices_other_last(choices, *, alphabetical: bool = False) -> list[tuple[str, str]]:
+    """
+    Ordena choices preservando placeholders no topo e mantendo opções 'Outro/Outros'
+    sempre ao final da lista.
+    """
+    placeholders: list[tuple[str, str]] = []
+    regulars: list[tuple[str, str]] = []
+    others: list[tuple[str, str]] = []
+
+    for val, label in choices:
+        if val == '':
+            placeholders.append((val, label))
+            continue
+        val_norm = str(val).strip().lower()
+        if val_norm in ('other', 'others', 'outro', 'outros') or _OTHER_CHOICE_RE.search(str(label)):
+            others.append((val, label))
+        else:
+            regulars.append((val, label))
+
+    if alphabetical:
+        regulars.sort(key=lambda item: str(item[1]).strip().lower())
+
+    return placeholders + regulars + others

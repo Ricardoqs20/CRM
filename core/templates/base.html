@@ -508,6 +508,12 @@
             }
         });
 
+        function isOtherSelectOption(opt) {
+            const val = (opt.value || '').trim().toLowerCase();
+            const text = (opt.textContent || '').trim();
+            return val === 'other' || val === 'others' || val === 'outro' || val === 'outros' || /\boutr[oa]s?\b/i.test(text);
+        }
+
         function sortAllSelects(root) {
             (root || document).querySelectorAll('select[data-sort="alpha"]').forEach(function(select) {
                 if (select.querySelector('optgroup')) return;
@@ -517,12 +523,15 @@
                 const selectedValues = new Set(Array.from(select.selectedOptions).map(function(o) { return o.value; }));
                 const pinnedTop = [];
                 const sortable = [];
+                const pinnedBottom = [];
 
                 options.forEach(function(opt) {
                     const text = (opt.textContent || '').trim();
-                    const isPinned = opt.value === '' || /^(todos|todas|qualquer|selecione|—|--)/i.test(text);
-                    if (isPinned) {
+                    const isPinnedTop = opt.value === '' || /^(todos|todas|qualquer|selecione|—|--)/i.test(text);
+                    if (isPinnedTop) {
                         pinnedTop.push(opt);
+                    } else if (isOtherSelectOption(opt)) {
+                        pinnedBottom.push(opt);
                     } else {
                         sortable.push(opt);
                     }
@@ -536,7 +545,39 @@
                 });
 
                 select.innerHTML = '';
-                pinnedTop.concat(sortable).forEach(function(opt) {
+                pinnedTop.concat(sortable, pinnedBottom).forEach(function(opt) {
+                    opt.selected = selectedValues.has(opt.value);
+                    select.appendChild(opt);
+                });
+            });
+        }
+
+        function enforceOtherLast(root) {
+            (root || document).querySelectorAll('select').forEach(function(select) {
+                if (select.querySelector('optgroup')) return;
+                const options = Array.from(select.options);
+                if (options.length <= 1) return;
+
+                const regular = [];
+                const others = [];
+                options.forEach(function(opt) {
+                    if (isOtherSelectOption(opt)) {
+                        others.push(opt);
+                    } else {
+                        regular.push(opt);
+                    }
+                });
+                if (others.length === 0) return;
+
+                const reordered = regular.concat(others);
+                const alreadyLast = reordered.every(function(opt, idx) {
+                    return opt === options[idx];
+                });
+                if (alreadyLast) return;
+
+                const selectedValues = new Set(Array.from(select.selectedOptions).map(function(o) { return o.value; }));
+                select.innerHTML = '';
+                reordered.forEach(function(opt) {
                     opt.selected = selectedValues.has(opt.value);
                     select.appendChild(opt);
                 });
@@ -571,6 +612,7 @@
             renderLucideIcons();
             initMoneyInputs(document);
             sortAllSelects(document);
+            enforceOtherLast(document);
             document.querySelectorAll('[data-logout-link="true"]').forEach(function(link) {
                 link.addEventListener('click', function() {
                     clearBrowserAuthState();
@@ -582,6 +624,7 @@
             renderLucideIcons();
             initMoneyInputs(evt.target);
             sortAllSelects(evt.target);
+            enforceOtherLast(evt.target);
         });
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', function() {

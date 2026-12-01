@@ -25,6 +25,7 @@ from core.models import (
     PropertyVisit,
     SecurityAuditLog,
     Stage,
+    Team,
     UserProfile,
     WhatsAppTemplate,
 )
@@ -784,6 +785,12 @@ class Phase1BSecurityTests(TestCase):
             agent=self.agent_b,
             budget=650000,
         )
+        team_f1b = Team.objects.create(name='Equipe F1B', is_active=True)
+        self.agent_a_profile.team = team_f1b
+        self.agent_a_profile.save(update_fields=['team'])
+        self.agent_b_profile.team = team_f1b
+        self.agent_b_profile.save(update_fields=['team'])
+
         prop_a = Property.objects.create(
             code='F1BA01',
             title='Imovel Captado Agent A',
@@ -793,6 +800,16 @@ class Phase1BSecurityTests(TestCase):
             owner=person_only_a,
             captured_by=self.agent_a,
             share_owner_contact=False,
+            share_with_team=True,
+        )
+        prop_a_priv = Property.objects.create(
+            code='F1BAPRIV',
+            title='Imovel Privado Agent A',
+            neighborhood='Calhau',
+            sale_price=750000,
+            owner=person_only_a,
+            captured_by=self.agent_a,
+            share_with_team=False,
         )
         prop_b = Property.objects.create(
             code='F1BB01',
@@ -903,6 +920,17 @@ class Phase1BSecurityTests(TestCase):
         self.assertIsNone(prop_payload['owner'])
         self.assertIsNone(prop_payload['owner_name'])
         self.assertIsNone(prop_payload['agreed_commission_rate'])
+
+        res_prop_a_priv = self.client.get(f'/api/properties/{prop_a_priv.id}/')
+        self.assertEqual(res_prop_a_priv.status_code, 404)
+
+        agent_outsider = User.objects.create_user(
+            username='f1b_agent_outsider', email='outsider@crm.local', password='StrongPassword!123'
+        )
+        UserProfile.objects.create(user=agent_outsider, role='agent', is_approved=True)
+        self.client.force_login(agent_outsider)
+        self.assertEqual(self.client.get(f'/api/properties/{prop_a.id}/').status_code, 404)
+        self.client.force_login(self.agent_b)
 
         # 3. Ficha de contato (leitura compartilhada sem vazar lead alheio; edicao bloqueada)
         res_detail = self.client.get(reverse('contact_detail', kwargs={'pk': person_shared.id}))
@@ -2301,7 +2329,7 @@ class Phase3ABackendPerformanceTests(TestCase):
         self.assertFalse(loader.detect_conflicts())
         leaves = loader.graph.leaf_nodes('core')
         self.assertEqual(len(leaves), 1)
-        self.assertEqual(leaves[0][1], '0023_fase6_pending_calendar_unique_and_idempotent_backfill')
+        self.assertEqual(leaves[0][1], '0024_fase7_properties_teams_features_and_cep')
 
         # Nenhuma migração posterior à 0003 deve usar default=1 em Pipeline/Stage ou DeleteModel em entidades core
         protected_models = {'person', 'pipeline', 'stage', 'property', 'propertylead', 'propertyvisit'}
@@ -4093,7 +4121,7 @@ class Phase4BIntegrityAndConcurrencyTests(TestCase):
         )
 
         # [M5] property_quick_create_view: falha de geração de código faz rollback do Person proprietário
-        with patch('core.views._generate_unique_property_code', return_value='INT4B01'):
+        with patch('core.views.Property.get_next_code_for_prefix', return_value='INT4B01'):
             res_quick = self.client.post(
                 reverse('property_quick_create'),
                 {

@@ -35,17 +35,25 @@
                         <span>Exclusivo</span>
                     </span>
                     {% endif %}
+                    {% if property.share_with_team %}
+                    <span class="text-xs font-semibold bg-indigo-50 text-[#01125B] border border-indigo-200 px-2.5 py-0.5 rounded-full inline-flex items-center gap-1">
+                        <i data-lucide="users" class="w-3.5 h-3.5"></i>
+                        <span>Compartilhado com a equipe</span>
+                    </span>
+                    {% endif %}
                 </div>
                 <h2 class="text-lg font-bold text-slate-800 mt-1">{{ property.title }}</h2>
             </div>
         </div>
 
+        {% if can_edit_property %}
         <div class="flex items-center gap-2">
             <a href="{% url 'property_edit' property.id %}" class="bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold px-3.5 py-2 rounded-xl transition flex items-center gap-1.5">
                 <i data-lucide="edit-3" class="w-4 h-4 text-indigo-600"></i>
                 <span>Editar Imóvel</span>
             </a>
         </div>
+        {% endif %}
     </div>
 
     <!-- Layout em Grid: Coluna Principal + Coluna Lateral -->
@@ -167,52 +175,39 @@
 
                 <!-- Diferenciais e Amenidades -->
                 <div class="mt-6 pt-5 border-t border-slate-100">
-                    <h4 class="text-xs font-bold text-slate-700 uppercase tracking-wider mb-3">Diferenciais do Imóvel e Condomínio</h4>
+                    <h4 class="text-xs font-bold text-slate-700 uppercase tracking-wider mb-3">Diferenciais do Imóvel</h4>
+                    {% with diff_labels=differential_labels|default:property.get_differential_labels %}
+                    {% if diff_labels %}
                     <div class="flex flex-wrap gap-2">
-                        {% if property.morning_sun %}
+                        {% for label in diff_labels %}
                         <span class="text-xs bg-slate-50 text-slate-700 border border-slate-200 px-3 py-1.5 rounded-xl inline-flex items-center gap-1.5 font-medium">
-                            <i data-lucide="sun" class="w-3.5 h-3.5 text-[#01125B]"></i>
-                            <span>Sol da Manhã (Nascente)</span>
+                            <i data-lucide="check-circle-2" class="w-3.5 h-3.5 text-[#01125B]"></i>
+                            <span>{{ label }}</span>
                         </span>
-                        {% endif %}
-                        {% if property.gourmet_balcony %}
+                        {% endfor %}
+                    </div>
+                    {% else %}
+                    <p class="text-xs text-slate-400">Nenhum diferencial informado.</p>
+                    {% endif %}
+                    {% endwith %}
+                </div>
+
+                {% with ext_labels=external_feature_labels|default:property.get_external_feature_labels %}
+                {% if ext_labels %}
+                <!-- Características Externas -->
+                <div class="mt-6 pt-5 border-t border-slate-100">
+                    <h4 class="text-xs font-bold text-slate-700 uppercase tracking-wider mb-3">Características Externas</h4>
+                    <div class="flex flex-wrap gap-2">
+                        {% for label in ext_labels %}
                         <span class="text-xs bg-slate-50 text-slate-700 border border-slate-200 px-3 py-1.5 rounded-xl inline-flex items-center gap-1.5 font-medium">
-                            <i data-lucide="utensils" class="w-3.5 h-3.5 text-[#01125B]"></i>
-                            <span>Varanda Gourmet</span>
+                            <i data-lucide="trees" class="w-3.5 h-3.5 text-emerald-600"></i>
+                            <span>{{ label }}</span>
                         </span>
-                        {% endif %}
-                        {% if property.pets_allowed %}
-                        <span class="text-xs bg-slate-50 text-slate-700 border border-slate-200 px-3 py-1.5 rounded-xl inline-flex items-center gap-1.5 font-medium">
-                            <i data-lucide="paw-print" class="w-3.5 h-3.5 text-[#01125B]"></i>
-                            <span>Aceita Pets</span>
-                        </span>
-                        {% endif %}
-                        {% if property.pool %}
-                        <span class="text-xs bg-slate-50 text-slate-700 border border-slate-200 px-3 py-1.5 rounded-xl inline-flex items-center gap-1.5 font-medium">
-                            <i data-lucide="waves" class="w-3.5 h-3.5 text-[#01125B]"></i>
-                            <span>Piscina</span>
-                        </span>
-                        {% endif %}
-                        {% if property.gym %}
-                        <span class="text-xs bg-slate-50 text-slate-700 border border-slate-200 px-3 py-1.5 rounded-xl inline-flex items-center gap-1.5 font-medium">
-                            <i data-lucide="dumbbell" class="w-3.5 h-3.5 text-[#01125B]"></i>
-                            <span>Academia</span>
-                        </span>
-                        {% endif %}
-                        {% if property.elevator %}
-                        <span class="text-xs bg-slate-50 text-slate-700 border border-slate-200 px-3 py-1.5 rounded-xl inline-flex items-center gap-1.5 font-medium">
-                            <i data-lucide="arrow-up-down" class="w-3.5 h-3.5 text-[#01125B]"></i>
-                            <span>Elevador</span>
-                        </span>
-                        {% endif %}
-                        {% if property.furnished %}
-                        <span class="text-xs bg-slate-50 text-slate-700 border border-slate-200 px-3 py-1.5 rounded-xl inline-flex items-center gap-1.5 font-medium">
-                            <i data-lucide="armchair" class="w-3.5 h-3.5 text-[#01125B]"></i>
-                            <span>Mobiliado</span>
-                        </span>
-                        {% endif %}
+                        {% endfor %}
                     </div>
                 </div>
+                {% endif %}
+                {% endwith %}
 
                 <!-- Descrição Comercial -->
                 {% with clean_desc=property.description|clean_demo_text %}
@@ -227,6 +222,14 @@
                     {% endif %}
                 </div>
                 {% endwith %}
+
+                {% if property.observations %}
+                <!-- Observações -->
+                <div class="mt-6 pt-5 border-t border-slate-100">
+                    <h4 class="text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">Observações</h4>
+                    <p class="text-sm text-slate-600 leading-relaxed whitespace-pre-line">{{ property.observations }}</p>
+                </div>
+                {% endif %}
             </div>
 
             <!-- Endereço e Localização -->
@@ -237,11 +240,13 @@
                 </h3>
                 <p class="text-sm font-semibold text-slate-800">
                     {% if property.building_name %}{{ property.building_name }} — {% endif %}
-                    {{ property.street|default:"Endereço não informado" }}, {{ property.number|default:"S/N" }}
+                    {{ property.street|default:"Endereço não informado" }}, {{ property.number|default:"S/N" }}{% if property.complement %} ({{ property.complement }}){% endif %}
                 </p>
+                {% with cep_val=property.cep|default:property.zip_code %}
                 <p class="text-xs text-slate-500 mt-0.5">
-                    Bairro {{ property.neighborhood }}, {{ property.city }} - {{ property.state }} {% if property.zip_code %} | CEP: {{ property.zip_code }}{% endif %}
+                    Bairro {{ property.neighborhood }}, {{ property.city }} - {{ property.state }}{% if cep_val %} | CEP: {{ cep_val }}{% endif %}
                 </p>
+                {% endwith %}
             </div>
         </div>
 
@@ -321,10 +326,12 @@
                     </div>
                     {% endif %}
 
+                    {% if can_view_commission %}
                     <div class="flex items-center justify-between pb-2 border-b border-slate-200">
                         <span class="text-slate-500 font-medium">Comissão Acordada:</span>
                         <span class="font-extrabold text-indigo-900">{{ property.agreed_commission_rate }}%</span>
                     </div>
+                    {% endif %}
 
                     <div class="flex items-center justify-between">
                         <span class="text-slate-500 font-medium">Exclusividade:</span>

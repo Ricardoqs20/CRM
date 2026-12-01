@@ -21,11 +21,13 @@ from django.contrib.auth.models import User
 from django.utils import timezone
 from datetime import timedelta
 from django.core.files.uploadedfile import SimpleUploadedFile
+from unittest.mock import patch
 from core.models import (
     Property, PropertyImage, Person, UserProfile, Pipeline, Stage, PropertyLead,
     ClientPreference, InteractionLog, Activity, PropertyVisit,
-    WhatsAppTemplate
+    WhatsAppTemplate, Team
 )
+from core.utils import order_choices_other_last
 
 class RealEstateCRMTestCase(TestCase):
     def setUp(self):
@@ -162,6 +164,14 @@ class RealEstateCRMTestCase(TestCase):
         self.assertEqual(created_lead.origin, 'instagram_ads')
 
     def test_property_detail_owner_privacy(self):
+        team = Team.objects.create(name='Equipe Privacidade Teste', is_active=True)
+        self.agent_user.profile.team = team
+        self.agent_user.profile.save(update_fields=['team'])
+        self.other_agent.profile.team = team
+        self.other_agent.profile.save(update_fields=['team'])
+        self.property.share_with_team = True
+        self.property.save(update_fields=['share_with_team'])
+
         self.client.force_login(self.other_agent)
         response = self.client.get(reverse('property_detail', kwargs={'pk': self.property.id}))
         self.assertEqual(response.status_code, 200)
@@ -2468,6 +2478,7 @@ class Phase3BUXAndRegressionTests(TestCase):
         self.client.force_login(self.agent_a)
         res = self.client.get(reverse('property_list'))
         self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.context['current_scope'], 'mine')
         html = res.content.decode('utf-8')
 
         form_match = re.search(r'<form\b[^>]*id="filter-form"[^>]*>', html, re.DOTALL)
@@ -2912,6 +2923,408 @@ class Phase3BUXAndRegressionTests(TestCase):
         self.assertEqual(real_visit.meeting_point, 'Portaria Real M17')
         self.assertEqual(real_activity.title, 'Atividade Real M17')
         self.assertEqual(real_tpl.title, 'Template Real M17')
+
+
+class PropertyProductEnhancementsTests(TestCase):
+    """Testes de aceite para código sequencial, mídias, novos campos, equipes e ordenação."""
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        self.client = Client()
+
+        self.agent_a = User.objects.create_user(
+            username='ppe_agent_a', password='123', first_name='Corretor', last_name='Alfa'
+        )
+        self.profile_a = UserProfile.objects.create(user=self.agent_a, role='agent', is_approved=True)
+
+        self.agent_b = User.objects.create_user(
+            username='ppe_agent_b', password='123', first_name='Corretor', last_name='Beta'
+        )
+        self.profile_b = UserProfile.objects.create(user=self.agent_b, role='agent', is_approved=True)
+
+        self.agent_c = User.objects.create_user(
+            username='ppe_agent_c', password='123', first_name='Corretor', last_name='Gama'
+        )
+        self.profile_c = UserProfile.objects.create(user=self.agent_c, role='agent', is_approved=True)
+
+    def tearDown(self):
+        from django.core.cache import cache
+
+        cache.clear()
+
+    def test_code_prefix_sequential_generation_and_collision_safety(self):
+        self.assertEqual(Property.get_next_code_for_prefix('AP'), 'AP0001')
+        Property.objects.create(
+            code='AP0001',
+            title='Apartamento Inicial',
+            property_type='apartment',
+            neighborhood='Calhau',
+            captured_by=self.agent_a,
+        )
+        self.assertEqual(Property.get_next_code_for_prefix('AP'), 'AP0002')
+        self.assertEqual(Property.get_next_code_for_prefix('CA'), 'CA0001')
+
+        self.client.force_login(self.agent_a)
+        res_house = self.client.get(reverse('property_next_code'), {'property_type': 'house'})
+        self.assertEqual(res_house.status_code, 200)
+        self.assertEqual(res_house.json(), {'prefix': 'CA', 'code': 'CA0001'})
+
+        res_po = self.client.get(reverse('property_next_code'), {'prefix': 'PO'})
+        self.assertEqual(res_po.status_code, 200)
+        self.assertEqual(res_po.json(), {'prefix': 'PO', 'code': 'PO0001'})
+
+        # Simulação de colisão concorrente na criação com auto_code='1'
+        Property.objects.create(
+            code='AP0002',
+            title='Apartamento Concorrente',
+            property_type='apartment',
+            neighborhood='Renascença',
+            captured_by=self.agent_b,
+        )
+        with patch.object(
+            Property,
+            'get_next_code_for_prefix',
+            side_effect=['AP0002', 'AP0003'],
+        ) as mocked_next_code:
+            res_create = self.client.post(
+                reverse('property_create'),
+                {
+                    'auto_code': '1',
+                    'code_prefix': 'AP',
+                    'code': '',
+                    'property_type': 'apartment',
+                    'transaction_type': 'sale',
+                    'title': 'Apartamento Pós-Colisão',
+                    'neighborhood': 'Calhau',
+                },
+            )
+        self.assertEqual(res_create.status_code, 302)
+        self.assertEqual(mocked_next_code.call_count, 2)
+        created_prop = Property.objects.filter(code='AP0003').first()
+        self.assertIsNotNone(created_prop)
+        self.assertEqual(created_prop.title, 'Apartamento Pós-Colisão')
+
+        # Envio manual com código já existente deve retornar HTTP 400 preservando os dados
+        res_dup = self.client.post(
+            reverse('property_create'),
+            {
+                'auto_code': '0',
+                'code_prefix': 'AP',
+                'code': 'AP0001',
+                'property_type': 'apartment',
+                'transaction_type': 'sale',
+                'title': 'Título Preservado Duplicado',
+                'neighborhood': 'Olho d Água',
+            },
+        )
+        self.assertEqual(res_dup.status_code, 400)
+        self.assertContains(res_dup, 'Título Preservado Duplicado', status_code=400)
+        self.assertEqual(Property.objects.filter(code='AP0001').count(), 1)
+
+    def test_property_create_attaches_multiple_images_and_preserves_a13_and_crop_form_structure(self):
+        self.client.force_login(self.agent_a)
+
+        # GET /properties/new/ preserva estrutura de crop, 5 abas e x-show sem x-if ocultando input
+        res_get = self.client.get(reverse('property_create'))
+        self.assertEqual(res_get.status_code, 200)
+        html = res_get.content.decode('utf-8')
+        self.assertIn('enctype="multipart/form-data"', html)
+        self.assertIn('property_image_cropper.js', html)
+        self.assertIn('property-crop-modal', html)
+        self.assertIn('role="tablist"', html)
+        for tab_id in ('basic', 'location', 'features', 'commercial', 'media'):
+            self.assertIn(f'data-tab-panel="{tab_id}"', html)
+            self.assertIn(f'x-show="activeTab === \'{tab_id}\'"', html)
+
+        media_pos = html.index('id="tab-panel-media"')
+        input_pos = html.index('id="property-images-input"')
+        self.assertGreater(input_pos, media_pos)
+        self.assertNotIn('x-if', html[media_pos:input_pos])
+
+        # Upload com 2 imagens válidas em memória via Pillow
+        img1 = make_test_image('capa_teste.jpg')
+        img2 = make_test_image('sala_teste.jpg')
+        res_ok = self.client.post(
+            reverse('property_create'),
+            {
+                'auto_code': '1',
+                'code_prefix': 'AP',
+                'code': '',
+                'property_type': 'apartment',
+                'transaction_type': 'sale',
+                'title': 'Apartamento Multi Fotos',
+                'neighborhood': 'Renascença',
+                'images': [img1, img2],
+            },
+        )
+        self.assertEqual(res_ok.status_code, 302)
+        prop = Property.objects.get(title='Apartamento Multi Fotos')
+        imgs = list(prop.images.order_by('order', 'id'))
+        self.assertEqual(len(imgs), 2)
+        self.assertTrue(imgs[0].is_featured)
+        self.assertFalse(imgs[1].is_featured)
+
+        # Upload corrompido rejeitado com HTTP 400 (A13), sem criar imóvel e com active_tab == 'media'
+        bad_img = SimpleUploadedFile('corrompido.jpg', b'nao-eh-uma-imagem-valida', content_type='image/jpeg')
+        res_bad = self.client.post(
+            reverse('property_create'),
+            {
+                'auto_code': '1',
+                'code_prefix': 'AP',
+                'code': '',
+                'property_type': 'apartment',
+                'transaction_type': 'sale',
+                'title': 'Apartamento Imagem Corrompida',
+                'neighborhood': 'Calhau',
+                'images': [bad_img],
+            },
+        )
+        self.assertEqual(res_bad.status_code, 400)
+        self.assertFalse(Property.objects.filter(title='Apartamento Imagem Corrompida').exists())
+        self.assertEqual(res_bad.context['active_tab'], 'media')
+
+    def test_new_fields_persistence_cep_observations_sun_differentials_and_14_external_features(self):
+        self.client.force_login(self.agent_a)
+
+        new_diff_keys = [
+            'pets_allowed',
+            'near_beach',
+            'near_public_transport',
+            'near_schools',
+            'near_college',
+            'near_hospital',
+            'near_supermarket',
+            'near_gym',
+        ]
+        all_external_keys = [
+            'churrasqueira',
+            'espaco_gourmet',
+            'piscina',
+            'academia',
+            'playground',
+            'salao_de_jogos',
+            'salao_de_festas',
+            'quadra_poliesportiva',
+            'quintal',
+            'varanda_gourmet',
+            'varanda',
+            'terraco',
+            'estacionamento',
+            'estacionamento_visitante',
+        ]
+        observations_text = 'Documentação 100% regularizada e vista mar.'
+
+        res_create = self.client.post(
+            reverse('property_create'),
+            {
+                'auto_code': '1',
+                'code_prefix': 'AP',
+                'code': '',
+                'property_type': 'apartment',
+                'transaction_type': 'sale',
+                'title': 'Apartamento Completo Fase 7',
+                'neighborhood': 'Ponta d Areia',
+                'cep': '65075100',
+                'observations': observations_text,
+                'sun_position': 'afternoon_sun',
+                'extra_features': new_diff_keys,
+                'external_features': all_external_keys,
+            },
+        )
+        self.assertEqual(res_create.status_code, 302)
+
+        prop = Property.objects.get(title='Apartamento Completo Fase 7')
+        self.assertEqual(prop.cep, '65075-100')
+        self.assertEqual(prop.zip_code, '65075-100')
+        self.assertEqual(prop.observations, observations_text)
+        self.assertEqual(prop.sun_position, 'afternoon_sun')
+        self.assertFalse(prop.morning_sun)
+        self.assertTrue(prop.pets_allowed)
+        self.assertTrue(prop.pool)
+        self.assertTrue(prop.gym)
+        self.assertTrue(prop.gourmet_balcony)
+        for key in new_diff_keys:
+            self.assertIn(key, prop.extra_features)
+        self.assertEqual(len(prop.external_features), 14)
+        for key in all_external_keys:
+            self.assertIn(key, prop.external_features)
+
+        res_detail = self.client.get(reverse('property_detail', kwargs={'pk': prop.id}))
+        self.assertEqual(res_detail.status_code, 200)
+        detail_html = res_detail.content.decode('utf-8')
+        self.assertIn('65075-100', detail_html)
+        self.assertIn(observations_text, detail_html)
+        self.assertIn('Sol da Tarde', detail_html)
+
+        diff_map = dict(Property.DIFFERENTIAL_CHOICES)
+        for key in new_diff_keys:
+            self.assertIn(diff_map[key], detail_html)
+
+        ext_map = dict(Property.EXTERNAL_FEATURE_CHOICES)
+        for key in all_external_keys:
+            self.assertIn(ext_map[key], detail_html)
+
+    def test_default_my_properties_filter_team_sharing_and_readonly_security(self):
+        team_1 = Team.objects.create(name='Equipe Alfa PPE', is_active=True)
+        team_2 = Team.objects.create(name='Equipe Beta PPE', is_active=True)
+
+        self.profile_a.team = team_1
+        self.profile_a.save(update_fields=['team'])
+        self.profile_b.team = team_1
+        self.profile_b.save(update_fields=['team'])
+        self.profile_c.team = team_2
+        self.profile_c.save(update_fields=['team'])
+
+        owner_a = Person.objects.create(
+            name='Proprietário Privado PPE',
+            phone='(98) 98888-1111',
+            client_type='owner',
+            assigned_agent=self.agent_a,
+        )
+        prop_priv = Property.objects.create(
+            code='PPEPRIV1',
+            title='Imóvel Privado Alfa',
+            neighborhood='Calhau',
+            sale_price=Decimal('600000.00'),
+            agreed_commission_rate=Decimal('6.50'),
+            owner=owner_a,
+            captured_by=self.agent_a,
+            share_with_team=False,
+        )
+        prop_shared = Property.objects.create(
+            code='PPESHARE1',
+            title='Imóvel Compartilhado Alfa',
+            neighborhood='Renascença',
+            sale_price=Decimal('850000.00'),
+            agreed_commission_rate=Decimal('6.50'),
+            owner=owner_a,
+            captured_by=self.agent_a,
+            share_with_team=True,
+            share_owner_contact=False,
+        )
+        prop_b = Property.objects.create(
+            code='PPEBETA1',
+            title='Imóvel Próprio Beta',
+            neighborhood='Turu',
+            sale_price=Decimal('450000.00'),
+            captured_by=self.agent_b,
+            share_with_team=False,
+        )
+
+        # Listagem padrão (scope='mine') como agent_b: retorna apenas prop_b
+        self.client.force_login(self.agent_b)
+        res_mine = self.client.get(reverse('property_list'))
+        self.assertEqual(res_mine.status_code, 200)
+        self.assertEqual(res_mine.context['current_scope'], 'mine')
+        self.assertEqual(list(res_mine.context['properties']), [prop_b])
+
+        # Filtro Equipe (?scope=team) como agent_b: retorna apenas prop_shared
+        res_team_b = self.client.get(reverse('property_list'), {'scope': 'team'})
+        self.assertEqual(res_team_b.status_code, 200)
+        self.assertEqual(list(res_team_b.context['properties']), [prop_shared])
+        self.assertNotIn(prop_priv, list(res_team_b.context['properties']))
+        self.assertNotIn(prop_b, list(res_team_b.context['properties']))
+
+        # Detalhe & API somente leitura como agent_b
+        res_detail_b = self.client.get(reverse('property_detail', kwargs={'pk': prop_shared.id}))
+        self.assertEqual(res_detail_b.status_code, 200)
+        self.assertFalse(res_detail_b.context['can_edit_property'])
+        self.assertFalse(res_detail_b.context['can_view_commission'])
+        self.assertFalse(res_detail_b.context['can_view_owner'])
+        self.assertNotContains(res_detail_b, 'Editar Imóvel')
+        self.assertNotContains(res_detail_b, '6.50')
+        self.assertNotContains(res_detail_b, '6,50')
+        self.assertNotContains(res_detail_b, '(98) 98888-1111')
+
+        res_api_b = self.client.get(f'/api/properties/{prop_shared.id}/')
+        self.assertEqual(res_api_b.status_code, 200)
+        api_payload = res_api_b.json()
+        self.assertIsNone(api_payload['owner'])
+        self.assertIsNone(api_payload['owner_name'])
+        self.assertIsNone(api_payload['agreed_commission_rate'])
+
+        # Bloqueio de escrita (UI + API) para colega da mesma equipe
+        self.assertEqual(
+            self.client.get(reverse('property_edit', kwargs={'pk': prop_shared.id})).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                reverse('property_edit', kwargs={'pk': prop_shared.id}),
+                {'title': 'Tentativa Alteração'},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.patch(
+                f'/api/properties/{prop_shared.id}/',
+                data=json.dumps({'title': 'Tentativa Patch'}),
+                content_type='application/json',
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.delete(f'/api/properties/{prop_shared.id}/').status_code,
+            403,
+        )
+
+        # Outro corretor de outra equipe (agent_c): lista de equipe vazia e 404 em detalhe/API
+        self.client.force_login(self.agent_c)
+        res_team_c = self.client.get(reverse('property_list'), {'scope': 'team'})
+        self.assertEqual(res_team_c.status_code, 200)
+        self.assertEqual(list(res_team_c.context['properties']), [])
+        self.assertEqual(
+            self.client.get(reverse('property_detail', kwargs={'pk': prop_shared.id})).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get(f'/api/properties/{prop_shared.id}/').status_code,
+            404,
+        )
+
+    def test_clean_owner_select_optional_labels_and_other_always_last(self):
+        import re
+
+        Person.objects.create(
+            name='Maria Proprietária',
+            phone='(98) 99123-4567',
+            client_type='owner',
+            assigned_agent=self.agent_a,
+        )
+        self.client.force_login(self.agent_a)
+        res = self.client.get(reverse('property_create'))
+        self.assertEqual(res.status_code, 200)
+        html = res.content.decode('utf-8')
+
+        owner_select_match = re.search(
+            r'<select\b[^>]*name="owner"[^>]*>.*?</select>',
+            html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(owner_select_match, 'Select name="owner" não encontrado no formulário')
+        owner_select_html = owner_select_match.group(0)
+        self.assertIn('Maria Proprietária', owner_select_html)
+        self.assertNotIn('(98) 99123-4567', owner_select_html)
+        self.assertNotIn('(Proprietário)', owner_select_html)
+
+        self.assertIn('(Opcional)', html)
+        for _, sun_label in Property.SUN_POSITION_CHOICES:
+            self.assertIn(sun_label, html)
+        for _, ext_label in Property.EXTERNAL_FEATURE_CHOICES:
+            self.assertIn(ext_label, html)
+
+        # Regra global: "Outro / Outros" sempre na última posição
+        self.assertEqual(Property.PROPERTY_TYPES[-1], ('other', 'Outro'))
+        self.assertEqual(PropertyLead.PROPERTY_TYPES[-1][0], 'other')
+        self.assertEqual(Person.CLIENT_TYPES[-1][0], 'partner')
+        self.assertIn('Outro', Person.CLIENT_TYPES[-1][1])
+        self.assertEqual(
+            order_choices_other_last([('b', 'Outro'), ('a', 'Casa'), ('c', 'Apartamento')], alphabetical=True),
+            [('c', 'Apartamento'), ('a', 'Casa'), ('b', 'Outro')],
+        )
+
 
 
 

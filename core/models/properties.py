@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 from io import BytesIO
 
 from PIL import Image, UnidentifiedImageError
@@ -9,6 +10,7 @@ from django.db import models, transaction
 from django.db.models.signals import post_delete
 from django.dispatch import receiver
 from django.contrib.auth.models import User
+from core.utils import format_cep
 from .clients import Person
 
 logger = logging.getLogger(__name__)
@@ -138,9 +140,73 @@ class Property(models.Model):
         ('house', 'Casa / Sobrado'),
         ('penthouse', 'Cobertura'),
         ('land', 'Terreno / Lote'),
-        ('commercial', 'Sala / Ponto Comercial'),
-        ('studio', 'Studio / Flat'),
+        ('studio', 'Flat / Studio'),
+        ('commercial_room', 'Sala Comercial'),
+        ('commercial', 'Imóvel Comercial'),
+        ('inn', 'Pousada'),
+        ('hotel', 'Hotel'),
         ('rural', 'Chácara / Fazenda'),
+        ('other', 'Outro'),
+    ]
+    PROPERTY_CODE_PREFIXES = [
+        ('AP', 'AP — Apartamento'),
+        ('CA', 'CA — Casa'),
+        ('TE', 'TE — Terreno'),
+        ('FL', 'FL — Flat'),
+        ('SC', 'SC — Sala comercial'),
+        ('IC', 'IC — Imóvel comercial'),
+        ('PO', 'PO — Pousada'),
+        ('HT', 'HT — Hotel'),
+        ('CH', 'CH — Chácara'),
+        ('CO', 'CO — Cobertura'),
+        ('OT', 'OT — Outro'),
+    ]
+    PROPERTY_TYPE_TO_PREFIX = {
+        'apartment': 'AP',
+        'house': 'CA',
+        'land': 'TE',
+        'studio': 'FL',
+        'commercial_room': 'SC',
+        'commercial': 'IC',
+        'inn': 'PO',
+        'hotel': 'HT',
+        'rural': 'CH',
+        'penthouse': 'CO',
+        'other': 'OT',
+    }
+    SUN_POSITION_CHOICES = [
+        ('morning_sun', 'Sol da Manhã'),
+        ('afternoon_sun', 'Sol da Tarde'),
+        ('all_day_sun', 'Sol o Dia Todo'),
+        ('no_direct_sun', 'Sem Sol Direto'),
+    ]
+    DIFFERENTIAL_CHOICES = [
+        ('pets_allowed', 'Aceita pet'),
+        ('near_beach', 'Próximo da praia'),
+        ('near_public_transport', 'Próximo de transporte público'),
+        ('near_schools', 'Próximo de escolas'),
+        ('near_college', 'Próximo de faculdade'),
+        ('near_hospital', 'Próximo de hospital'),
+        ('near_supermarket', 'Próximo de supermercado'),
+        ('near_gym', 'Próximo de academia'),
+        ('elevator', 'Elevador'),
+        ('furnished', 'Mobiliado'),
+    ]
+    EXTERNAL_FEATURE_CHOICES = [
+        ('churrasqueira', 'Churrasqueira'),
+        ('espaco_gourmet', 'Espaço gourmet'),
+        ('piscina', 'Piscina'),
+        ('academia', 'Academia'),
+        ('playground', 'Playground'),
+        ('salao_de_jogos', 'Salão de jogos'),
+        ('salao_de_festas', 'Salão de festas'),
+        ('quadra_poliesportiva', 'Quadra poliesportiva'),
+        ('quintal', 'Quintal'),
+        ('varanda_gourmet', 'Varanda gourmet'),
+        ('varanda', 'Varanda'),
+        ('terraco', 'Terraço'),
+        ('estacionamento', 'Estacionamento'),
+        ('estacionamento_visitante', 'Estacionamento visitante'),
     ]
     TRANSACTION_TYPES = [
         ('sale', 'Venda'),
@@ -161,6 +227,7 @@ class Property(models.Model):
     code = models.CharField(max_length=50, unique=True, verbose_name='Código de Referência (ex: AP0102)')
     title = models.CharField(max_length=255, verbose_name='Título do Anúncio')
     description = models.TextField(blank=True, null=True, verbose_name='Descrição Completa')
+    observations = models.TextField(blank=True, default='', verbose_name='Observações')
     property_type = models.CharField(max_length=20, choices=PROPERTY_TYPES, default='apartment', verbose_name='Tipo de Imóvel')
     transaction_type = models.CharField(max_length=10, choices=TRANSACTION_TYPES, default='sale', verbose_name='Finalidade')
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='available', verbose_name='Status')
@@ -179,6 +246,7 @@ class Property(models.Model):
     neighborhood = models.CharField(max_length=100, verbose_name='Bairro')
     city = models.CharField(max_length=100, default='São Luís', verbose_name='Cidade')
     state = models.CharField(max_length=2, default='MA', verbose_name='UF')
+    cep = models.CharField(max_length=9, blank=True, default='', verbose_name='CEP')
     zip_code = models.CharField(max_length=20, blank=True, null=True, verbose_name='CEP')
 
     # Dimensões e Distribuição
@@ -197,8 +265,10 @@ class Property(models.Model):
     gym = models.BooleanField(default=False, verbose_name='Academia')
     elevator = models.BooleanField(default=False, verbose_name='Elevador')
     morning_sun = models.BooleanField(default=False, verbose_name='Sol da Manhã (Nascente)')
+    sun_position = models.CharField(max_length=20, choices=SUN_POSITION_CHOICES, blank=True, default='', verbose_name='Vista do Sol')
     furnished = models.BooleanField(default=False, verbose_name='Mobiliado / Semi-mobiliado')
     extra_features = models.JSONField(default=list, blank=True, verbose_name='Diferenciais Extras')
+    external_features = models.JSONField(default=list, blank=True, verbose_name='Características Externas')
 
     # Controle de Captação & Proprietário
     owner = models.ForeignKey(
@@ -209,6 +279,7 @@ class Property(models.Model):
         User, on_delete=models.SET_NULL, null=True, blank=True,
         related_name='captured_properties', verbose_name='Corretor Captador'
     )
+    share_with_team = models.BooleanField(default=False, verbose_name='Compartilhar com a equipe')
     is_exclusive = models.BooleanField(default=False, verbose_name='Contrato de Exclusividade')
     exclusivity_start = models.DateField(blank=True, null=True, verbose_name='Início da Exclusividade')
     exclusivity_end = models.DateField(blank=True, null=True, verbose_name='Fim da Exclusividade')
@@ -230,6 +301,148 @@ class Property(models.Model):
 
     def __str__(self):
         return f"[{self.code}] {self.title} - {self.neighborhood} (R$ {self.sale_price if self.sale_price > 0 else self.rental_price})"
+
+    @classmethod
+    def get_prefix_for_type(cls, property_type: str | None) -> str:
+        """Retorna o prefixo de código correspondente ao tipo de imóvel."""
+        return cls.PROPERTY_TYPE_TO_PREFIX.get((property_type or '').strip(), 'IM')
+
+    @classmethod
+    def get_next_code_for_prefix(cls, prefix: str | None) -> str:
+        """Calcula o próximo código sequencial disponível para um prefixo (ex.: AP0001)."""
+        clean_prefix = re.sub(r'[^A-Z]', '', str(prefix or '').strip().upper())[:4] or 'AP'
+        pattern = re.compile(rf'{re.escape(clean_prefix)}(\d+)', re.IGNORECASE)
+        max_num = 0
+        for code in cls.objects.filter(code__istartswith=clean_prefix).values_list('code', flat=True):
+            match = pattern.fullmatch(str(code or '').strip())
+            if match:
+                num = int(match.group(1))
+                if num > max_num:
+                    max_num = num
+        return f'{clean_prefix}{max_num + 1:04d}'
+
+    @staticmethod
+    def _normalize_feature_list(values) -> list[str]:
+        if not values:
+            return []
+        if isinstance(values, str):
+            items = [values]
+        elif isinstance(values, (list, tuple, set)):
+            items = list(values)
+        else:
+            return []
+        seen: set[str] = set()
+        result: list[str] = []
+        for item in items:
+            cleaned = str(item or '').strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                result.append(cleaned)
+        return result
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        update_fields_set = set(update_fields) if update_fields is not None else None
+
+        if update_fields_set is not None and 'zip_code' in update_fields_set and 'cep' not in update_fields_set:
+            formatted_zip = format_cep(self.zip_code)
+            self.cep = formatted_zip
+            if formatted_zip:
+                self.zip_code = formatted_zip
+            update_fields_set.add('cep')
+        else:
+            formatted_cep = format_cep(self.cep)
+            if formatted_cep:
+                self.cep = formatted_cep
+                if not self.zip_code or self.zip_code != formatted_cep:
+                    self.zip_code = formatted_cep
+            elif self.zip_code:
+                self.cep = format_cep(self.zip_code)
+            if update_fields_set is not None and ('cep' in update_fields_set or 'zip_code' in update_fields_set):
+                update_fields_set.update({'cep', 'zip_code'})
+
+        if update_fields_set is not None and 'morning_sun' in update_fields_set and 'sun_position' not in update_fields_set:
+            if self.morning_sun:
+                self.sun_position = 'morning_sun'
+            elif self.sun_position == 'morning_sun':
+                self.sun_position = ''
+            update_fields_set.add('sun_position')
+        else:
+            if self.sun_position == 'morning_sun':
+                self.morning_sun = True
+            elif self.sun_position in ('afternoon_sun', 'all_day_sun', 'no_direct_sun'):
+                self.morning_sun = False
+            elif self.morning_sun and not self.sun_position:
+                self.sun_position = 'morning_sun'
+            if update_fields_set is not None and ('sun_position' in update_fields_set or 'morning_sun' in update_fields_set):
+                update_fields_set.update({'sun_position', 'morning_sun'})
+
+        self.extra_features = self._normalize_feature_list(self.extra_features)
+        self.external_features = self._normalize_feature_list(self.external_features)
+
+        if update_fields_set is not None:
+            kwargs['update_fields'] = list(update_fields_set)
+
+        super().save(*args, **kwargs)
+
+    def get_differential_labels(self) -> list[str]:
+        """Retorna rótulos legíveis e sem duplicatas dos diferenciais ativos do imóvel."""
+        labels: list[str] = []
+        seen: set[str] = set()
+        choices_map = dict(self.DIFFERENTIAL_CHOICES)
+
+        def _add(label: str):
+            text = str(label or '').strip()
+            if text and text not in seen:
+                seen.add(text)
+                labels.append(text)
+
+        if self.sun_position:
+            _add(self.get_sun_position_display())
+        elif self.morning_sun:
+            _add(dict(self.SUN_POSITION_CHOICES).get('morning_sun', 'Sol da Manhã'))
+
+        if self.pets_allowed:
+            _add(choices_map.get('pets_allowed', 'Aceita pet'))
+        if self.elevator:
+            _add(choices_map.get('elevator', 'Elevador'))
+        if self.furnished:
+            _add(choices_map.get('furnished', 'Mobiliado'))
+
+        for item in (self.extra_features or []):
+            key = str(item or '').strip()
+            if not key:
+                continue
+            _add(choices_map.get(key, key))
+
+        return labels
+
+    def get_external_feature_labels(self) -> list[str]:
+        """Retorna rótulos legíveis e sem duplicatas das características externas do imóvel."""
+        labels: list[str] = []
+        seen: set[str] = set()
+        choices_map = dict(self.EXTERNAL_FEATURE_CHOICES)
+
+        def _add(label: str):
+            text = str(label or '').strip()
+            if text and text not in seen:
+                seen.add(text)
+                labels.append(text)
+
+        for item in (self.external_features or []):
+            key = str(item or '').strip()
+            if not key:
+                continue
+            _add(choices_map.get(key, key))
+
+        if self.pool:
+            _add(choices_map.get('piscina', 'Piscina'))
+        if self.gym:
+            _add(choices_map.get('academia', 'Academia'))
+        if self.gourmet_balcony:
+            _add(choices_map.get('varanda_gourmet', 'Varanda gourmet'))
+
+        return labels
 
     def can_view_owner(self, user):
         """Verifica se o usuário pode visualizar os dados de contato do proprietário"""

@@ -74,10 +74,14 @@ from .security import (
     can_edit_person,
     can_edit_property,
     can_edit_whatsapp_template,
+    can_view_property,
+    can_view_property_commission,
     find_person_by_phone,
     get_accessible_persons_qs,
+    get_accessible_properties_qs,
     get_permitted_owners_qs,
     get_safe_redirect_url,
+    get_user_team_id,
     IsApprovedUser,
     is_user_approved,
     is_user_manager,
@@ -104,7 +108,15 @@ from .services.match_engine import (
     get_matching_leads_for_property,
     get_matching_properties_for_lead,
 )
-from .utils import format_brl, normalize_phone, parse_brl_decimal, parse_split_datetime, parse_strict_bool
+from .utils import (
+    format_brl,
+    format_cep,
+    normalize_phone,
+    order_choices_other_last,
+    parse_brl_decimal,
+    parse_split_datetime,
+    parse_strict_bool,
+)
 
 
 # ==========================================
@@ -396,11 +408,20 @@ class StandardPropertyPagination(PageNumberPagination):
 
 class PropertyViewSet(viewsets.ModelViewSet):
     queryset = Property.objects.select_related(
-        'captured_by', 'captured_by__profile', 'owner'
+        'captured_by', 'captured_by__profile', 'captured_by__profile__team', 'owner'
     ).prefetch_related('images').order_by('-created_at')
     serializer_class = PropertySerializer
     permission_classes = [permissions.IsAuthenticated, IsApprovedUser]
     pagination_class = StandardPropertyPagination
+
+    def get_queryset(self):
+        scope = 'all' if is_user_manager(self.request.user) else 'mine_and_team'
+        return (
+            get_accessible_properties_qs(self.request.user, scope=scope)
+            .select_related('captured_by', 'captured_by__profile', 'captured_by__profile__team', 'owner')
+            .prefetch_related('images')
+            .order_by('-created_at')
+        )
 
     def perform_create(self, serializer):
         if not is_user_manager(self.request.user):
@@ -481,8 +502,14 @@ def _parse_property_form(request, owners_qs, valid_statuses, *, current_prop=Non
     """Valida e normaliza campos do formulário completo de imóvel, retornando (cleaned, form_values, errors)."""
     post = request.POST
     errors = []
+    error_tabs: list[str] = []
 
-    code = (post.get('code') or '').strip()
+    def _add_error(message: str, tab: str = 'basic'):
+        errors.append(message)
+        if tab not in error_tabs:
+            error_tabs.append(tab)
+
+    raw_code = (post.get('code') or '').strip()
     title = (post.get('title') or '').strip()
     neighborhood = (post.get('neighborhood') or '').strip()
 
@@ -497,31 +524,54 @@ def _parse_property_form(request, owners_qs, valid_statuses, *, current_prop=Non
     valid_prop_types = dict(Property.PROPERTY_TYPES)
     valid_tx_types = dict(Property.TRANSACTION_TYPES)
 
-    if not code:
-        errors.append('O código de referência do imóvel é obrigatório.')
-    if not title:
-        errors.append('O título do anúncio é obrigatório.')
-    if not neighborhood:
-        errors.append('O bairro do imóvel é obrigatório.')
-    if property_type not in valid_prop_types:
-        errors.append('Tipo de imóvel inválido.')
-    if transaction_type not in valid_tx_types:
-        errors.append('Finalidade do imóvel inválida.')
-    if status_val not in valid_statuses:
-        errors.append('Status do imóvel inválido.')
+    raw_prefix = (post.get('code_prefix') or '').strip().upper()
+    if not raw_prefix:
+        raw_prefix = Property.get_prefix_for_type(property_type)
+    code_prefix = ''.join(ch for ch in raw_prefix if ch.isascii() and ch.isalpha())[:4] or 'AP'
 
-    if code:
+    if raw_code:
+        code = raw_code
         dup_qs = Property.objects.filter(code__iexact=code)
         if current_prop is not None:
             dup_qs = dup_qs.exclude(pk=current_prop.pk)
         if dup_qs.exists():
-            errors.append(f'Já existe outro imóvel cadastrado com o código "{code}".')
+            _add_error(f'Já existe outro imóvel cadastrado com o código "{code}".', 'basic')
+    elif current_prop is None:
+        code = Property.get_next_code_for_prefix(code_prefix)
+    else:
+        code = ''
+        _add_error('O código de referência do imóvel é obrigatório.', 'basic')
+
+    if not title:
+        _add_error('O título do anúncio é obrigatório.', 'basic')
+    if not neighborhood:
+        _add_error('O bairro do imóvel é obrigatório.', 'location')
+    if property_type not in valid_prop_types:
+        _add_error('Tipo de imóvel inválido.', 'basic')
+    if transaction_type not in valid_tx_types:
+        _add_error('Finalidade do imóvel inválida.', 'basic')
+    if status_val not in valid_statuses:
+        _add_error('Status do imóvel inválido.', 'basic')
+
+    raw_cep = (post.get('cep') if 'cep' in post else post.get('zip_code')) or ''
+    raw_cep_str = str(raw_cep).strip()
+    cep_digits = re.sub(r'\D', '', raw_cep_str)
+    if raw_cep_str and len(cep_digits) != 8:
+        _add_error('CEP inválido. Informe 8 dígitos (ex.: 65075-441).', 'location')
+        cep_val = raw_cep_str[:9]
+    else:
+        cep_val = format_cep(raw_cep_str) if cep_digits else ''
+
+    state_val = (post.get('state') or (current_prop.state if current_prop else 'MA')).strip().upper()[:2] or 'MA'
+    complement_val = (post.get('complement') or '').strip()
+    floor_val = (post.get('floor') or '').strip()
+    observations_val = post.get('observations', '')
 
     def _parse_money(field_name, label, default_val=Decimal('0.00')):
         try:
             return parse_brl_decimal(post.get(field_name), default=default_val)
         except ValueError:
-            errors.append(f'{label} inválido.')
+            _add_error(f'{label} inválido.', 'commercial')
             return default_val
 
     sale_price = _parse_money('sale_price', 'Valor de venda')
@@ -534,10 +584,20 @@ def _parse_property_form(request, owners_qs, valid_statuses, *, current_prop=Non
         try:
             usable_area = parse_brl_decimal(raw_area, default=Decimal('0.00'))
         except ValueError:
-            errors.append('Área privativa inválida.')
+            _add_error('Área privativa inválida.', 'features')
             usable_area = Decimal('0.00')
     else:
         usable_area = Decimal('0.00')
+
+    raw_total_area = (post.get('total_area') or '').strip()
+    if raw_total_area != '':
+        try:
+            total_area = parse_brl_decimal(raw_total_area, default=Decimal('0.00'))
+        except ValueError:
+            _add_error('Área total inválida.', 'features')
+            total_area = Decimal('0.00')
+    else:
+        total_area = Decimal('0.00')
 
     default_comm = current_prop.agreed_commission_rate if current_prop else Decimal('5.00')
     raw_comm = (post.get('agreed_commission_rate') or '').strip()
@@ -545,9 +605,9 @@ def _parse_property_form(request, owners_qs, valid_statuses, *, current_prop=Non
         try:
             agreed_commission = parse_brl_decimal(raw_comm, default=default_comm)
             if agreed_commission < Decimal('0.00') or agreed_commission > Decimal('100.00'):
-                errors.append('A comissão acordada deve estar entre 0% e 100%.')
+                _add_error('A comissão acordada deve estar entre 0% e 100%.', 'commercial')
         except ValueError:
-            errors.append('Taxa de comissão acordada inválida.')
+            _add_error('Taxa de comissão acordada inválida.', 'commercial')
             agreed_commission = default_comm
     else:
         agreed_commission = default_comm
@@ -556,13 +616,65 @@ def _parse_property_form(request, owners_qs, valid_statuses, *, current_prop=Non
         try:
             return _parse_strict_non_negative_int(post.get(field_name), label, default=default_val)
         except ValueError as exc:
-            errors.append(str(exc))
+            _add_error(str(exc), 'features')
             return default_val
 
     bedrooms = _parse_int_field('bedrooms', 'Quartos', current_prop.bedrooms if current_prop else 0)
     suites = _parse_int_field('suites', 'Suítes', current_prop.suites if current_prop else 0)
     bathrooms = _parse_int_field('bathrooms', 'Banheiros', current_prop.bathrooms if current_prop else 1)
     parking_spaces = _parse_int_field('parking_spaces', 'Vagas', current_prop.parking_spaces if current_prop else 0)
+
+    sun_val = (post.get('sun_position') or '').strip()
+    if sun_val not in dict(Property.SUN_POSITION_CHOICES):
+        sun_val = ''
+    if sun_val == '' and 'morning_sun' in post:
+        sun_val = 'morning_sun'
+    morning_sun_val = (sun_val == 'morning_sun')
+
+    valid_diff_keys = dict(Property.DIFFERENTIAL_CHOICES)
+    diff_label_to_key = {label.strip().lower(): key for key, label in Property.DIFFERENTIAL_CHOICES}
+    extra_features: list[str] = []
+    seen_extra: set[str] = set()
+    for item in post.getlist('extra_features'):
+        candidate = str(item or '').strip()
+        key = candidate if candidate in valid_diff_keys else diff_label_to_key.get(candidate.lower(), '')
+        if key and key not in seen_extra:
+            seen_extra.add(key)
+            extra_features.append(key)
+
+    for legacy_key in ('pets_allowed', 'elevator', 'furnished'):
+        if legacy_key in post and legacy_key not in seen_extra:
+            seen_extra.add(legacy_key)
+            extra_features.append(legacy_key)
+
+    pets_allowed = ('pets_allowed' in seen_extra) or ('pets_allowed' in post)
+    elevator = ('elevator' in seen_extra) or ('elevator' in post)
+    furnished = ('furnished' in seen_extra) or ('furnished' in post)
+
+    valid_ext_keys = dict(Property.EXTERNAL_FEATURE_CHOICES)
+    ext_label_to_key = {label.strip().lower(): key for key, label in Property.EXTERNAL_FEATURE_CHOICES}
+    external_features: list[str] = []
+    seen_ext: set[str] = set()
+    for item in post.getlist('external_features'):
+        candidate = str(item or '').strip()
+        key = candidate if candidate in valid_ext_keys else ext_label_to_key.get(candidate.lower(), '')
+        if key and key not in seen_ext:
+            seen_ext.add(key)
+            external_features.append(key)
+
+    legacy_ext_map = {
+        'pool': 'piscina',
+        'gym': 'academia',
+        'gourmet_balcony': 'varanda_gourmet',
+    }
+    for legacy_field, ext_key in legacy_ext_map.items():
+        if legacy_field in post and ext_key not in seen_ext:
+            seen_ext.add(ext_key)
+            external_features.append(ext_key)
+
+    pool = ('piscina' in seen_ext) or ('pool' in post)
+    gym = ('academia' in seen_ext) or ('gym' in post)
+    gourmet_balcony = ('varanda_gourmet' in seen_ext) or ('gourmet_balcony' in post)
 
     owner_raw = (post.get('owner') or '').strip()
     owner = None
@@ -576,12 +688,17 @@ def _parse_property_form(request, owners_qs, valid_statuses, *, current_prop=Non
                 owner = current_prop.owner
                 owner_id_int = current_prop.owner_id
         else:
-            errors.append('Proprietário selecionado é inválido.')
+            _add_error('Proprietário selecionado é inválido.', 'commercial')
+
+    share_with_team = 'share_with_team' in post
+    active_tab = error_tabs[0] if error_tabs else ((post.get('active_tab') or 'basic').strip() or 'basic')
+    is_auto_code = (post.get('auto_code') == '1') or (current_prop is None and not raw_code)
 
     cleaned = {
         'code': code,
         'title': title,
         'description': post.get('description', ''),
+        'observations': observations_val,
         'property_type': property_type,
         'transaction_type': transaction_type,
         'sale_price': sale_price,
@@ -592,31 +709,44 @@ def _parse_property_form(request, owners_qs, valid_statuses, *, current_prop=Non
         'neighborhood': neighborhood,
         'street': (post.get('street') or '').strip(),
         'number': (post.get('number') or '').strip(),
+        'complement': complement_val,
         'city': (post.get('city') or (current_prop.city if current_prop else 'São Luís')).strip() or 'São Luís',
+        'state': state_val,
+        'cep': cep_val,
+        'zip_code': cep_val,
         'usable_area': usable_area,
+        'total_area': total_area,
         'bedrooms': bedrooms,
         'suites': suites,
         'bathrooms': bathrooms,
         'parking_spaces': parking_spaces,
+        'floor': floor_val,
         'key_location': (post.get('key_location') or (current_prop.key_location if current_prop else 'Portaria')).strip() or 'Portaria',
         'agreed_commission_rate': agreed_commission,
         'status': status_val,
         'owner': owner,
         'is_exclusive': 'is_exclusive' in post,
         'share_owner_contact': 'share_owner_contact' in post,
-        'morning_sun': 'morning_sun' in post,
-        'gourmet_balcony': 'gourmet_balcony' in post,
-        'pets_allowed': 'pets_allowed' in post,
-        'pool': 'pool' in post,
-        'gym': 'gym' in post,
-        'elevator': 'elevator' in post,
-        'furnished': 'furnished' in post,
+        'share_with_team': share_with_team,
+        'morning_sun': morning_sun_val,
+        'sun_position': sun_val,
+        'gourmet_balcony': gourmet_balcony,
+        'pets_allowed': pets_allowed,
+        'pool': pool,
+        'gym': gym,
+        'elevator': elevator,
+        'furnished': furnished,
+        'extra_features': extra_features,
+        'external_features': external_features,
     }
 
     form_values = {
         'code': post.get('code', ''),
+        'code_prefix': code_prefix,
+        'auto_code': '1' if is_auto_code else '0',
         'title': post.get('title', ''),
         'description': post.get('description', ''),
+        'observations': observations_val,
         'property_type': post.get('property_type', default_prop_type),
         'transaction_type': post.get('transaction_type', default_tx_type),
         'sale_price': post.get('sale_price', ''),
@@ -627,12 +757,17 @@ def _parse_property_form(request, owners_qs, valid_statuses, *, current_prop=Non
         'neighborhood': post.get('neighborhood', ''),
         'street': post.get('street', ''),
         'number': post.get('number', ''),
+        'complement': post.get('complement', current_prop.complement or '' if current_prop else ''),
         'city': post.get('city', current_prop.city if current_prop else 'São Luís'),
+        'state': state_val,
+        'cep': raw_cep_str,
         'usable_area': post.get('usable_area', str(current_prop.usable_area) if current_prop else '0.00'),
+        'total_area': post.get('total_area', str(current_prop.total_area) if current_prop else '0.00'),
         'bedrooms': post.get('bedrooms', str(current_prop.bedrooms) if current_prop else '3'),
         'suites': post.get('suites', str(current_prop.suites) if current_prop else '1'),
         'bathrooms': post.get('bathrooms', str(current_prop.bathrooms) if current_prop else '2'),
         'parking_spaces': post.get('parking_spaces', str(current_prop.parking_spaces) if current_prop else '2'),
+        'floor': post.get('floor', current_prop.floor or '' if current_prop else ''),
         'key_location': post.get('key_location', current_prop.key_location if current_prop else 'Portaria'),
         'agreed_commission_rate': post.get('agreed_commission_rate', str(current_prop.agreed_commission_rate) if current_prop else '5.00'),
         'status': post.get('status', default_status),
@@ -640,16 +775,128 @@ def _parse_property_form(request, owners_qs, valid_statuses, *, current_prop=Non
         'owner_id': owner_id_int,
         'is_exclusive': 'is_exclusive' in post,
         'share_owner_contact': 'share_owner_contact' in post,
-        'morning_sun': 'morning_sun' in post,
-        'gourmet_balcony': 'gourmet_balcony' in post,
-        'pets_allowed': 'pets_allowed' in post,
-        'pool': 'pool' in post,
-        'gym': 'gym' in post,
-        'elevator': 'elevator' in post,
-        'furnished': 'furnished' in post,
+        'share_with_team': share_with_team,
+        'morning_sun': morning_sun_val,
+        'sun_position': sun_val,
+        'gourmet_balcony': gourmet_balcony,
+        'pets_allowed': pets_allowed,
+        'pool': pool,
+        'gym': gym,
+        'elevator': elevator,
+        'furnished': furnished,
+        'extra_features': extra_features,
+        'external_features': external_features,
+        'error_tabs': error_tabs,
+        'active_tab': active_tab,
     }
 
     return cleaned, form_values, errors
+
+
+def _build_property_form_context(
+    owners_qs,
+    *,
+    prop=None,
+    form_errors=None,
+    form_values=None,
+    active_tab=None,
+    error_tabs=None,
+):
+    """Monta o contexto completo para o formulário de criação/edição de imóveis."""
+    if form_values is not None:
+        selected_type = form_values.get('property_type') or (prop.property_type if prop else 'apartment')
+        raw_prefix = str(form_values.get('code_prefix') or '').strip().upper()
+        selected_prefix = ''.join(ch for ch in raw_prefix if ch.isascii() and ch.isalpha())[:4]
+        if not selected_prefix:
+            selected_prefix = Property.get_prefix_for_type(selected_type)
+
+        extra_src = list(form_values.get('extra_features') or [])
+        if form_values.get('pets_allowed') and 'pets_allowed' not in extra_src:
+            extra_src.append('pets_allowed')
+        if form_values.get('elevator') and 'elevator' not in extra_src:
+            extra_src.append('elevator')
+        if form_values.get('furnished') and 'furnished' not in extra_src:
+            extra_src.append('furnished')
+
+        ext_src = list(form_values.get('external_features') or [])
+        if form_values.get('pool') and 'piscina' not in ext_src:
+            ext_src.append('piscina')
+        if form_values.get('gym') and 'academia' not in ext_src:
+            ext_src.append('academia')
+        if form_values.get('gourmet_balcony') and 'varanda_gourmet' not in ext_src:
+            ext_src.append('varanda_gourmet')
+
+        selected_sun_position = str(form_values.get('sun_position') or '').strip()
+        if not selected_sun_position and form_values.get('morning_sun'):
+            selected_sun_position = 'morning_sun'
+    elif prop is not None:
+        selected_type = prop.property_type or 'apartment'
+        match = re.match(r'^([A-Za-z]{1,4})', str(prop.code or '').strip())
+        selected_prefix = match.group(1).upper() if match else Property.get_prefix_for_type(selected_type)
+
+        extra_src = list(prop.extra_features or [])
+        if prop.pets_allowed and 'pets_allowed' not in extra_src:
+            extra_src.append('pets_allowed')
+        if prop.elevator and 'elevator' not in extra_src:
+            extra_src.append('elevator')
+        if prop.furnished and 'furnished' not in extra_src:
+            extra_src.append('furnished')
+
+        ext_src = list(prop.external_features or [])
+        if prop.pool and 'piscina' not in ext_src:
+            ext_src.append('piscina')
+        if prop.gym and 'academia' not in ext_src:
+            ext_src.append('academia')
+        if prop.gourmet_balcony and 'varanda_gourmet' not in ext_src:
+            ext_src.append('varanda_gourmet')
+
+        selected_sun_position = prop.sun_position or ('morning_sun' if prop.morning_sun else '')
+    else:
+        selected_type = 'apartment'
+        selected_prefix = Property.get_prefix_for_type(selected_type)
+        extra_src = []
+        ext_src = []
+        selected_sun_position = ''
+
+    selected_extra_features = list(dict.fromkeys(str(item).strip() for item in extra_src if str(item or '').strip()))
+    selected_external_features = list(dict.fromkeys(str(item).strip() for item in ext_src if str(item or '').strip()))
+    suggested_code = Property.get_next_code_for_prefix(selected_prefix) if prop is None else ''
+
+    resolved_error_tabs = (
+        list(error_tabs)
+        if error_tabs is not None
+        else list((form_values or {}).get('error_tabs') or [])
+    )
+    resolved_active_tab = active_tab or (form_values or {}).get('active_tab') or 'basic'
+    if form_values is not None and (active_tab is not None or error_tabs is not None):
+        form_values = dict(form_values)
+        form_values['active_tab'] = resolved_active_tab
+        form_values['error_tabs'] = resolved_error_tabs
+
+    context = {
+        'property': prop,
+        'owners': owners_qs,
+        'status_choices': Property.STATUS_CHOICES,
+        'property_type_choices': order_choices_other_last(Property.PROPERTY_TYPES),
+        'transaction_type_choices': Property.TRANSACTION_TYPES,
+        'code_prefix_choices': Property.PROPERTY_CODE_PREFIXES,
+        'type_to_prefix_map': Property.PROPERTY_TYPE_TO_PREFIX,
+        'sun_position_choices': Property.SUN_POSITION_CHOICES,
+        'differential_choices': Property.DIFFERENTIAL_CHOICES,
+        'external_feature_choices': Property.EXTERNAL_FEATURE_CHOICES,
+        'selected_prefix': selected_prefix,
+        'suggested_code': suggested_code,
+        'selected_extra_features': selected_extra_features,
+        'selected_external_features': selected_external_features,
+        'selected_sun_position': selected_sun_position,
+        'active_tab': resolved_active_tab,
+        'error_tabs': resolved_error_tabs,
+    }
+    if form_errors is not None:
+        context['form_errors'] = form_errors
+    if form_values is not None:
+        context['form_values'] = form_values
+    return context
 
 
 def _resolve_origin_choice(raw_value, default='manual'):
@@ -742,7 +989,8 @@ def kanban_view(request):
         'current_agent': agent_id,
         'current_trans': transaction_type,
         'is_manager': user_is_mgr,
-        'origin_choices': PropertyLead.ORIGIN_CHOICES,
+        'origin_choices': order_choices_other_last(PropertyLead.ORIGIN_CHOICES),
+        'property_type_choices': order_choices_other_last(PropertyLead.PROPERTY_TYPES),
     }
 
     if request.headers.get('HX-Request'):
@@ -1116,10 +1364,39 @@ def lead_anonymize_lgpd_view(request, pk):
 # ==========================================
 
 @login_required(login_url='crm_login')
+def property_next_code_view(request):
+    """Retorna o próximo código sequencial disponível para o prefixo ou tipo informado."""
+    raw_prefix = (request.GET.get('prefix') or '').strip().upper()
+    if not raw_prefix:
+        raw_prefix = Property.get_prefix_for_type(request.GET.get('property_type', 'apartment'))
+    clean_prefix = ''.join(ch for ch in raw_prefix if ch.isascii() and ch.isalpha())[:4] or 'AP'
+    return JsonResponse({
+        'prefix': clean_prefix,
+        'code': Property.get_next_code_for_prefix(clean_prefix),
+    })
+
+
+@login_required(login_url='crm_login')
 @rate_limit('search_properties', 30, 60, scope='user_or_ip')
 def property_list_view(request):
     """Listagem do Estoque de Imóveis com Filtros Dinâmicos HTMX"""
-    queryset = Property.objects.select_related('captured_by', 'owner').prefetch_related('images')
+    is_manager = is_user_manager(request.user)
+    raw_scope = (request.GET.get('scope') or '').strip().lower()
+    if raw_scope in ('mine', 'team', 'mine_and_team', 'all'):
+        scope = raw_scope
+    elif request.GET.get('my_captures') == 'true':
+        scope = 'mine'
+    else:
+        scope = 'mine'
+
+    if not is_manager and scope == 'all':
+        scope = 'mine_and_team'
+
+    queryset = (
+        get_accessible_properties_qs(request.user, scope=scope)
+        .select_related('captured_by', 'captured_by__profile', 'captured_by__profile__team', 'owner')
+        .prefetch_related('images')
+    )
 
     q = request.GET.get('q', '').strip()
     if q:
@@ -1151,17 +1428,18 @@ def property_list_view(request):
     if is_exclusive == 'true':
         queryset = queryset.filter(is_exclusive=True)
 
-    my_captures = request.GET.get('my_captures', '')
-    if my_captures == 'true' and request.user.is_authenticated:
-        queryset = queryset.filter(captured_by=request.user)
-
     raw_view_mode = (request.GET.get('view_mode') or 'grid').strip().lower()
     view_mode = raw_view_mode if raw_view_mode in ('grid', 'table') else 'grid'
 
     paginator = Paginator(queryset.order_by('-id'), 12)
     page_obj = paginator.get_page(request.GET.get('page', 1))
 
-    neighborhoods = Property.objects.values_list('neighborhood', flat=True).distinct().order_by('neighborhood')
+    neighborhoods = (
+        get_accessible_properties_qs(request.user, scope='all' if is_manager else 'mine_and_team')
+        .values_list('neighborhood', flat=True)
+        .distinct()
+        .order_by('neighborhood')
+    )
 
     context = {
         'properties': page_obj,
@@ -1175,7 +1453,11 @@ def property_list_view(request):
         'current_trans': transaction_type,
         'current_status': status_filter,
         'current_exclusive': is_exclusive,
-        'current_my_captures': my_captures,
+        'current_scope': scope,
+        'current_my_captures': 'true' if scope == 'mine' else request.GET.get('my_captures', ''),
+        'has_team': bool(get_user_team_id(request.user)),
+        'is_manager': is_manager,
+        'property_type_choices': order_choices_other_last(Property.PROPERTY_TYPES),
     }
 
     if request.headers.get('HX-Request'):
@@ -1187,15 +1469,24 @@ def property_list_view(request):
 @login_required(login_url='crm_login')
 def property_detail_view(request, pk):
     """Ficha Completa do Imóvel com Match de Leads Interessados e Proteção de Privacidade"""
-    property_obj = get_object_or_404(Property.objects.prefetch_related('images'), pk=pk)
+    property_obj = get_object_or_404(
+        Property.objects.select_related('captured_by', 'captured_by__profile', 'owner').prefetch_related('images'),
+        pk=pk,
+    )
+    if not can_view_property(request.user, property_obj):
+        raise Http404('Imóvel não encontrado.')
+
     can_view_owner = property_obj.can_view_owner(request.user)
     matching_leads = get_matching_leads_for_property(property_obj, user=request.user)
 
     return render(request, 'properties/detail.html', {
         'property': property_obj,
         'can_view_owner': can_view_owner,
+        'can_view_commission': can_view_property_commission(request.user, property_obj),
         'can_edit_property': can_edit_property(request.user, property_obj),
         'matching_leads': matching_leads,
+        'differential_labels': property_obj.get_differential_labels(),
+        'external_feature_labels': property_obj.get_external_feature_labels(),
     })
 
 
@@ -1219,27 +1510,37 @@ def property_create_view(request):
             return render(
                 request,
                 'properties/form.html',
-                {
-                    'property': None,
-                    'owners': owners_qs,
-                    'status_choices': Property.STATUS_CHOICES,
-                    'property_type_choices': Property.PROPERTY_TYPES,
-                    'transaction_type_choices': Property.TRANSACTION_TYPES,
-                    'form_errors': errors,
-                    'form_values': form_values,
-                },
+                _build_property_form_context(
+                    owners_qs,
+                    prop=None,
+                    form_errors=errors,
+                    form_values=form_values,
+                ),
                 status=400,
             )
 
+        is_auto_code = (request.POST.get('auto_code') == '1') or not (request.POST.get('code') or '').strip()
+        code_prefix = (request.POST.get('code_prefix') or Property.get_prefix_for_type(cleaned['property_type'])).strip().upper()
         images = request.FILES.getlist('images')
         saved_files_in_tx: list[tuple[object, str]] = []
 
         try:
             with transaction.atomic():
-                prop = Property.objects.create(
-                    **cleaned,
-                    captured_by=request.user,
-                )
+                prop = None
+                max_attempts = 5 if is_auto_code else 1
+                for attempt in range(max_attempts):
+                    try:
+                        with transaction.atomic():
+                            prop = Property.objects.create(
+                                **cleaned,
+                                captured_by=request.user,
+                            )
+                        break
+                    except IntegrityError:
+                        if not is_auto_code or attempt == max_attempts - 1:
+                            raise
+                        cleaned['code'] = Property.get_next_code_for_prefix(code_prefix)
+                        form_values['code'] = cleaned['code']
 
                 for idx, img_file in enumerate(images):
                     pimg = PropertyImage.objects.create(
@@ -1254,18 +1555,18 @@ def property_create_view(request):
                 _safe_delete_storage_file(st, fname)
             err_msg = '; '.join(exc.messages) if hasattr(exc, 'messages') else str(exc)
             messages.error(request, err_msg)
+            is_img_error = isinstance(exc, DjangoValidationError)
             return render(
                 request,
                 'properties/form.html',
-                {
-                    'property': None,
-                    'owners': owners_qs,
-                    'status_choices': Property.STATUS_CHOICES,
-                    'property_type_choices': Property.PROPERTY_TYPES,
-                    'transaction_type_choices': Property.TRANSACTION_TYPES,
-                    'form_errors': [err_msg],
-                    'form_values': form_values,
-                },
+                _build_property_form_context(
+                    owners_qs,
+                    prop=None,
+                    form_errors=[err_msg],
+                    form_values=form_values,
+                    active_tab='media' if is_img_error else 'basic',
+                    error_tabs=['media'] if is_img_error else ['basic'],
+                ),
                 status=400,
             )
         except Exception:
@@ -1276,13 +1577,11 @@ def property_create_view(request):
         messages.success(request, f'Imóvel {prop.code} cadastrado com sucesso!')
         return redirect('property_detail', pk=prop.id)
 
-    return render(request, 'properties/form.html', {
-        'property': None,
-        'owners': owners_qs,
-        'status_choices': Property.STATUS_CHOICES,
-        'property_type_choices': Property.PROPERTY_TYPES,
-        'transaction_type_choices': Property.TRANSACTION_TYPES,
-    })
+    return render(
+        request,
+        'properties/form.html',
+        _build_property_form_context(owners_qs, prop=None),
+    )
 
 
 @login_required(login_url='crm_login')
@@ -1361,15 +1660,12 @@ def property_edit_view(request, pk):
             return render(
                 request,
                 'properties/form.html',
-                {
-                    'property': prop,
-                    'owners': owners_qs,
-                    'status_choices': Property.STATUS_CHOICES,
-                    'property_type_choices': Property.PROPERTY_TYPES,
-                    'transaction_type_choices': Property.TRANSACTION_TYPES,
-                    'form_errors': errors,
-                    'form_values': form_values,
-                },
+                _build_property_form_context(
+                    owners_qs,
+                    prop=prop,
+                    form_errors=errors,
+                    form_values=form_values,
+                ),
                 status=400,
             )
 
@@ -1416,18 +1712,18 @@ def property_edit_view(request, pk):
             prop.refresh_from_db()
             err_msg = '; '.join(exc.messages) if hasattr(exc, 'messages') else str(exc)
             messages.error(request, err_msg)
+            is_img_error = isinstance(exc, DjangoValidationError)
             return render(
                 request,
                 'properties/form.html',
-                {
-                    'property': prop,
-                    'owners': owners_qs,
-                    'status_choices': Property.STATUS_CHOICES,
-                    'property_type_choices': Property.PROPERTY_TYPES,
-                    'transaction_type_choices': Property.TRANSACTION_TYPES,
-                    'form_errors': [err_msg],
-                    'form_values': form_values,
-                },
+                _build_property_form_context(
+                    owners_qs,
+                    prop=prop,
+                    form_errors=[err_msg],
+                    form_values=form_values,
+                    active_tab='media' if is_img_error else 'basic',
+                    error_tabs=['media'] if is_img_error else ['basic'],
+                ),
                 status=400,
             )
         except Exception:
@@ -1438,13 +1734,11 @@ def property_edit_view(request, pk):
         messages.success(request, f'Imóvel {prop.code} atualizado com sucesso!')
         return redirect('property_detail', pk=prop.id)
 
-    return render(request, 'properties/form.html', {
-        'property': prop,
-        'owners': owners_qs,
-        'status_choices': Property.STATUS_CHOICES,
-        'property_type_choices': Property.PROPERTY_TYPES,
-        'transaction_type_choices': Property.TRANSACTION_TYPES,
-    })
+    return render(
+        request,
+        'properties/form.html',
+        _build_property_form_context(owners_qs, prop=prop),
+    )
 
 
 @login_required(login_url='crm_login')
@@ -1492,13 +1786,13 @@ def property_quick_create_view(request):
                         lgpd_origin='captacao_rapida',
                     )
 
-            prefix = 'AP' if property_type == 'apartment' else ('CS' if property_type == 'house' else 'IM')
+            prefix = Property.get_prefix_for_type(property_type)
             sale_val = price if transaction_type in ['sale', 'both'] else Decimal('0.00')
             rent_val = price if transaction_type == 'rent' else Decimal('0.00')
 
             prop = None
             for _ in range(10):
-                auto_code = _generate_unique_property_code(prefix)
+                auto_code = Property.get_next_code_for_prefix(prefix)
                 try:
                     with transaction.atomic():
                         prop = Property.objects.create(
@@ -2834,9 +3128,13 @@ def portal_xml_feed_view(request):
         'house': 'Residential / Home',
         'penthouse': 'Residential / Penthouse',
         'land': 'Residential / Land Lot',
+        'commercial_room': 'Commercial / Office',
         'commercial': 'Commercial / Office',
         'studio': 'Residential / Flat',
+        'inn': 'Commercial / Hotel',
+        'hotel': 'Commercial / Hotel',
         'rural': 'Residential / Farm Ranch',
+        'other': 'Residential / Other',
     }
     portal_media_base = getattr(settings, 'PORTAL_MEDIA_BASE_URL', '').rstrip('/')
     contact_email = (getattr(settings, 'PORTAL_CONTACT_EMAIL', '') or '').strip() or 'contato@imobicrm.com.br'
@@ -3111,7 +3409,7 @@ def contact_list_view(request):
         'q': q,
         'current_type': client_type,
         'current_agent': agent_id,
-        'client_types': Person.CLIENT_TYPES,
+        'client_types': order_choices_other_last(Person.CLIENT_TYPES),
         'agents': User.objects.filter(is_active=True).order_by('first_name', 'username'),
         'total': qs.count(),
         'is_manager': user_is_mgr,
@@ -3191,12 +3489,12 @@ def contact_create_view(request):
 
     return render(request, 'contacts/form.html', {
         'contact': None,
-        'client_types': Person.CLIENT_TYPES,
+        'client_types': order_choices_other_last(Person.CLIENT_TYPES),
         'agents': User.objects.filter(is_active=True).order_by('first_name', 'username'),
         'form_title': 'Novo Contato',
         'form_action': 'contact_create',
         'is_manager': user_is_mgr,
-        'origin_choices': PropertyLead.ORIGIN_CHOICES,
+        'origin_choices': order_choices_other_last(PropertyLead.ORIGIN_CHOICES),
         'selected_origin': 'manual',
         'origin_is_custom': False,
         'legal_basis_choices': Person.LEGAL_BASIS_CHOICES,
@@ -3317,12 +3615,12 @@ def contact_edit_view(request, pk):
 
     return render(request, 'contacts/form.html', {
         'contact': person,
-        'client_types': Person.CLIENT_TYPES,
+        'client_types': order_choices_other_last(Person.CLIENT_TYPES),
         'agents': User.objects.filter(is_active=True).order_by('first_name', 'username'),
         'form_title': f'Editar — {person.name}',
         'form_action': 'contact_edit',
         'is_manager': user_is_mgr,
-        'origin_choices': PropertyLead.ORIGIN_CHOICES,
+        'origin_choices': order_choices_other_last(PropertyLead.ORIGIN_CHOICES),
         'selected_origin': selected_origin,
         'origin_is_custom': origin_is_custom,
         'legal_basis_choices': Person.LEGAL_BASIS_CHOICES,
@@ -3376,8 +3674,9 @@ def contact_detail_view(request, pk):
         'contact_origin_label': _get_origin_label(person.lgpd_origin),
         'revealed_document': revealed_document,
         'revealed_cpf': revealed_cpf,
-        'transaction_choices': ClientPreference.TRANSACTION_CHOICES,
-        'payment_method_choices': ClientPreference.PAYMENT_METHODS,
+        'transaction_choices': order_choices_other_last(ClientPreference.TRANSACTION_CHOICES),
+        'payment_method_choices': order_choices_other_last(ClientPreference.PAYMENT_METHODS),
+        'property_type_choices': order_choices_other_last(Property.PROPERTY_TYPES),
     })
 
 

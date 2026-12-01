@@ -5,7 +5,7 @@ from django.core.exceptions import PermissionDenied
 from django.db.models import Q
 from django.utils.html import format_html
 from .models import (
-    UserProfile, Person, Company, ClientPreference,
+    Team, UserProfile, Person, Company, ClientPreference,
     Property, PropertyImage,
     Pipeline, Stage, PropertyLead,
     Activity, InteractionLog,
@@ -48,10 +48,17 @@ class ManagerOnlyAdminMixin:
         return super().has_delete_permission(request, obj) and is_user_manager(request.user)
 
 
+@admin.register(Team)
+class TeamAdmin(ManagerOnlyAdminMixin, admin.ModelAdmin):
+    list_display = ['name', 'is_active', 'created_at']
+    list_filter = ['is_active']
+    search_fields = ['name']
+
+
 @admin.register(UserProfile)
 class UserProfileAdmin(ManagerOnlyAdminMixin, admin.ModelAdmin):
-    list_display = ['user', 'role', 'is_approved', 'google_sub', 'creci', 'phone', 'created_at']
-    list_filter = ['role', 'is_approved']
+    list_display = ['user', 'role', 'team', 'is_approved', 'google_sub', 'creci', 'phone', 'created_at']
+    list_filter = ['role', 'team', 'is_approved']
     search_fields = ['user__username', 'user__first_name', 'user__last_name', 'creci', 'phone']
 
 
@@ -251,29 +258,36 @@ class PropertyImageInline(admin.TabularInline):
 class PropertyAdmin(admin.ModelAdmin):
     list_display = [
         'code', 'title', 'property_type', 'transaction_type', 'neighborhood',
-        'sale_price', 'rental_price', 'status', 'is_exclusive', 'captured_by'
+        'sale_price', 'rental_price', 'status', 'is_exclusive', 'share_with_team', 'captured_by'
     ]
-    list_filter = ['property_type', 'transaction_type', 'status', 'is_exclusive', 'neighborhood', 'city']
+    list_filter = ['property_type', 'transaction_type', 'status', 'is_exclusive', 'share_with_team', 'neighborhood', 'city']
     search_fields = ['code', 'title', 'neighborhood', 'street', 'building_name', 'description']
     inlines = [PropertyImageInline]
     fieldsets = (
         ('Identificação e Tipo', {
-            'fields': ('code', 'title', 'description', 'property_type', 'transaction_type', 'status')
+            'fields': ('code', 'title', 'description', 'observations', 'property_type', 'transaction_type', 'status')
         }),
         ('Valores Financeiros', {
             'fields': ('sale_price', 'rental_price', 'condo_fee', 'iptu')
         }),
         ('Endereço e Localização', {
-            'fields': ('building_name', 'street', 'number', 'complement', 'neighborhood', 'city', 'state', 'zip_code')
+            'fields': ('building_name', 'street', 'number', 'complement', 'neighborhood', 'city', 'state', 'cep', 'zip_code')
         }),
         ('Características e Dimensões', {
             'fields': ('usable_area', 'total_area', 'bedrooms', 'suites', 'bathrooms', 'parking_spaces', 'floor')
         }),
         ('Diferenciais', {
-            'fields': ('pets_allowed', 'gourmet_balcony', 'pool', 'gym', 'elevator', 'morning_sun', 'furnished', 'extra_features')
+            'fields': (
+                'sun_position', 'pets_allowed', 'gourmet_balcony', 'pool', 'gym',
+                'elevator', 'morning_sun', 'furnished', 'extra_features', 'external_features'
+            )
         }),
         ('Controle de Captação e Chaves', {
-            'fields': ('owner', 'captured_by', 'is_exclusive', 'exclusivity_start', 'exclusivity_end', 'agreed_commission_rate', 'share_owner_contact', 'key_location')
+            'fields': (
+                'owner', 'captured_by', 'share_with_team', 'is_exclusive',
+                'exclusivity_start', 'exclusivity_end', 'agreed_commission_rate',
+                'share_owner_contact', 'key_location'
+            )
         }),
     )
 
