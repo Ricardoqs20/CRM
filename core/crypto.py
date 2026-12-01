@@ -1,4 +1,6 @@
 import base64
+import hashlib
+import hmac
 import logging
 import re
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
@@ -289,6 +291,20 @@ def mask_email(val) -> str:
     else:
         masked_local = local[:2] + '***'
     return f'{masked_local}@{domain}'
+
+
+def compute_blind_index(val) -> str:
+    """Calcula blind index determinístico (HMAC-SHA256) sobre dígitos de CPF/CNPJ."""
+    digits = re.sub(r'\D', '', str(val or ''))
+    if not digits:
+        return ''
+    materials = _get_key_materials()
+    key_material = materials[0] if materials else 'imobicrm-default-blind-index-key'
+    return hmac.new(
+        key_material.encode('utf-8'),
+        b'imobicrm-doc-bidx-v1:' + digits.encode('utf-8'),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 class EncryptedTextField(models.TextField):

@@ -1,6 +1,6 @@
 from django.db import models
 from django.contrib.auth.models import User
-from core.crypto import EncryptedCharField, mask_document
+from core.crypto import EncryptedCharField, compute_blind_index, mask_document
 
 
 class Person(models.Model):
@@ -25,7 +25,9 @@ class Person(models.Model):
     phone = models.CharField(max_length=50, blank=True, default='', verbose_name='Telefone / WhatsApp')
     secondary_phone = models.CharField(max_length=50, blank=True, null=True, verbose_name='Telefone Secundário')
     document = EncryptedCharField(max_length=255, blank=True, null=True, verbose_name='CPF / CNPJ')
+    document_hash = models.CharField(max_length=64, blank=True, default='', db_index=True, editable=False, verbose_name='Índice Cego Documento')
     cpf = EncryptedCharField(max_length=255, blank=True, null=True, verbose_name='CPF')
+    cpf_hash = models.CharField(max_length=64, blank=True, default='', db_index=True, editable=False, verbose_name='Índice Cego CPF')
     profession = models.CharField(max_length=120, blank=True, null=True, verbose_name='Profissão')
     birth_date = models.DateField(blank=True, null=True, verbose_name='Data de Nascimento')
     client_type = models.CharField(max_length=20, choices=CLIENT_TYPES, default='buyer', blank=True, verbose_name='Tipo de Contato')
@@ -50,6 +52,23 @@ class Person(models.Model):
         verbose_name = 'Contato / Cliente'
         verbose_name_plural = 'Contatos e Clientes'
         ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['assigned_agent', 'created_at'], name='person_agent_created_idx'),
+            models.Index(fields=['client_type', 'created_at'], name='person_type_created_idx'),
+        ]
+
+    def save(self, *args, **kwargs):
+        self.document_hash = compute_blind_index(self.document)
+        self.cpf_hash = compute_blind_index(self.cpf)
+        update_fields = kwargs.get('update_fields')
+        if update_fields is not None:
+            uf = set(update_fields)
+            if 'document' in uf:
+                uf.add('document_hash')
+            if 'cpf' in uf:
+                uf.add('cpf_hash')
+            kwargs['update_fields'] = list(uf)
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.name} ({self.get_client_type_display()} - {self.phone})"
@@ -99,17 +118,23 @@ class Company(models.Model):
 class ClientPreference(models.Model):
     """Bloco de Preferências Detalhado do Cliente para Cruzamento (Match)"""
     TRANSACTION_CHOICES = [
-        ('buy', 'Comprar'),
-        ('rent', 'Alugar'),
-        ('invest', 'Investir'),
+        ('buy', 'Compra / Venda'),
+        ('rent', 'Locação'),
+        ('invest', 'Investimento'),
+        ('both', 'Ambos (Compra e Locação)'),
     ]
     PAYMENT_METHODS = [
         ('any', 'Qualquer / Indiferente'),
         ('cash', 'À Vista (Recursos Próprios)'),
         ('financing', 'Financiamento Bancário'),
+        ('consortium', 'Consórcio'),
         ('exchange', 'Aceita Permuta'),
-        ('installments', 'Direto com a Construtora'),
+        ('installments', 'Parcelamento Direto / Construtora'),
     ]
+    LEGACY_PAYMENT_METHOD_MAP = {
+        'trade_in': 'exchange',
+        'installment': 'installments',
+    }
 
     person = models.OneToOneField(Person, on_delete=models.CASCADE, related_name='preferences', verbose_name='Cliente')
     transaction_type = models.CharField(max_length=10, choices=TRANSACTION_CHOICES, default='buy', verbose_name='Tipo de Negócio')
@@ -153,6 +178,25 @@ class ClientPreference(models.Model):
     class Meta:
         verbose_name = 'Preferência do Cliente'
         verbose_name_plural = 'Preferências dos Clientes'
+
+    @classmethod
+    def normalize_preference_values(cls, transaction_type: str | None, payment_method: str | None) -> tuple[str, str]:
+        """Normaliza códigos de finalidade e forma de pagamento, mapeando valores legados."""
+        tx = (transaction_type or 'buy').strip()
+        if tx not in dict(cls.TRANSACTION_CHOICES):
+            tx = 'buy'
+        pm = (payment_method or 'any').strip()
+        pm = cls.LEGACY_PAYMENT_METHOD_MAP.get(pm, pm)
+        if pm not in dict(cls.PAYMENT_METHODS):
+            pm = 'any'
+        return tx, pm
+
+    def save(self, *args, **kwargs):
+        self.transaction_type, self.payment_method = self.normalize_preference_values(
+            self.transaction_type,
+            self.payment_method,
+        )
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"Preferências de {self.person.name} ({self.get_transaction_type_display()})"

@@ -1,7 +1,15 @@
 import urllib.parse
 from decimal import Decimal
-from core.models import Property, PropertyLead
+from django.db.models import Q
+from core.models import ClientPreference, Property, PropertyLead
 from core.security import is_user_manager
+
+
+def _get_client_preferences(lead):
+    try:
+        return lead.client.preferences
+    except (ClientPreference.DoesNotExist, AttributeError):
+        return None
 
 
 def calculate_match_score(lead, property_obj):
@@ -12,19 +20,28 @@ def calculate_match_score(lead, property_obj):
     if property_obj.status in ['sold', 'rented', 'inactive']:
         return 0, []
 
-    if lead.transaction_type == 'buy' and property_obj.transaction_type not in ['sale', 'both']:
+    if lead.transaction_type in ('buy', 'invest') and property_obj.transaction_type not in ('sale', 'both'):
         return 0, []
-    if lead.transaction_type == 'rent' and property_obj.transaction_type not in ['rent', 'both']:
+    if lead.transaction_type == 'rent' and property_obj.transaction_type not in ('rent', 'both'):
         return 0, []
+
+    pref = _get_client_preferences(lead)
+    prop_price = property_obj.sale_price if lead.transaction_type in ['buy', 'invest'] else property_obj.rental_price
+
+    if pref:
+        if pref.elevator and not property_obj.elevator:
+            return 0, []
+        if pref.min_suites and property_obj.suites < pref.min_suites:
+            return 0, []
+        if pref.min_bathrooms and property_obj.bathrooms < pref.min_bathrooms:
+            return 0, []
+        if pref.min_price and pref.min_price > 0 and prop_price > 0 and prop_price < pref.min_price:
+            return 0, []
 
     score = 0
     reasons = []
 
-    pref = getattr(lead.client, 'preferences', None)
-
     # 1. PONTUAÇÃO DE PREÇO (Peso Máximo: 40 pontos com margem de 10% a 15%)
-    prop_price = property_obj.sale_price if lead.transaction_type in ['buy', 'invest'] else property_obj.rental_price
-
     max_budget = Decimal('0.00')
     if pref and pref.max_price > 0:
         max_budget = pref.max_price
@@ -42,7 +59,7 @@ def calculate_match_score(lead, property_obj):
             score += 15
             reasons.append("Até 15% acima do orçamento")
         else:
-            score += 0
+            return 0, []
     else:
         score += 35
 
@@ -135,6 +152,9 @@ def calculate_match_score(lead, property_obj):
     else:
         score += 10
 
+    if pref and pref.elevator:
+        reasons.append("Com elevador")
+
     score = max(0, min(100, score))
     return score, reasons
 
@@ -165,6 +185,37 @@ def get_matching_properties_for_lead(lead, limit=6, min_score=40):
     """Retorna os melhores imóveis para um lead específico, ordenados por pontuação de match decrescente."""
     available_properties = Property.objects.exclude(status__in=['sold', 'rented', 'inactive']).prefetch_related('images')
 
+    if lead.transaction_type in ('buy', 'invest'):
+        available_properties = available_properties.filter(transaction_type__in=['sale', 'both'])
+    elif lead.transaction_type == 'rent':
+        available_properties = available_properties.filter(transaction_type__in=['rent', 'both'])
+
+    pref = _get_client_preferences(lead)
+    price_field = 'sale_price' if lead.transaction_type in ('buy', 'invest') else 'rental_price'
+
+    max_budget = Decimal('0.00')
+    if pref and pref.max_price > 0:
+        max_budget = pref.max_price
+    elif lead.budget > 0:
+        max_budget = lead.budget
+
+    if pref:
+        if pref.elevator:
+            available_properties = available_properties.filter(elevator=True)
+        if pref.min_suites:
+            available_properties = available_properties.filter(suites__gte=pref.min_suites)
+        if pref.min_bathrooms:
+            available_properties = available_properties.filter(bathrooms__gte=pref.min_bathrooms)
+        if pref.min_price and pref.min_price > 0:
+            available_properties = available_properties.filter(
+                Q(**{price_field: 0}) | Q(**{f'{price_field}__gte': pref.min_price})
+            )
+
+    if max_budget > 0:
+        available_properties = available_properties.filter(
+            Q(**{price_field: 0}) | Q(**{f'{price_field}__lte': max_budget * Decimal('1.15')})
+        )
+
     matches = []
     interested_ids = set(lead.interested_properties.values_list('id', flat=True))
 
@@ -188,9 +239,22 @@ def get_matching_leads_for_property(property_obj, limit=6, min_score=40, user=No
     Retorna os leads mais compatíveis para uma propriedade específica (usado na ficha do imóvel).
     Quando user é informado e não é gestor/admin, isola estritamente aos leads da carteira do corretor.
     """
+    if property_obj.status in ['sold', 'rented', 'inactive']:
+        return []
+
     open_leads = PropertyLead.objects.filter(status='open').select_related('client', 'client__preferences', 'agent')
     if user is not None and not is_user_manager(user):
         open_leads = open_leads.filter(agent=user)
+
+    if property_obj.transaction_type == 'sale':
+        open_leads = open_leads.filter(transaction_type__in=['buy', 'invest'])
+    elif property_obj.transaction_type == 'rent':
+        open_leads = open_leads.filter(transaction_type='rent')
+
+    if not property_obj.elevator:
+        open_leads = open_leads.exclude(client__preferences__elevator=True)
+    open_leads = open_leads.exclude(client__preferences__min_suites__gt=property_obj.suites)
+    open_leads = open_leads.exclude(client__preferences__min_bathrooms__gt=property_obj.bathrooms)
 
     matches = []
     for lead in open_leads:

@@ -1,12 +1,17 @@
+import logging
 import os
 from io import BytesIO
 
 from PIL import Image, UnidentifiedImageError
 from django.core.exceptions import ValidationError
 from django.core.files.base import ContentFile
-from django.db import models
+from django.db import models, transaction
+from django.db.models.signals import post_delete
+from django.dispatch import receiver
 from django.contrib.auth.models import User
 from .clients import Person
+
+logger = logging.getLogger(__name__)
 
 
 ALLOWED_IMAGE_FORMATS = {'JPEG', 'PNG', 'WEBP'}
@@ -162,6 +167,10 @@ class Property(models.Model):
         verbose_name = 'Imóvel'
         verbose_name_plural = 'Imóveis (Estoque)'
         ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['captured_by', 'status', 'created_at'], name='prop_captor_status_idx'),
+            models.Index(fields=['status', 'transaction_type'], name='prop_status_tx_idx'),
+        ]
 
     def __str__(self):
         return f"[{self.code}] {self.title} - {self.neighborhood} (R$ {self.sale_price if self.sale_price > 0 else self.rental_price})"
@@ -203,8 +212,31 @@ class PropertyImage(models.Model):
 
     def save(self, *args, **kwargs):
         """Valida, converte e redimensiona a imagem usando Pillow antes de salvar."""
-        if self.image and (self._state.adding or not getattr(self.image, '_committed', True)):
+        update_fields = kwargs.get('update_fields')
+        should_process_image = (
+            (update_fields is None or 'image' in update_fields)
+            and self.image
+            and (self._state.adding or not getattr(self.image, '_committed', True))
+        )
+        if should_process_image:
             normalized_name, processed_file = validate_and_process_property_image(self.image)
             self.image.save(normalized_name, processed_file, save=False)
         super().save(*args, **kwargs)
+
+
+@receiver(post_delete, sender=PropertyImage)
+def delete_property_image_file_on_commit(sender, instance, **kwargs):
+    """Remove o arquivo físico do storage após commit bem-sucedido da exclusão."""
+    file_name = instance.image.name if instance.image else ''
+    storage = instance.image.storage if instance.image else None
+    if not (file_name and storage):
+        return
+
+    def _delete_file():
+        try:
+            storage.delete(file_name)
+        except Exception as exc:
+            logger.warning('Falha ao remover arquivo de imagem %s do storage: %s', file_name, exc)
+
+    transaction.on_commit(_delete_file)
 

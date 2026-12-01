@@ -36,7 +36,10 @@ from django.views.decorators.http import require_POST
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError as DRFValidationError
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
+
+from .crypto import compute_blind_index
 
 from .models import (
     Activity,
@@ -108,7 +111,7 @@ class PersonViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        return get_accessible_persons_qs(self.request.user)
+        return get_accessible_persons_qs(self.request.user).select_related('assigned_agent', 'preferences')
 
     def perform_create(self, serializer):
         extra = {}
@@ -269,10 +272,19 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
         })
 
 
+class StandardPropertyPagination(PageNumberPagination):
+    page_size = 25
+    page_size_query_param = 'page_size'
+    max_page_size = 100
+
+
 class PropertyViewSet(viewsets.ModelViewSet):
-    queryset = Property.objects.all()
+    queryset = Property.objects.select_related(
+        'captured_by', 'captured_by__profile', 'owner'
+    ).prefetch_related('images').order_by('-created_at')
     serializer_class = PropertySerializer
     permission_classes = [permissions.IsAuthenticated]
+    pagination_class = StandardPropertyPagination
 
     def perform_create(self, serializer):
         if not is_user_manager(self.request.user):
@@ -1250,7 +1262,7 @@ def property_edit_view(request, pk):
                 if not prop.images.filter(is_featured=True).exists() and prop.images.exists():
                     first_img = prop.images.first()
                     first_img.is_featured = True
-                    first_img.save()
+                    first_img.save(update_fields=['is_featured'])
         except (DjangoValidationError, IntegrityError) as exc:
             prop.refresh_from_db()
             err_msg = '; '.join(exc.messages) if hasattr(exc, 'messages') else str(exc)
@@ -1524,7 +1536,7 @@ def visit_schedule_create_view(request):
                     visit_property=prop,
                     agent=agent,
                     scheduled_date=scheduled_date,
-                    status='confirmed',
+                    status='scheduled',
                     meeting_point=meeting_point,
                     key_status=key_status,
                     key_withdrawn_at=now if key_status == 'with_agent' else None,
@@ -1586,7 +1598,7 @@ def visit_create_from_lead_view(request, lead_id):
                 visit_property=prop,
                 agent=lead.agent or request.user,
                 scheduled_date=scheduled_date,
-                status='confirmed',
+                status='scheduled',
                 meeting_point=meeting_point,
                 key_status='concierge'
             )
@@ -1615,6 +1627,99 @@ def visit_create_from_lead_view(request, lead_id):
         return redirect('kanban')
 
     return redirect('kanban')
+
+
+@login_required(login_url='crm_login')
+@require_POST
+def visit_update_status_view(request, visit_id):
+    """Atualiza o ciclo de vida da visita (confirmar, concluir com feedback, cancelar ou no_show)."""
+    visit = get_object_or_404(PropertyVisit.objects.select_related('lead', 'visit_property', 'agent'), pk=visit_id)
+    if not can_access_visit(request.user, visit):
+        raise Http404("Visita não encontrada na sua carteira.")
+
+    safe_ref = get_safe_redirect_url(request, request.META.get('HTTP_REFERER'), reverse('visit_schedule'))
+    wants_json = 'application/json' in request.headers.get('Accept', '')
+
+    action = (request.POST.get('action') or request.POST.get('status') or '').strip().lower()
+    action_map = {
+        'confirm': 'confirmed',
+        'confirmed': 'confirmed',
+        'complete': 'completed',
+        'completed': 'completed',
+        'cancel': 'canceled',
+        'canceled': 'canceled',
+        'no_show': 'no_show',
+    }
+    target_status = action_map.get(action)
+    if not target_status:
+        err_msg = 'Ação de status da visita inválida.'
+        if wants_json:
+            return JsonResponse({'error': err_msg}, status=400)
+        messages.error(request, err_msg)
+        return redirect(safe_ref)
+
+    if visit.status in ('completed', 'canceled', 'no_show'):
+        err_msg = (
+            f'Esta visita já está com status "{visit.get_status_display()}" '
+            'e não pode ser alterada novamente.'
+        )
+        if wants_json:
+            return JsonResponse({'error': err_msg}, status=400)
+        messages.error(request, err_msg)
+        return redirect(safe_ref)
+
+    update_fields = ['status', 'updated_at']
+    visit.status = target_status
+
+    if target_status == 'completed':
+        raw_rating = (request.POST.get('client_rating') or '').strip()
+        if raw_rating:
+            try:
+                rating_val = int(raw_rating)
+                if 1 <= rating_val <= 5:
+                    visit.client_rating = rating_val
+                    update_fields.append('client_rating')
+            except (TypeError, ValueError):
+                pass
+
+        for text_field in ('feedback_notes', 'proposal_details', 'rejection_reason'):
+            if text_field in request.POST:
+                text_val = (request.POST.get(text_field) or '').strip()
+                if text_val:
+                    setattr(visit, text_field, text_val)
+                    update_fields.append(text_field)
+
+        if 'will_make_proposal' in request.POST:
+            visit.will_make_proposal = parse_strict_bool(request.POST.get('will_make_proposal'), default=False)
+            update_fields.append('will_make_proposal')
+
+    with transaction.atomic():
+        visit.save(update_fields=update_fields)
+
+        if target_status == 'completed':
+            log_action_type = 'visit_completed'
+            log_parts = [f"Visita ao imóvel [{visit.visit_property.code}] marcada como REALIZADA."]
+            if visit.client_rating:
+                log_parts.append(f"Avaliação: {visit.client_rating}/5.")
+            if visit.feedback_notes:
+                log_parts.append(f"Feedback: {visit.feedback_notes}")
+            log_content = ' '.join(log_parts)
+            success_msg = f'Visita ao imóvel {visit.visit_property.code} concluída com sucesso!'
+        else:
+            log_action_type = 'status_change'
+            status_label = dict(PropertyVisit.STATUS_CHOICES).get(target_status, target_status)
+            log_content = f"Status da visita ao imóvel [{visit.visit_property.code}] alterado para: {status_label}."
+            success_msg = f'Status da visita atualizado para "{status_label}".'
+
+        InteractionLog.objects.create(
+            lead=visit.lead,
+            user=request.user,
+            action_type=log_action_type,
+            content=log_content,
+        )
+
+    messages.success(request, success_msg)
+    return redirect(safe_ref)
 
 
 @login_required(login_url='crm_login')
@@ -2736,25 +2841,16 @@ def contact_list_view(request):
     q = request.GET.get('q', '').strip()
     if q:
         q_digits = re.sub(r'\D', '', q)
-        matched_doc_ids = []
-        if len(q_digits) >= 3:
-            for person_obj in base_qs.filter(Q(document__isnull=False) | Q(cpf__isnull=False)):
-                doc_plain = person_obj.document or ''
-                cpf_plain = person_obj.cpf or ''
-                doc_digits = re.sub(r'\D', '', doc_plain)
-                cpf_digits = re.sub(r'\D', '', cpf_plain)
-                if (
-                    (doc_plain and (q.lower() in doc_plain.lower() or q_digits in doc_digits))
-                    or (cpf_plain and (q.lower() in cpf_plain.lower() or q_digits in cpf_digits))
-                ):
-                    matched_doc_ids.append(person_obj.id)
-
-        qs = base_qs.filter(
-            Q(name__icontains=q) |
-            Q(email__icontains=q) |
-            Q(phone__icontains=q) |
-            Q(id__in=matched_doc_ids)
+        search_filter = (
+            Q(name__icontains=q)
+            | Q(email__icontains=q)
+            | Q(phone__icontains=q)
         )
+        if len(q_digits) >= 3:
+            doc_bidx = compute_blind_index(q_digits)
+            if doc_bidx:
+                search_filter = search_filter | Q(document_hash=doc_bidx) | Q(cpf_hash=doc_bidx)
+        qs = base_qs.filter(search_filter)
 
     context = {
         'contacts': qs.order_by('-created_at'),
@@ -2994,6 +3090,8 @@ def contact_detail_view(request, pk):
         'contact_origin_label': _get_origin_label(person.lgpd_origin),
         'revealed_document': revealed_document,
         'revealed_cpf': revealed_cpf,
+        'transaction_choices': ClientPreference.TRANSACTION_CHOICES,
+        'payment_method_choices': ClientPreference.PAYMENT_METHODS,
     })
 
 
@@ -3027,13 +3125,18 @@ def client_preferences_save_view(request, person_id):
         messages.error(request, str(exc))
         return redirect(safe_ref)
 
+    tx_type, pay_method = ClientPreference.normalize_preference_values(
+        request.POST.get('transaction_type'),
+        request.POST.get('payment_method'),
+    )
+
     defaults = {
-        'transaction_type': request.POST.get('transaction_type', 'buy'),
+        'transaction_type': tx_type,
         'property_types': property_types,
         'preferred_locations': preferred_locations,
         'min_price': min_price,
         'max_price': max_price,
-        'payment_method': request.POST.get('payment_method', 'cash'),
+        'payment_method': pay_method,
         'min_bedrooms': min_bedrooms,
         'min_suites': min_suites,
         'min_parking_spaces': min_parking_spaces,

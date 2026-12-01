@@ -120,6 +120,10 @@ class PropertyLead(models.Model):
         verbose_name = 'Lead Imobiliário'
         verbose_name_plural = 'Leads Imobiliários'
         ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['agent', 'status', 'created_at'], name='lead_agent_status_idx'),
+            models.Index(fields=['status', 'closed_at'], name='lead_status_closed_idx'),
+        ]
 
     def __str__(self):
         return f"{self.title} - {self.client.name} (R$ {self.budget})"

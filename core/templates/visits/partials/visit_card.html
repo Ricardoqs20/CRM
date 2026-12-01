@@ -42,6 +42,88 @@
     </div>
     {% endif %}
 
+    {% if visit.status == 'completed' and visit.feedback_notes %}
+    <div class="px-2 py-1.5 bg-slate-100/80 border border-slate-200 rounded-lg text-[11px] text-slate-600 space-y-0.5">
+        <div class="flex items-center justify-between gap-2 text-[10px] font-semibold text-slate-700">
+            <span class="inline-flex items-center gap-1">
+                <i data-lucide="message-square" class="w-3 h-3 text-slate-500 shrink-0"></i>
+                <span>Feedback</span>
+            </span>
+            {% if visit.client_rating %}
+            <span class="text-[#01125B] font-bold tabular-nums">{{ visit.client_rating }}/5</span>
+            {% endif %}
+        </div>
+        <p class="leading-snug text-slate-600 line-clamp-2 break-words">{{ visit.feedback_notes }}</p>
+    </div>
+    {% endif %}
+
+    {% if visit.status == 'scheduled' or visit.status == 'confirmed' %}
+    <div x-data="{ completeOpen: false }" class="pt-2 border-t border-slate-100 space-y-2">
+        <div class="flex items-center flex-wrap gap-1.5">
+            {% if visit.status == 'scheduled' %}
+            <form method="POST" action="{% url 'visit_update_status' visit.id %}" class="inline">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="confirm">
+                <button type="submit"
+                        class="bg-[#01125B] hover:bg-[#01125B]/90 text-white px-2 py-1 rounded-md text-[10px] font-bold inline-flex items-center gap-1 transition whitespace-nowrap">
+                    <i data-lucide="check" class="w-3 h-3"></i>
+                    <span>Confirmar</span>
+                </button>
+            </form>
+            {% endif %}
+
+            <button type="button" @click="completeOpen = !completeOpen"
+                    class="bg-emerald-600 hover:bg-emerald-700 text-white px-2 py-1 rounded-md text-[10px] font-bold inline-flex items-center gap-1 transition whitespace-nowrap">
+                <i data-lucide="check-circle-2" class="w-3 h-3"></i>
+                <span>Concluir</span>
+            </button>
+
+            <form method="POST" action="{% url 'visit_update_status' visit.id %}" class="inline">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="cancel">
+                <button type="submit"
+                        class="bg-white hover:bg-red-50 text-red-600 border border-red-200 px-2 py-1 rounded-md text-[10px] font-bold inline-flex items-center gap-1 transition whitespace-nowrap">
+                    <i data-lucide="x" class="w-3 h-3"></i>
+                    <span>Cancelar</span>
+                </button>
+            </form>
+        </div>
+
+        <form x-show="completeOpen" x-cloak method="POST" action="{% url 'visit_update_status' visit.id %}"
+              class="p-2 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="complete">
+            <div>
+                <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Avaliação (opcional)</label>
+                <select name="client_rating"
+                        class="w-full text-[11px] border border-slate-300 rounded-md px-2 py-1 bg-white text-slate-700 focus:outline-none focus:ring-1 focus:ring-[#01125B]">
+                    <option value="">Sem avaliação</option>
+                    <option value="5">5 - Excelente / Alto Interesse</option>
+                    <option value="4">4 - Gostou Muito</option>
+                    <option value="3">3 - Razoável / Considera</option>
+                    <option value="2">2 - Não Gostou</option>
+                    <option value="1">1 - Muito Fraco / Desistiu</option>
+                </select>
+            </div>
+            <div>
+                <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Feedback (opcional)</label>
+                <textarea name="feedback_notes" rows="2" placeholder="O que o cliente achou do imóvel..."
+                          class="w-full text-[11px] border border-slate-300 rounded-md px-2 py-1 bg-white text-slate-700 focus:outline-none focus:ring-1 focus:ring-[#01125B]"></textarea>
+            </div>
+            <div class="flex items-center justify-end gap-1.5">
+                <button type="button" @click="completeOpen = false"
+                        class="px-2 py-1 rounded-md text-[10px] font-semibold text-slate-600 hover:bg-slate-200 transition">
+                    Fechar
+                </button>
+                <button type="submit"
+                        class="bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-1 rounded-md text-[10px] font-bold transition whitespace-nowrap">
+                    Salvar Conclusão
+                </button>
+            </div>
+        </form>
+    </div>
+    {% endif %}
+
     <!-- Linha 3 (Rodapé): Status da Chave + Botões compactos alinhados horizontalmente -->
     <div class="pt-2 border-t border-slate-100 flex items-center justify-between gap-2 min-w-0">
         <span class="text-[11px] font-medium truncate flex items-center gap-1 min-w-0" title="{{ visit.get_key_status_display }}">

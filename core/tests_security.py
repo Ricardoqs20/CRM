@@ -2189,4 +2189,468 @@ class Phase2BIntegrationsConcurrencyHTTPTests(TestCase):
         self.assertTrue(Property.objects.filter(code='AP100001', title='Rapido Unico').exists())
 
 
+class Phase3ABackendPerformanceTests(TestCase):
+    """Testes de aceitação da Fase 3A (M1, M8-M11, M14-M15)."""
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+
+        self.manager = User.objects.create_user(username='p3a_manager', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.manager, role='manager', is_approved=True)
+
+        self.agent_a = User.objects.create_user(username='p3a_agent_a', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_a, role='agent', is_approved=True)
+
+        self.agent_b = User.objects.create_user(username='p3a_agent_b', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_b, role='agent', is_approved=True)
+
+        self.pipeline = Pipeline.objects.create(name='Funil Fase 3A', is_default=True)
+        self.stage_open = Stage.objects.create(pipeline=self.pipeline, name='1. Novo Lead', order=1, stage_type='open')
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_m1_migration_chain_graph_integrity_and_no_hardcoded_pipeline_defaults(self):
+        from django.db.migrations.loader import MigrationLoader
+        from django.db.migrations.operations import AddField, DeleteModel
+
+        loader = MigrationLoader(connection, ignore_no_migrations=False)
+        self.assertFalse(loader.detect_conflicts())
+        leaves = loader.graph.leaf_nodes('core')
+        self.assertEqual(len(leaves), 1)
+        self.assertEqual(leaves[0][1], '0020_backfill_blind_index_and_normalize_preferences')
+
+        # Nenhuma migração posterior à 0003 deve usar default=1 em Pipeline/Stage ou DeleteModel em entidades core
+        protected_models = {'person', 'pipeline', 'stage', 'property', 'propertylead', 'propertyvisit'}
+        for (app_label, mig_name), mig in loader.disk_migrations.items():
+            if app_label != 'core' or mig_name <= '0003_z':
+                continue
+            for op in mig.operations:
+                if isinstance(op, DeleteModel):
+                    self.assertNotIn(
+                        op.name.lower(),
+                        protected_models,
+                        f'Migração {mig_name} não pode remover entidade {op.name}.',
+                    )
+                elif isinstance(op, AddField) and op.field.is_relation:
+                    rel_model = getattr(op.field.remote_field, 'model', None)
+                    rel_str = str(rel_model).lower()
+                    if 'pipeline' in rel_str or 'stage' in rel_str:
+                        self.assertNotEqual(
+                            op.field.default,
+                            1,
+                            f'Migração {mig_name} assumiu default=1 em {op.model_name}.{op.name}.',
+                        )
+
+    def test_m8_complete_visit_lifecycle_and_authorized_status_transitions(self):
+        from core.models import InteractionLog
+
+        person = Person.objects.create(name='Cliente Visita M8', phone='98981112200', assigned_agent=self.agent_a)
+        lead = PropertyLead.objects.create(
+            title='Lead Visita M8', client=person, pipeline=self.pipeline, stage=self.stage_open, agent=self.agent_a
+        )
+        prop = Property.objects.create(
+            code='M8VIS1', title='Casa Visita M8', neighborhood='Calhau', sale_price=600000, captured_by=self.agent_a
+        )
+
+        # 1. Criação via visit_schedule_create inicia como 'scheduled' (nunca 'confirmed' automático)
+        self.client.force_login(self.agent_a)
+        res_create = self.client.post(reverse('visit_schedule_create'), {
+            'lead_id': lead.id,
+            'property_id': prop.id,
+            'scheduled_date_date': (timezone.localdate() + timedelta(days=1)).isoformat(),
+            'scheduled_date_time': '10:30',
+            'key_status': 'concierge',
+        })
+        self.assertEqual(res_create.status_code, 302)
+        visit = PropertyVisit.objects.get(lead=lead, visit_property=prop)
+        self.assertEqual(visit.status, 'scheduled')
+
+        # Agenda exibe ações do card para Confirmar, Concluir e Cancelar
+        res_cal = self.client.get(reverse('visit_schedule'))
+        self.assertContains(res_cal, reverse('visit_update_status', kwargs={'visit_id': visit.id}))
+
+        # GET retorna 405; outro corretor recebe 404
+        self.assertEqual(
+            self.client.get(reverse('visit_update_status', kwargs={'visit_id': visit.id})).status_code,
+            405,
+        )
+        self.client.force_login(self.agent_b)
+        self.assertEqual(
+            self.client.post(reverse('visit_update_status', kwargs={'visit_id': visit.id}), {'action': 'confirm'}).status_code,
+            404,
+        )
+
+        # 2. Confirmar visita autorizada
+        self.client.force_login(self.agent_a)
+        res_conf = self.client.post(
+            reverse('visit_update_status', kwargs={'visit_id': visit.id}),
+            {'action': 'confirm'},
+        )
+        self.assertEqual(res_conf.status_code, 302)
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, 'confirmed')
+
+        # 3. Concluir visita com avaliação e parecer
+        res_comp = self.client.post(
+            reverse('visit_update_status', kwargs={'visit_id': visit.id}),
+            {
+                'action': 'complete',
+                'client_rating': '5',
+                'feedback_notes': 'Excelente iluminação e localização.',
+            },
+        )
+        self.assertEqual(res_comp.status_code, 302)
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, 'completed')
+        self.assertEqual(visit.client_rating, 5)
+        self.assertEqual(visit.feedback_notes, 'Excelente iluminação e localização.')
+        self.assertTrue(
+            InteractionLog.objects.filter(lead=lead, action_type='visit_completed').exists()
+        )
+
+        # Visita já concluída não pode ser confirmada retroativamente
+        res_reconf = self.client.post(
+            reverse('visit_update_status', kwargs={'visit_id': visit.id}),
+            {'action': 'confirm'},
+            HTTP_ACCEPT='application/json',
+        )
+        self.assertEqual(res_reconf.status_code, 400)
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, 'completed')
+
+        # 4. Cancelamento de visita agendada
+        visit2 = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop,
+            agent=self.agent_a,
+            scheduled_date=timezone.now() + timedelta(days=2),
+            status='scheduled',
+        )
+        res_cancel = self.client.post(
+            reverse('visit_update_status', kwargs={'visit_id': visit2.id}),
+            {'action': 'cancel'},
+        )
+        self.assertEqual(res_cancel.status_code, 302)
+        visit2.refresh_from_db()
+        self.assertEqual(visit2.status, 'canceled')
+
+    def test_m9_m14_reports_sql_pagination_filters_vgv_alignment_and_export_limits(self):
+        from core.services.report_exporter import (
+            MAX_PDF_EXPORT_ROWS,
+            build_report_data,
+            export_report_pdf,
+        )
+
+        person = Person.objects.create(name='Titular Relatorio M9', phone='98982220001', assigned_agent=self.agent_a)
+        for i in range(28):
+            PropertyLead.objects.create(
+                title=f'Lead Paginado {i:02d}',
+                client=person,
+                pipeline=self.pipeline,
+                stage=self.stage_open,
+                agent=self.agent_a,
+                budget=100000,
+                status='open',
+            )
+
+        # Lead criado em mês anterior mas fechado neste mês com closed_value real diferente do budget
+        stage_won = Stage.objects.create(pipeline=self.pipeline, name='5. Fechado', order=5, stage_type='won')
+        today = timezone.localdate()
+        last_month_dt = timezone.now() - timedelta(days=40)
+        won_lead = PropertyLead.objects.create(
+            title='Lead Fechado Real',
+            client=person,
+            pipeline=self.pipeline,
+            stage=stage_won,
+            agent=self.agent_a,
+            budget=800000,
+            closed_value=950000,
+            status='won',
+            closed_at=timezone.now(),
+        )
+        PropertyLead.objects.filter(pk=won_lead.pk).update(created_at=last_month_dt)
+
+        # Paginação SQL: página 1 traz no máximo 25 linhas materializadas, mas total_count=29 e KPI agrega todos os 29
+        self.client.force_login(self.manager)
+        res_p1 = self.client.get(reverse('reports_index'), {'dataset': 'leads', 'page': 1})
+        self.assertEqual(res_p1.status_code, 200)
+        self.assertEqual(res_p1.context['total_count'], 29)
+        self.assertEqual(len(res_p1.context['page_obj'].object_list), 25)
+        cards = {c['label']: c['value'] for c in res_p1.context['summary_cards']}
+        self.assertEqual(cards['Total de Leads'], '29')
+        self.assertEqual(cards['VGV Ganho (Fechamento)'], 'R$ 950.000,00')
+
+        res_p2 = self.client.get(reverse('reports_index'), {'dataset': 'leads', 'page': 2})
+        self.assertEqual(len(res_p2.context['page_obj'].object_list), 4)
+
+        # Filtro por período de fechamento neste mês encontra VGV Ganho alinhado ao closed_value (950k)
+        month_start = today.replace(day=1).isoformat()
+        report_won_month = build_report_data(
+            self.manager,
+            {'dataset': 'leads', 'date_from': month_start, 'date_to': today.isoformat()},
+            page=1,
+        )
+        cards_month = {c['label']: c['value'] for c in report_won_month['summary_cards']}
+        self.assertEqual(cards_month['VGV Ganho (Fechamento)'], 'R$ 950.000,00')
+        self.assertTrue(any('Ref. de data:' in chip for chip in report_won_month['filter_summary']))
+
+        # Dataset contatos oculta filtros incompatíveis (sem status de imóvel e sem stage/neighborhood/property_type)
+        res_contacts = self.client.get(reverse('reports_index'), {'dataset': 'contacts'})
+        self.assertEqual(res_contacts.status_code, 200)
+        self.assertNotIn('property_type', res_contacts.context['supported_filters'])
+        self.assertNotIn('stage', res_contacts.context['supported_filters'])
+        self.assertNotIn('neighborhood', res_contacts.context['supported_filters'])
+        self.assertNotContains(res_contacts, 'Em Negociação (Imóvel)')
+
+        # Teto defensivo no exportador PDF para alto volume síncrono
+        big_report = {
+            'dataset_label': 'Leads Alto Volume',
+            'columns': ['ID', 'Título'],
+            'col_types': ['int', 'text'],
+            'rows': [[str(i), f'Item {i}'] for i in range(MAX_PDF_EXPORT_ROWS + 25)],
+            'total_count': MAX_PDF_EXPORT_ROWS + 25,
+            'filter_summary': ['Conjunto: Leads'],
+            'summary_cards': [{'label': 'Total', 'value': str(MAX_PDF_EXPORT_ROWS + 25)}],
+        }
+        pdf_bytes = export_report_pdf(big_report, self.manager)
+        self.assertTrue(pdf_bytes.startswith(b'%PDF'))
+
+    def test_m10_api_pagination_zero_n_plus_one_and_blind_index_contact_search(self):
+        from io import BytesIO
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test.utils import CaptureQueriesContext
+        from core.crypto import compute_blind_index
+        from core.models import PropertyImage
+
+        def _make_prop_with_images(code):
+            p = Property.objects.create(
+                code=code,
+                title=f'Imovel API {code}',
+                neighborhood='Calhau',
+                sale_price=500000,
+                captured_by=self.agent_a,
+                status='available',
+            )
+            for idx in range(2):
+                buf = BytesIO()
+                Image.new('RGB', (32, 32), color=(20, 60, 120)).save(buf, format='JPEG')
+                PropertyImage.objects.create(
+                    property=p,
+                    image=SimpleUploadedFile(f'{code}_{idx}.jpg', buf.getvalue(), content_type='image/jpeg'),
+                    is_featured=(idx == 0),
+                )
+            return p
+
+        _make_prop_with_images('NPLUS01')
+        self.client.force_login(self.agent_a)
+        with CaptureQueriesContext(connection) as ctx_small:
+            res_small = self.client.get('/api/properties/')
+        self.assertEqual(res_small.status_code, 200)
+        payload_small = res_small.json()
+        self.assertEqual(payload_small['count'], 1)
+        self.assertEqual(len(payload_small['results']), 1)
+
+        # Adiciona mais 7 imóveis com 14 fotos: número de queries SQL NÃO deve crescer (sem N+1)
+        for n in range(2, 9):
+            _make_prop_with_images(f'NPLUS0{n}')
+
+        with CaptureQueriesContext(connection) as ctx_large:
+            res_large = self.client.get('/api/properties/?page_size=25')
+        self.assertEqual(res_large.status_code, 200)
+        payload_large = res_large.json()
+        self.assertEqual(payload_large['count'], 8)
+        self.assertEqual(len(payload_large['results']), 8)
+        self.assertEqual(len(ctx_small.captured_queries), len(ctx_large.captured_queries))
+
+        # Busca documental via blind index sem decifrar a tabela inteira em Python
+        p_target = Person.objects.create(
+            name='Alvo Blind Index',
+            phone='98981119900',
+            cpf='123.456.789-00',
+            assigned_agent=self.agent_a,
+        )
+        for i in range(10):
+            Person.objects.create(
+                name=f'Outro Contato {i}',
+                phone=f'989822200{i:02d}',
+                cpf=f'999.888.777-{i:02d}',
+                assigned_agent=self.agent_a,
+            )
+
+        from core.crypto import decrypt_value as orig_decrypt
+        self.assertEqual(p_target.cpf_hash, compute_blind_index('12345678900'))
+        with patch('core.crypto.decrypt_value', wraps=orig_decrypt) as spy_decrypt:
+            res_search = self.client.get(reverse('contact_list') + '?q=123.456.789-00')
+        self.assertEqual(res_search.status_code, 200)
+        self.assertContains(res_search, 'Alvo Blind Index')
+        self.assertNotContains(res_search, 'Outro Contato 0')
+        self.assertLessEqual(spy_decrypt.call_count, 2)
+
+    def test_m11_unified_preferences_and_mandatory_elevator_match_elimination(self):
+        from core.services.match_engine import calculate_match_score, get_matching_properties_for_lead
+
+        person = Person.objects.create(name='Cliente Elevador M11', phone='98983334400', assigned_agent=self.agent_a)
+        pref = ClientPreference.objects.create(
+            person=person,
+            transaction_type='buy',
+            payment_method='trade_in',  # valor legado divergente deve normalizar para 'exchange'
+            min_price=300000,
+            max_price=700000,
+            min_suites=2,
+            elevator=True,
+            preferred_locations=['Renascença'],
+        )
+        pref.refresh_from_db()
+        self.assertEqual(pref.payment_method, 'exchange')
+
+        lead = PropertyLead.objects.create(
+            title='Busca Apt com Elevador',
+            client=person,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+            transaction_type='buy',
+            property_type='apartment',
+            budget=700000,
+            preferred_location='Renascença',
+        )
+
+        # Sem elevador -> eliminado (score 0)
+        prop_no_elev = Property.objects.create(
+            code='M11NOEL',
+            title='Apt Sem Elevador',
+            property_type='apartment',
+            transaction_type='sale',
+            sale_price=500000,
+            neighborhood='Renascença',
+            bedrooms=3,
+            suites=2,
+            bathrooms=3,
+            elevator=False,
+            status='available',
+            captured_by=self.agent_a,
+        )
+        # Abaixo de min_suites -> eliminado (score 0)
+        prop_low_suites = Property.objects.create(
+            code='M11SUITE',
+            title='Apt 1 Suite',
+            property_type='apartment',
+            transaction_type='sale',
+            sale_price=500000,
+            neighborhood='Renascença',
+            bedrooms=3,
+            suites=1,
+            bathrooms=2,
+            elevator=True,
+            status='available',
+            captured_by=self.agent_a,
+        )
+        # Elegível com elevador + 2 suítes + dentro da faixa
+        prop_ok = Property.objects.create(
+            code='M11OK',
+            title='Apt Perfeito Elevador',
+            property_type='apartment',
+            transaction_type='sale',
+            sale_price=550000,
+            neighborhood='Renascença',
+            bedrooms=3,
+            suites=2,
+            bathrooms=3,
+            elevator=True,
+            status='available',
+            captured_by=self.agent_a,
+        )
+
+        self.assertEqual(calculate_match_score(lead, prop_no_elev)[0], 0)
+        self.assertEqual(calculate_match_score(lead, prop_low_suites)[0], 0)
+        score_ok, reasons_ok = calculate_match_score(lead, prop_ok)
+        self.assertGreaterEqual(score_ok, 80)
+        self.assertTrue(any('elevador' in r.lower() for r in reasons_ok))
+
+        matched_codes = [m['property'].code for m in get_matching_properties_for_lead(lead)]
+        self.assertEqual(matched_codes, ['M11OK'])
+
+        # Tela de detalhe usa choices unificadas sem valores divergentes
+        self.client.force_login(self.agent_a)
+        res_det = self.client.get(reverse('contact_detail', kwargs={'pk': person.id}))
+        self.assertNotContains(res_det, 'value="trade_in"')
+        self.assertNotContains(res_det, 'value="installment"')
+        self.assertContains(res_det, 'value="installments"')
+
+    def test_m15_orphan_storage_cleanup_on_commit_and_cover_toggle_without_reprocessing(self):
+        from io import BytesIO
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from core.models import PropertyImage
+
+        prop = Property.objects.create(
+            code='M15IMG', title='Apt Storage M15', neighborhood='Calhau', sale_price=500000, captured_by=self.agent_a
+        )
+        imgs = []
+        for idx in range(2):
+            buf = BytesIO()
+            Image.new('RGB', (48, 48), color=(30 + idx * 50, 80, 140)).save(buf, format='JPEG')
+            imgs.append(
+                PropertyImage.objects.create(
+                    property=prop,
+                    image=SimpleUploadedFile(f'm15_{idx}.jpg', buf.getvalue(), content_type='image/jpeg'),
+                    is_featured=(idx == 0),
+                )
+            )
+
+        img0, img1 = imgs
+        storage = img0.image.storage
+        name0 = img0.image.name
+        name1 = img1.image.name
+        self.assertTrue(storage.exists(name0))
+        self.assertTrue(storage.exists(name1))
+
+        # 1. Alterar apenas capa na edição NÃO reprocessa imagem nem regrava arquivo no storage
+        self.client.force_login(self.agent_a)
+        with patch('core.models.properties.validate_and_process_property_image', side_effect=AssertionError('Não deveria reprocessar imagem ao trocar capa!')):
+            res_edit = self.client.post(reverse('property_edit', kwargs={'pk': prop.id}), {
+                'code': prop.code,
+                'title': prop.title,
+                'property_type': prop.property_type,
+                'transaction_type': prop.transaction_type,
+                'neighborhood': prop.neighborhood,
+                'featured_image': str(img1.id),
+            })
+        self.assertEqual(res_edit.status_code, 302)
+        img1.refresh_from_db()
+        self.assertTrue(img1.is_featured)
+
+        # 2. Exclusão dentro de transação revertida NÃO apaga registro nem arquivo físico
+        from django.db import transaction as db_tx
+        img1_id = img1.id
+        try:
+            with db_tx.atomic():
+                img1.delete()
+                raise RuntimeError('Forçar rollback')
+        except RuntimeError:
+            pass
+        self.assertTrue(PropertyImage.objects.filter(pk=img1_id).exists())
+        self.assertTrue(storage.exists(name1))
+
+        # 3. Exclusão confirmada (on_commit) apaga registro e arquivo físico no storage
+        with self.captureOnCommitCallbacks(execute=True):
+            res_del = self.client.post(reverse('property_edit', kwargs={'pk': prop.id}), {
+                'code': prop.code,
+                'title': prop.title,
+                'property_type': prop.property_type,
+                'transaction_type': prop.transaction_type,
+                'neighborhood': prop.neighborhood,
+                'delete_images': [str(img1_id)],
+            })
+        self.assertEqual(res_del.status_code, 302)
+        self.assertFalse(PropertyImage.objects.filter(pk=img1_id).exists())
+        self.assertFalse(storage.exists(name1))
+        img0.refresh_from_db()
+        self.assertTrue(img0.is_featured)
+
+
+
 

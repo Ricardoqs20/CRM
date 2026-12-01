@@ -5,7 +5,9 @@ from decimal import Decimal
 from xml.sax.saxutils import escape as xml_escape
 
 from django.contrib.auth.models import User
-from django.db.models import Count, Q, Sum
+from django.core.paginator import Paginator
+from django.db.models import Avg, Count, Exists, OuterRef, Q, Sum
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from openpyxl import Workbook
@@ -42,6 +44,61 @@ DATASET_CHOICES = [
 ]
 
 DATASET_MAP = dict(DATASET_CHOICES)
+
+DEFAULT_REPORT_PAGE_SIZE = 25
+MAX_XLSX_EXPORT_ROWS = 5000
+MAX_PDF_EXPORT_ROWS = 500
+
+DATASET_SUPPORTED_FILTERS = {
+    'overview': {'date', 'agent', 'stage', 'status', 'transaction_type', 'property_type', 'neighborhood', 'q'},
+    'leads': {'date', 'agent', 'stage', 'status', 'transaction_type', 'property_type', 'neighborhood', 'q'},
+    'properties': {'date', 'agent', 'status', 'transaction_type', 'property_type', 'neighborhood', 'q'},
+    'contacts': {'date', 'agent', 'status', 'transaction_type', 'q'},
+    'visits': {'date', 'agent', 'stage', 'status', 'transaction_type', 'property_type', 'neighborhood', 'q'},
+    'tasks': {'date', 'agent', 'stage', 'status', 'neighborhood', 'q'},
+}
+
+_LEADS_STATUS_GROUP = ('Leads / Funil', list(PropertyLead.STATUS_CHOICES))
+_PROPERTIES_STATUS_GROUP = ('Imóveis', [
+    ('available', 'Disponível'),
+    ('under_negotiation', 'Em Negociação (Imóvel)'),
+    ('reserved', 'Reservado'),
+    ('sold', 'Vendido'),
+    ('rented', 'Alugado'),
+    ('draft', 'Rascunho'),
+    ('inactive', 'Inativo / Arquivado'),
+])
+_VISITS_STATUS_GROUP = ('Visitas', list(PropertyVisit.STATUS_CHOICES))
+_TASKS_STATUS_GROUP = ('Tarefas / Atividades', [
+    ('pending', 'Pendente'),
+    ('overdue', 'Em Atraso'),
+    ('completed', 'Concluída'),
+])
+_CONTACTS_STATUS_GROUP = ('Contatos (Tipo)', list(Person.CLIENT_TYPES))
+
+DATASET_STATUS_GROUPS = {
+    'overview': [
+        _LEADS_STATUS_GROUP,
+        _PROPERTIES_STATUS_GROUP,
+        _VISITS_STATUS_GROUP,
+        _TASKS_STATUS_GROUP,
+        _CONTACTS_STATUS_GROUP,
+    ],
+    'leads': [_LEADS_STATUS_GROUP],
+    'properties': [_PROPERTIES_STATUS_GROUP],
+    'contacts': [_CONTACTS_STATUS_GROUP],
+    'visits': [_VISITS_STATUS_GROUP],
+    'tasks': [_TASKS_STATUS_GROUP],
+}
+
+DATASET_DATE_REF_LABELS = {
+    'overview': 'Criação/Agendamento/Vencimento (VGV ganho por Fechamento)',
+    'leads': 'Criação do Lead (VGV ganho por Fechamento)',
+    'properties': 'Cadastro do Imóvel',
+    'contacts': 'Cadastro do Contato',
+    'visits': 'Data Agendada da Visita',
+    'tasks': 'Vencimento da Tarefa',
+}
 
 TRANSACTION_FILTER_LABELS = {
     'buy': 'Compra',
@@ -146,6 +203,158 @@ def _apply_date_range(qs, field_name, date_from, date_to):
     return qs
 
 
+def _apply_date_range_with_fallback(qs, primary_field, fallback_field, date_from, date_to):
+    if not (date_from or date_to):
+        return qs
+    primary_q = Q(**{f'{primary_field}__isnull': False})
+    fallback_q = Q(**{f'{primary_field}__isnull': True})
+    if date_from:
+        primary_q &= Q(**{f'{primary_field}__date__gte': date_from})
+        fallback_q &= Q(**{f'{fallback_field}__date__gte': date_from})
+    if date_to:
+        primary_q &= Q(**{f'{primary_field}__date__lte': date_to})
+        fallback_q &= Q(**{f'{fallback_field}__date__lte': date_to})
+    return qs.filter(primary_q | fallback_q)
+
+
+class _MappedReportPage:
+    """Wrapper leve compatível com django.core.paginator.Page para linhas serializadas."""
+
+    def __init__(self, page_obj, mapped_rows):
+        self._page_obj = page_obj
+        self.object_list = mapped_rows
+        self.number = page_obj.number
+        self.paginator = page_obj.paginator
+
+    def has_previous(self):
+        return self._page_obj.has_previous()
+
+    def has_next(self):
+        return self._page_obj.has_next()
+
+    def previous_page_number(self):
+        return self._page_obj.previous_page_number()
+
+    def next_page_number(self):
+        return self._page_obj.next_page_number()
+
+    def has_other_pages(self):
+        return self._page_obj.has_other_pages()
+
+    def start_index(self):
+        return self._page_obj.start_index()
+
+    def end_index(self):
+        return self._page_obj.end_index()
+
+    def __iter__(self):
+        return iter(self.object_list)
+
+    def __len__(self):
+        return len(self.object_list)
+
+    def __getitem__(self, index):
+        return self.object_list[index]
+
+
+def _materialize_dataset_rows(
+    ordered_qs,
+    total_count,
+    row_mapper,
+    *,
+    page=None,
+    page_size=DEFAULT_REPORT_PAGE_SIZE,
+    max_rows=None,
+    include_excel_rows=True,
+):
+    """Pagina ou aplica limite de exportação em SQL e serializa apenas o recorte necessário."""
+    mapped_page_obj = None
+    truncated = False
+
+    if page is not None:
+        paginator = Paginator(ordered_qs, page_size)
+        raw_page = paginator.get_page(page)
+        items = list(raw_page.object_list)
+    elif max_rows is not None:
+        truncated = total_count > max_rows
+        items = list(ordered_qs[:max_rows])
+    else:
+        items = list(ordered_qs)
+
+    rows = []
+    excel_rows = [] if include_excel_rows else None
+    for item in items:
+        row, excel_row = row_mapper(item)
+        rows.append(row)
+        if include_excel_rows:
+            excel_rows.append(excel_row)
+
+    if page is not None:
+        mapped_page_obj = _MappedReportPage(raw_page, rows)
+
+    return rows, excel_rows, mapped_page_obj, truncated
+
+
+def _apply_lead_filters(qs, user, filters, *, apply_status=True, date_mode='created'):
+    """Aplica isolamento Anti-IDOR e filtros de negócio sobre QuerySets de PropertyLead."""
+    is_mgr = filters['is_manager']
+    agent_id = filters['agent_id']
+    date_from = filters['date_from']
+    date_to = filters['date_to']
+    stage_id = filters['stage_id']
+    status = filters['status']
+    transaction_type = filters['transaction_type']
+    property_type = filters['property_type']
+    neighborhood = filters['neighborhood']
+    q = filters['q']
+
+    if not is_mgr:
+        qs = qs.filter(agent=user)
+    elif agent_id is not None:
+        qs = qs.filter(agent_id=agent_id)
+
+    if date_mode == 'closed':
+        qs = _apply_date_range_with_fallback(qs, 'closed_at', 'created_at', date_from, date_to)
+    else:
+        qs = _apply_date_range(qs, 'created_at', date_from, date_to)
+
+    if stage_id is not None:
+        qs = qs.filter(stage_id=stage_id)
+    if apply_status and status in dict(PropertyLead.STATUS_CHOICES):
+        qs = qs.filter(status=status)
+    if transaction_type:
+        if transaction_type in ('sale', 'buy'):
+            qs = qs.filter(transaction_type='buy')
+        elif transaction_type == 'both':
+            qs = qs.filter(transaction_type__in=['buy', 'rent'])
+        elif transaction_type in dict(PropertyLead.TRANSACTION_TYPES):
+            qs = qs.filter(transaction_type=transaction_type)
+    if property_type:
+        if property_type in dict(PropertyLead.PROPERTY_TYPES):
+            qs = qs.filter(property_type=property_type)
+        elif property_type in dict(Property.PROPERTY_TYPES):
+            qs = qs.filter(property_type='other')
+    if neighborhood:
+        qs = qs.filter(
+            Q(preferred_location__icontains=neighborhood)
+            | Exists(
+                Property.objects.filter(
+                    interested_leads=OuterRef('pk'),
+                    neighborhood__icontains=neighborhood,
+                )
+            )
+        )
+    if q:
+        qs = qs.filter(
+            Q(title__icontains=q)
+            | Q(client__name__icontains=q)
+            | Q(client__phone__icontains=q)
+            | Q(preferred_location__icontains=q)
+            | Q(notes__icontains=q)
+        )
+    return qs
+
+
 def _build_filtered_querysets(user, filters):
     """Constrói os QuerySets isolados (Anti-IDOR) e filtrados para cada módulo."""
     is_mgr = filters['is_manager']
@@ -159,41 +368,23 @@ def _build_filtered_querysets(user, filters):
     neighborhood = filters['neighborhood']
     q = filters['q']
 
-    # 1. Leads
-    leads_qs = PropertyLead.objects.select_related('client', 'stage', 'pipeline', 'agent')
-    if not is_mgr:
-        leads_qs = leads_qs.filter(agent=user)
-    elif agent_id is not None:
-        leads_qs = leads_qs.filter(agent_id=agent_id)
-    leads_qs = _apply_date_range(leads_qs, 'created_at', date_from, date_to)
-    if stage_id is not None:
-        leads_qs = leads_qs.filter(stage_id=stage_id)
-    if status in dict(PropertyLead.STATUS_CHOICES):
-        leads_qs = leads_qs.filter(status=status)
-    if transaction_type:
-        if transaction_type in ('sale', 'buy'):
-            leads_qs = leads_qs.filter(transaction_type='buy')
-        elif transaction_type == 'both':
-            leads_qs = leads_qs.filter(transaction_type__in=['buy', 'rent'])
-        elif transaction_type in dict(PropertyLead.TRANSACTION_TYPES):
-            leads_qs = leads_qs.filter(transaction_type=transaction_type)
-    if property_type:
-        if property_type in dict(PropertyLead.PROPERTY_TYPES):
-            leads_qs = leads_qs.filter(property_type=property_type)
-        elif property_type in dict(Property.PROPERTY_TYPES):
-            leads_qs = leads_qs.filter(property_type='other')
-    if neighborhood:
-        leads_qs = leads_qs.filter(
-            Q(preferred_location__icontains=neighborhood)
-            | Q(interested_properties__neighborhood__icontains=neighborhood)
-        ).distinct()
-    if q:
-        leads_qs = leads_qs.filter(
-            Q(title__icontains=q)
-            | Q(client__name__icontains=q)
-            | Q(client__phone__icontains=q)
-            | Q(preferred_location__icontains=q)
-            | Q(notes__icontains=q)
+    # 1. Leads (criados no período) e Leads ganhos (fechados no período)
+    leads_qs = _apply_lead_filters(
+        PropertyLead.objects.select_related('client', 'stage', 'pipeline', 'agent'),
+        user,
+        filters,
+        apply_status=True,
+        date_mode='created',
+    )
+    if status in ('open', 'lost'):
+        won_leads_qs = PropertyLead.objects.none()
+    else:
+        won_leads_qs = _apply_lead_filters(
+            PropertyLead.objects.filter(status='won'),
+            user,
+            filters,
+            apply_status=False,
+            date_mode='closed',
         )
 
     # 2. Imóveis
@@ -314,6 +505,7 @@ def _build_filtered_querysets(user, filters):
 
     return {
         'leads': leads_qs,
+        'won_leads': won_leads_qs,
         'properties': props_qs,
         'contacts': contacts_qs,
         'visits': visits_qs,
@@ -336,6 +528,8 @@ def _build_filter_summary(user, filters):
     else:
         summary.append('Período: Todo o histórico')
 
+    summary.append(f"Ref. de data: {DATASET_DATE_REF_LABELS[dataset]}")
+
     if not filters['is_manager']:
         summary.append(f"Corretor: {_user_display(user)} (Minha Carteira)")
     elif filters['agent_id'] is not None:
@@ -351,7 +545,15 @@ def _build_filter_summary(user, filters):
             summary.append(f"Etapa: {stg.name}")
 
     if filters['status']:
-        status_label = STATUS_FILTER_LABELS.get(filters['status'], filters['status'])
+        dataset_status_map = {
+            val: label
+            for _, items in DATASET_STATUS_GROUPS.get(dataset, [])
+            for val, label in items
+        }
+        status_label = dataset_status_map.get(
+            filters['status'],
+            STATUS_FILTER_LABELS.get(filters['status'], filters['status']),
+        )
         summary.append(f"Status: {status_label}")
 
     if filters['transaction_type']:
@@ -373,8 +575,17 @@ def _build_filter_summary(user, filters):
     return summary
 
 
-def _build_overview_dataset(qsets, filters):
+def _build_overview_dataset(
+    qsets,
+    filters,
+    *,
+    page=None,
+    page_size=DEFAULT_REPORT_PAGE_SIZE,
+    max_rows=None,
+    include_excel_rows=True,
+):
     leads_qs = qsets['leads']
+    won_leads_qs = qsets['won_leads']
     props_qs = qsets['properties']
     contacts_qs = qsets['contacts']
     visits_qs = qsets['visits']
@@ -388,14 +599,21 @@ def _build_overview_dataset(qsets, filters):
         won_cnt=Count('id', filter=Q(status='won')),
         lost_cnt=Count('id', filter=Q(status='lost')),
         vgv_open=Sum('budget', filter=Q(status='open')),
-        vgv_won=Sum('budget', filter=Q(status='won')),
     )
     total_leads = lead_agg['total'] or 0
     open_leads = lead_agg['open_cnt'] or 0
     won_leads = lead_agg['won_cnt'] or 0
     lost_leads = lead_agg['lost_cnt'] or 0
     vgv_open = lead_agg['vgv_open'] or Decimal('0.00')
-    vgv_won = lead_agg['vgv_won'] or Decimal('0.00')
+
+    if filters.get('status') in ('open', 'lost'):
+        vgv_won = Decimal('0.00')
+    else:
+        won_agg = won_leads_qs.aggregate(
+            vgv_won=Sum(Coalesce('closed_value', 'budget')),
+        )
+        vgv_won = won_agg['vgv_won'] or Decimal('0.00')
+
     concluded = won_leads + lost_leads
     conv_rate = round((won_leads / concluded) * 100, 1) if concluded > 0 else (
         round((won_leads / total_leads) * 100, 1) if total_leads > 0 else 0.0
@@ -450,7 +668,7 @@ def _build_overview_dataset(qsets, filters):
     summary_cards = [
         {'label': 'Leads no Período', 'value': str(total_leads)},
         {'label': 'VGV em Aberto', 'value': _format_money(vgv_open)},
-        {'label': 'VGV Fechado (Ganho)', 'value': _format_money(vgv_won)},
+        {'label': 'VGV Ganho (Fechamento)', 'value': _format_money(vgv_won)},
         {'label': 'Imóveis Captados', 'value': str(total_props)},
         {'label': 'Visitas Realizadas / Total', 'value': f"{completed_visits} / {total_visits}"},
         {'label': 'Tarefas Concluídas / Total', 'value': f"{completed_tasks} / {total_tasks}"},
@@ -533,30 +751,77 @@ def _build_overview_dataset(qsets, filters):
                 stg.get_stage_type_display(),
             ))
 
-    rows = []
-    excel_rows = []
-    for mod, tot, act, done, money_val, obs in raw_items:
+    total_count = len(raw_items)
+    mapped_page_obj = None
+    truncated = False
+
+    def _map_overview_item(item):
+        mod, tot, act, done, money_val, obs = item
         money_str = _format_money(money_val) if money_val is not None else '-'
-        rows.append([mod, str(tot), str(act), str(done), money_str, obs])
-        excel_rows.append([mod, int(tot), int(act), int(done), money_val, obs])
+        return (
+            [mod, str(tot), str(act), str(done), money_str, obs],
+            [mod, int(tot), int(act), int(done), money_val, obs],
+        )
 
-    return summary_cards, columns, col_types, rows, excel_rows
+    if page is not None:
+        paginator = Paginator(raw_items, page_size)
+        raw_page = paginator.get_page(page)
+        selected_items = list(raw_page.object_list)
+    elif max_rows is not None:
+        truncated = total_count > max_rows
+        selected_items = raw_items[:max_rows]
+    else:
+        selected_items = raw_items
+
+    rows = []
+    excel_rows = [] if include_excel_rows else None
+    for item in selected_items:
+        row, excel_row = _map_overview_item(item)
+        rows.append(row)
+        if include_excel_rows:
+            excel_rows.append(excel_row)
+
+    if page is not None:
+        mapped_page_obj = _MappedReportPage(raw_page, rows)
+
+    return summary_cards, columns, col_types, rows, excel_rows, total_count, mapped_page_obj, truncated
 
 
-def _build_leads_dataset(leads_qs):
-    leads = list(leads_qs.order_by('-created_at'))
-    total = len(leads)
-    open_cnt = sum(1 for l in leads if l.status == 'open')
-    won_cnt = sum(1 for l in leads if l.status == 'won')
-    vgv_open = sum((l.budget or Decimal('0.00')) for l in leads if l.status == 'open')
-    vgv_won = sum((l.budget or Decimal('0.00')) for l in leads if l.status == 'won')
+def _build_leads_dataset(
+    leads_qs,
+    won_leads_qs,
+    filters,
+    *,
+    page=None,
+    page_size=DEFAULT_REPORT_PAGE_SIZE,
+    max_rows=None,
+    include_excel_rows=True,
+):
+    lead_agg = leads_qs.aggregate(
+        total=Count('id'),
+        open_cnt=Count('id', filter=Q(status='open')),
+        won_cnt=Count('id', filter=Q(status='won')),
+        vgv_open=Sum('budget', filter=Q(status='open')),
+    )
+    total_count = lead_agg['total'] or 0
+    open_cnt = lead_agg['open_cnt'] or 0
+    won_cnt = lead_agg['won_cnt'] or 0
+    vgv_open = lead_agg['vgv_open'] or Decimal('0.00')
+
+    if filters.get('status') in ('open', 'lost'):
+        vgv_won = Decimal('0.00')
+    else:
+        won_agg = won_leads_qs.aggregate(
+            vgv_won=Sum(Coalesce('closed_value', 'budget')),
+        )
+        vgv_won = won_agg['vgv_won'] or Decimal('0.00')
 
     summary_cards = [
-        {'label': 'Total de Leads', 'value': str(total)},
+        {'label': 'Total de Leads', 'value': str(total_count)},
         {'label': 'Em Negociação', 'value': str(open_cnt)},
         {'label': 'Ganhos', 'value': str(won_cnt)},
         {'label': 'VGV Pipeline (Aberto)', 'value': _format_money(vgv_open)},
-        {'label': 'VGV Fechado', 'value': _format_money(vgv_won)},
+        {'label': 'VGV Ganho (Fechamento)', 'value': _format_money(vgv_won)},
     ]
 
     columns = [
@@ -579,17 +844,14 @@ def _build_leads_dataset(leads_qs):
         'text', 'text', 'text', 'text', 'currency', 'text', 'datetime',
     ]
 
-    rows = []
-    excel_rows = []
-    for lead in leads:
+    def _map_lead(lead):
         budget = lead.budget or Decimal('0.00')
         created_str = _format_dt(lead.created_at, with_time=True)
         client_name = lead.client.name if lead.client else '-'
         client_phone = (lead.client.phone or '-') if lead.client else '-'
         stage_name = lead.stage.name if lead.stage else '-'
         location = lead.preferred_location or '-'
-
-        rows.append([
+        row = [
             str(lead.id),
             lead.title,
             client_name,
@@ -603,8 +865,8 @@ def _build_leads_dataset(leads_qs):
             _format_money(budget),
             lead.get_origin_display(),
             created_str,
-        ])
-        excel_rows.append([
+        ]
+        excel_row = [
             int(lead.id),
             lead.title,
             client_name,
@@ -618,21 +880,45 @@ def _build_leads_dataset(leads_qs):
             budget,
             lead.get_origin_display(),
             created_str,
-        ])
+        ]
+        return row, excel_row
 
-    return summary_cards, columns, col_types, rows, excel_rows
+    rows, excel_rows, mapped_page_obj, truncated = _materialize_dataset_rows(
+        leads_qs.order_by('-created_at', '-id'),
+        total_count,
+        _map_lead,
+        page=page,
+        page_size=page_size,
+        max_rows=max_rows,
+        include_excel_rows=include_excel_rows,
+    )
+    return summary_cards, columns, col_types, rows, excel_rows, total_count, mapped_page_obj, truncated
 
 
-def _build_properties_dataset(props_qs, user):
-    props = list(props_qs.order_by('-created_at'))
-    total = len(props)
-    available_cnt = sum(1 for p in props if p.status == 'available')
-    exclusive_cnt = sum(1 for p in props if p.is_exclusive)
-    total_sale = sum((p.sale_price or Decimal('0.00')) for p in props)
-    total_rent = sum((p.rental_price or Decimal('0.00')) for p in props)
+def _build_properties_dataset(
+    props_qs,
+    user,
+    *,
+    page=None,
+    page_size=DEFAULT_REPORT_PAGE_SIZE,
+    max_rows=None,
+    include_excel_rows=True,
+):
+    prop_agg = props_qs.aggregate(
+        total=Count('id'),
+        avail_cnt=Count('id', filter=Q(status='available')),
+        excl_cnt=Count('id', filter=Q(is_exclusive=True)),
+        total_sale=Sum('sale_price'),
+        total_rent=Sum('rental_price'),
+    )
+    total_count = prop_agg['total'] or 0
+    available_cnt = prop_agg['avail_cnt'] or 0
+    exclusive_cnt = prop_agg['excl_cnt'] or 0
+    total_sale = prop_agg['total_sale'] or Decimal('0.00')
+    total_rent = prop_agg['total_rent'] or Decimal('0.00')
 
     summary_cards = [
-        {'label': 'Total de Imóveis', 'value': str(total)},
+        {'label': 'Total de Imóveis', 'value': str(total_count)},
         {'label': 'Disponíveis', 'value': str(available_cnt)},
         {'label': 'Exclusivos', 'value': str(exclusive_cnt)},
         {'label': 'Valor Total Venda', 'value': _format_money(total_sale)},
@@ -662,9 +948,7 @@ def _build_properties_dataset(props_qs, user):
         'currency', 'currency', 'decimal', 'int', 'int', 'text', 'text', 'text', 'date',
     ]
 
-    rows = []
-    excel_rows = []
-    for prop in props:
+    def _map_property(prop):
         sale_val = prop.sale_price or Decimal('0.00')
         rent_val = prop.rental_price or Decimal('0.00')
         area_val = prop.usable_area or Decimal('0.00')
@@ -682,7 +966,7 @@ def _build_properties_dataset(props_qs, user):
             owner_name = '-'
             owner_doc = '-'
 
-        rows.append([
+        row = [
             prop.code,
             prop.title,
             prop.get_property_type_display(),
@@ -699,8 +983,8 @@ def _build_properties_dataset(props_qs, user):
             owner_name,
             owner_doc,
             created_str,
-        ])
-        excel_rows.append([
+        ]
+        excel_row = [
             prop.code,
             prop.title,
             prop.get_property_type_display(),
@@ -717,20 +1001,42 @@ def _build_properties_dataset(props_qs, user):
             owner_name,
             owner_doc,
             created_str,
-        ])
+        ]
+        return row, excel_row
 
-    return summary_cards, columns, col_types, rows, excel_rows
+    rows, excel_rows, mapped_page_obj, truncated = _materialize_dataset_rows(
+        props_qs.order_by('-created_at', '-id'),
+        total_count,
+        _map_property,
+        page=page,
+        page_size=page_size,
+        max_rows=max_rows,
+        include_excel_rows=include_excel_rows,
+    )
+    return summary_cards, columns, col_types, rows, excel_rows, total_count, mapped_page_obj, truncated
 
 
-def _build_contacts_dataset(contacts_qs):
-    persons = list(contacts_qs.order_by('-created_at'))
-    total = len(persons)
-    buyers_cnt = sum(1 for p in persons if p.client_type in ('buyer', 'investor'))
-    owners_cnt = sum(1 for p in persons if p.client_type == 'owner')
-    lgpd_cnt = sum(1 for p in persons if p.lgpd_consent)
+def _build_contacts_dataset(
+    contacts_qs,
+    *,
+    page=None,
+    page_size=DEFAULT_REPORT_PAGE_SIZE,
+    max_rows=None,
+    include_excel_rows=True,
+):
+    contact_agg = contacts_qs.aggregate(
+        total=Count('id', distinct=True),
+        buyers_cnt=Count('id', filter=Q(client_type__in=['buyer', 'investor']), distinct=True),
+        owners_cnt=Count('id', filter=Q(client_type='owner'), distinct=True),
+        lgpd_cnt=Count('id', filter=Q(lgpd_consent=True), distinct=True),
+    )
+    total_count = contact_agg['total'] or 0
+    buyers_cnt = contact_agg['buyers_cnt'] or 0
+    owners_cnt = contact_agg['owners_cnt'] or 0
+    lgpd_cnt = contact_agg['lgpd_cnt'] or 0
 
     summary_cards = [
-        {'label': 'Total de Contatos', 'value': str(total)},
+        {'label': 'Total de Contatos', 'value': str(total_count)},
         {'label': 'Compradores / Investidores', 'value': str(buyers_cnt)},
         {'label': 'Proprietários', 'value': str(owners_cnt)},
         {'label': 'Consentimento LGPD', 'value': str(lgpd_cnt)},
@@ -750,13 +1056,11 @@ def _build_contacts_dataset(contacts_qs):
     ]
     col_types = ['int', 'text', 'text', 'text', 'text', 'text', 'text', 'text', 'text', 'date']
 
-    rows = []
-    excel_rows = []
-    for person in persons:
+    def _map_person(person):
         masked_doc = mask_document(person.document) or mask_document(person.cpf) or '-'
         consent_str = 'Sim' if person.lgpd_consent else 'Não'
         created_str = _format_dt(person.created_at, with_time=False)
-        rows.append([
+        row = [
             str(person.id),
             person.name,
             person.get_client_type_display(),
@@ -767,8 +1071,8 @@ def _build_contacts_dataset(contacts_qs):
             consent_str,
             person.lgpd_origin or '-',
             created_str,
-        ])
-        excel_rows.append([
+        ]
+        excel_row = [
             int(person.id),
             person.name,
             person.get_client_type_display(),
@@ -779,21 +1083,44 @@ def _build_contacts_dataset(contacts_qs):
             consent_str,
             person.lgpd_origin or '-',
             created_str,
-        ])
+        ]
+        return row, excel_row
 
-    return summary_cards, columns, col_types, rows, excel_rows
+    rows, excel_rows, mapped_page_obj, truncated = _materialize_dataset_rows(
+        contacts_qs.order_by('-created_at', '-id'),
+        total_count,
+        _map_person,
+        page=page,
+        page_size=page_size,
+        max_rows=max_rows,
+        include_excel_rows=include_excel_rows,
+    )
+    return summary_cards, columns, col_types, rows, excel_rows, total_count, mapped_page_obj, truncated
 
 
-def _build_visits_dataset(visits_qs):
-    visits = list(visits_qs.order_by('-scheduled_date'))
-    total = len(visits)
-    scheduled_cnt = sum(1 for v in visits if v.status in ('scheduled', 'confirmed'))
-    completed_cnt = sum(1 for v in visits if v.status == 'completed')
-    keys_agent_cnt = sum(1 for v in visits if v.key_status == 'with_agent')
-    proposal_cnt = sum(1 for v in visits if v.will_make_proposal)
+def _build_visits_dataset(
+    visits_qs,
+    *,
+    page=None,
+    page_size=DEFAULT_REPORT_PAGE_SIZE,
+    max_rows=None,
+    include_excel_rows=True,
+):
+    visit_agg = visits_qs.aggregate(
+        total=Count('id'),
+        scheduled_cnt=Count('id', filter=Q(status__in=['scheduled', 'confirmed'])),
+        completed_cnt=Count('id', filter=Q(status='completed')),
+        keys_agent_cnt=Count('id', filter=Q(key_status='with_agent')),
+        proposal_cnt=Count('id', filter=Q(will_make_proposal=True)),
+    )
+    total_count = visit_agg['total'] or 0
+    scheduled_cnt = visit_agg['scheduled_cnt'] or 0
+    completed_cnt = visit_agg['completed_cnt'] or 0
+    keys_agent_cnt = visit_agg['keys_agent_cnt'] or 0
+    proposal_cnt = visit_agg['proposal_cnt'] or 0
 
     summary_cards = [
-        {'label': 'Total de Visitas', 'value': str(total)},
+        {'label': 'Total de Visitas', 'value': str(total_count)},
         {'label': 'Agendadas / Confirmadas', 'value': str(scheduled_cnt)},
         {'label': 'Realizadas', 'value': str(completed_cnt)},
         {'label': 'Chaves com Corretor', 'value': str(keys_agent_cnt)},
@@ -814,9 +1141,7 @@ def _build_visits_dataset(visits_qs):
     ]
     col_types = ['int', 'datetime', 'text', 'text', 'text', 'text', 'text', 'text', 'text', 'text']
 
-    rows = []
-    excel_rows = []
-    for visit in visits:
+    def _map_visit(visit):
         sched_str = _format_dt(visit.scheduled_date, with_time=True)
         prop_label = f"[{visit.visit_property.code}] {visit.visit_property.title}" if visit.visit_property else '-'
         neigh = visit.visit_property.neighborhood if visit.visit_property else '-'
@@ -824,7 +1149,7 @@ def _build_visits_dataset(visits_qs):
         rating_str = RATING_CLEAN_LABELS.get(visit.client_rating, '-') if visit.client_rating else '-'
         proposal_str = 'Sim' if visit.will_make_proposal else 'Não'
 
-        rows.append([
+        row = [
             str(visit.id),
             sched_str,
             prop_label,
@@ -835,8 +1160,8 @@ def _build_visits_dataset(visits_qs):
             visit.get_key_status_display(),
             rating_str,
             proposal_str,
-        ])
-        excel_rows.append([
+        ]
+        excel_row = [
             int(visit.id),
             sched_str,
             prop_label,
@@ -847,21 +1172,43 @@ def _build_visits_dataset(visits_qs):
             visit.get_key_status_display(),
             rating_str,
             proposal_str,
-        ])
+        ]
+        return row, excel_row
 
-    return summary_cards, columns, col_types, rows, excel_rows
+    rows, excel_rows, mapped_page_obj, truncated = _materialize_dataset_rows(
+        visits_qs.order_by('-scheduled_date', '-id'),
+        total_count,
+        _map_visit,
+        page=page,
+        page_size=page_size,
+        max_rows=max_rows,
+        include_excel_rows=include_excel_rows,
+    )
+    return summary_cards, columns, col_types, rows, excel_rows, total_count, mapped_page_obj, truncated
 
 
-def _build_tasks_dataset(tasks_qs):
-    tasks = list(tasks_qs.order_by('is_completed', 'due_date'))
+def _build_tasks_dataset(
+    tasks_qs,
+    *,
+    page=None,
+    page_size=DEFAULT_REPORT_PAGE_SIZE,
+    max_rows=None,
+    include_excel_rows=True,
+):
     now = timezone.now()
-    total = len(tasks)
-    pending_cnt = sum(1 for t in tasks if not t.is_completed)
-    overdue_cnt = sum(1 for t in tasks if not t.is_completed and t.due_date < now)
-    completed_cnt = sum(1 for t in tasks if t.is_completed)
+    task_agg = tasks_qs.aggregate(
+        total=Count('id'),
+        pending_cnt=Count('id', filter=Q(is_completed=False)),
+        overdue_cnt=Count('id', filter=Q(is_completed=False, due_date__lt=now)),
+        completed_cnt=Count('id', filter=Q(is_completed=True)),
+    )
+    total_count = task_agg['total'] or 0
+    pending_cnt = task_agg['pending_cnt'] or 0
+    overdue_cnt = task_agg['overdue_cnt'] or 0
+    completed_cnt = task_agg['completed_cnt'] or 0
 
     summary_cards = [
-        {'label': 'Total de Tarefas', 'value': str(total)},
+        {'label': 'Total de Tarefas', 'value': str(total_count)},
         {'label': 'Pendentes', 'value': str(pending_cnt)},
         {'label': 'Em Atraso', 'value': str(overdue_cnt)},
         {'label': 'Concluídas', 'value': str(completed_cnt)},
@@ -881,9 +1228,7 @@ def _build_tasks_dataset(tasks_qs):
     ]
     col_types = ['int', 'text', 'text', 'text', 'text', 'text', 'text', 'datetime', 'text', 'datetime']
 
-    rows = []
-    excel_rows = []
-    for task in tasks:
+    def _map_task(task):
         category = TASK_TYPE_CLEAN_LABELS.get(task.task_type, task.get_activity_type_display())
         lead_info = (
             f"{task.lead.title} ({task.lead.client.name})"
@@ -900,7 +1245,7 @@ def _build_tasks_dataset(tasks_qs):
             status_str = 'Pendente'
         completed_str = _format_dt(task.completed_at, with_time=True) if task.completed_at else '-'
 
-        rows.append([
+        row = [
             str(task.id),
             task.title,
             category,
@@ -911,8 +1256,8 @@ def _build_tasks_dataset(tasks_qs):
             due_str,
             status_str,
             completed_str,
-        ])
-        excel_rows.append([
+        ]
+        excel_row = [
             int(task.id),
             task.title,
             category,
@@ -923,12 +1268,30 @@ def _build_tasks_dataset(tasks_qs):
             due_str,
             status_str,
             completed_str,
-        ])
+        ]
+        return row, excel_row
 
-    return summary_cards, columns, col_types, rows, excel_rows
+    rows, excel_rows, mapped_page_obj, truncated = _materialize_dataset_rows(
+        tasks_qs.order_by('is_completed', 'due_date', 'id'),
+        total_count,
+        _map_task,
+        page=page,
+        page_size=page_size,
+        max_rows=max_rows,
+        include_excel_rows=include_excel_rows,
+    )
+    return summary_cards, columns, col_types, rows, excel_rows, total_count, mapped_page_obj, truncated
 
 
-def build_report_data(user, params) -> dict:
+def build_report_data(
+    user,
+    params,
+    *,
+    page=None,
+    page_size=DEFAULT_REPORT_PAGE_SIZE,
+    max_rows=None,
+    include_excel_rows=True,
+) -> dict:
     """
     Monta os dados estruturados do relatório aplicando filtros e isolamento Anti-IDOR.
     """
@@ -939,46 +1302,94 @@ def build_report_data(user, params) -> dict:
     is_mgr = is_user_manager(user)
     parsed_agent_id = _parse_positive_int(params.get('agent_id')) if is_mgr else None
 
+    supported = DATASET_SUPPORTED_FILTERS[dataset]
+    valid_statuses = {
+        val
+        for _, items in DATASET_STATUS_GROUPS[dataset]
+        for val, _ in items
+    }
+    raw_status = str(params.get('status') or '').strip()
+
     filters = {
         'dataset': dataset,
         'is_manager': is_mgr,
-        'date_from': _parse_date(params.get('date_from')),
-        'date_to': _parse_date(params.get('date_to')),
-        'agent_id': parsed_agent_id,
-        'stage_id': _parse_positive_int(params.get('stage_id')),
-        'status': str(params.get('status') or '').strip(),
-        'transaction_type': str(params.get('transaction_type') or '').strip(),
-        'property_type': str(params.get('property_type') or '').strip(),
-        'neighborhood': str(params.get('neighborhood') or '').strip(),
-        'q': str(params.get('q') or '').strip(),
+        'date_from': _parse_date(params.get('date_from')) if 'date' in supported else None,
+        'date_to': _parse_date(params.get('date_to')) if 'date' in supported else None,
+        'agent_id': parsed_agent_id if 'agent' in supported else None,
+        'stage_id': _parse_positive_int(params.get('stage_id')) if 'stage' in supported else None,
+        'status': raw_status if ('status' in supported and raw_status in valid_statuses) else '',
+        'transaction_type': (
+            str(params.get('transaction_type') or '').strip()
+            if 'transaction_type' in supported
+            else ''
+        ),
+        'property_type': (
+            str(params.get('property_type') or '').strip()
+            if 'property_type' in supported
+            else ''
+        ),
+        'neighborhood': (
+            str(params.get('neighborhood') or '').strip()
+            if 'neighborhood' in supported
+            else ''
+        ),
+        'q': str(params.get('q') or '').strip() if 'q' in supported else '',
     }
 
     qsets = _build_filtered_querysets(user, filters)
     filter_summary = _build_filter_summary(user, filters)
 
+    builder_kwargs = {
+        'page': page,
+        'page_size': page_size,
+        'max_rows': max_rows,
+        'include_excel_rows': include_excel_rows,
+    }
+
     if dataset == 'leads':
-        summary_cards, columns, col_types, rows, excel_rows = _build_leads_dataset(qsets['leads'])
+        summary_cards, columns, col_types, rows, excel_rows, total_count, page_obj, truncated = _build_leads_dataset(
+            qsets['leads'], qsets['won_leads'], filters, **builder_kwargs
+        )
     elif dataset == 'properties':
-        summary_cards, columns, col_types, rows, excel_rows = _build_properties_dataset(qsets['properties'], user)
+        summary_cards, columns, col_types, rows, excel_rows, total_count, page_obj, truncated = _build_properties_dataset(
+            qsets['properties'], user, **builder_kwargs
+        )
     elif dataset == 'contacts':
-        summary_cards, columns, col_types, rows, excel_rows = _build_contacts_dataset(qsets['contacts'])
+        summary_cards, columns, col_types, rows, excel_rows, total_count, page_obj, truncated = _build_contacts_dataset(
+            qsets['contacts'], **builder_kwargs
+        )
     elif dataset == 'visits':
-        summary_cards, columns, col_types, rows, excel_rows = _build_visits_dataset(qsets['visits'])
+        summary_cards, columns, col_types, rows, excel_rows, total_count, page_obj, truncated = _build_visits_dataset(
+            qsets['visits'], **builder_kwargs
+        )
     elif dataset == 'tasks':
-        summary_cards, columns, col_types, rows, excel_rows = _build_tasks_dataset(qsets['tasks'])
+        summary_cards, columns, col_types, rows, excel_rows, total_count, page_obj, truncated = _build_tasks_dataset(
+            qsets['tasks'], **builder_kwargs
+        )
     else:
-        summary_cards, columns, col_types, rows, excel_rows = _build_overview_dataset(qsets, filters)
+        summary_cards, columns, col_types, rows, excel_rows, total_count, page_obj, truncated = _build_overview_dataset(
+            qsets, filters, **builder_kwargs
+        )
+
+    if truncated:
+        filter_summary.append(
+            f"Limite de exportação: exibindo {len(rows)} de {total_count} registros"
+        )
 
     return {
         'dataset': dataset,
         'dataset_label': DATASET_MAP[dataset],
+        'date_ref_label': DATASET_DATE_REF_LABELS[dataset],
         'summary_cards': summary_cards,
         'columns': columns,
         'col_types': col_types,
         'rows': rows,
         'excel_rows': excel_rows,
         'filter_summary': filter_summary,
-        'total_count': len(rows),
+        'total_count': total_count,
+        'page_obj': page_obj,
+        'truncated': truncated,
+        'exported_count': len(rows),
     }
 
 
@@ -1011,9 +1422,11 @@ def export_report_xlsx(report_data: dict, generated_by) -> bytes:
 
     columns = report_data.get('columns') or []
     col_types = report_data.get('col_types') or ['text'] * len(columns)
-    excel_rows = report_data.get('excel_rows')
-    if excel_rows is None:
-        excel_rows = report_data.get('rows') or []
+    raw_excel_rows = report_data.get('excel_rows')
+    if raw_excel_rows is None:
+        raw_excel_rows = report_data.get('rows') or []
+    excel_truncated_manually = len(raw_excel_rows) > MAX_XLSX_EXPORT_ROWS
+    excel_rows = list(raw_excel_rows[:MAX_XLSX_EXPORT_ROWS])
 
     total_cols = max(4, len(columns))
     last_col_letter = get_column_letter(total_cols)
@@ -1021,7 +1434,12 @@ def export_report_xlsx(report_data: dict, generated_by) -> bytes:
     now_local = timezone.localtime(timezone.now())
     now_str = now_local.strftime('%d/%m/%Y %H:%M')
     issuer = _user_display(generated_by)
-    filter_text = ' | '.join(report_data.get('filter_summary') or [])
+    filter_summary = list(report_data.get('filter_summary') or [])
+    if excel_truncated_manually and not report_data.get('truncated'):
+        filter_summary.append(
+            f"Limite de exportação: exibindo {len(excel_rows)} de {report_data.get('total_count', len(raw_excel_rows))} registros"
+        )
+    filter_text = ' | '.join(filter_summary)
 
     navy_fill = PatternFill(fill_type='solid', fgColor=NAVY_HEX)
     zebra_fill = PatternFill(fill_type='solid', fgColor=ZEBRA_HEX)
@@ -1153,7 +1571,7 @@ def export_report_xlsx(report_data: dict, generated_by) -> bytes:
         ws.freeze_panes = f'A{header_row_idx + 1}'
 
     # Autoajuste de largura entre 12 e 42 chars
-    display_rows = report_data.get('rows') or []
+    display_rows = list((report_data.get('rows') or [])[:MAX_XLSX_EXPORT_ROWS])
     for c_idx, col_name in enumerate(columns, start=1):
         max_len = len(str(col_name))
         for r in display_rows:
@@ -1253,7 +1671,9 @@ def export_report_pdf(report_data: dict, generated_by) -> bytes:
     )
 
     columns = report_data.get('columns') or []
-    rows = report_data.get('rows') or []
+    raw_rows = report_data.get('rows') or []
+    pdf_truncated = bool(report_data.get('truncated')) or len(raw_rows) > MAX_PDF_EXPORT_ROWS
+    rows = list(raw_rows[:MAX_PDF_EXPORT_ROWS])
     col_types = report_data.get('col_types') or ['text'] * len(columns)
 
     compact = len(columns) > 10
@@ -1309,6 +1729,15 @@ def export_report_pdf(report_data: dict, generated_by) -> bytes:
     if filter_summary:
         filters_html = f"<b>Filtros aplicados:</b> {xml_escape(' | '.join(filter_summary))}"
         elements.append(Paragraph(filters_html, filter_style))
+        elements.append(Spacer(1, 2.5 * mm))
+
+    if pdf_truncated:
+        total_records = report_data.get('total_count', len(raw_rows))
+        notice_html = (
+            f"<b>Aviso de exportação síncrona:</b> exibindo os primeiros {len(rows)} "
+            f"de {total_records} registros (limite máximo de {MAX_PDF_EXPORT_ROWS} registros no PDF)."
+        )
+        elements.append(Paragraph(notice_html, filter_style))
         elements.append(Spacer(1, 2.5 * mm))
 
     # Cards de resumo

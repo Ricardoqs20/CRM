@@ -97,18 +97,34 @@ class PropertySerializer(serializers.ModelSerializer):
             'images', 'created_at', 'updated_at',
         ]
 
+    def _get_request_user(self):
+        if not hasattr(self, '_cached_request_user'):
+            request = self.context.get('request')
+            self._cached_request_user = getattr(request, 'user', None)
+        return self._cached_request_user
+
+    def _can_view_owner(self, instance):
+        user = self._get_request_user()
+        if not (user and user.is_authenticated):
+            return False
+        cache = getattr(self, '_owner_access_cache', None)
+        if cache is None:
+            cache = {}
+            self._owner_access_cache = cache
+        cache_key = instance.pk if instance.pk is not None else id(instance)
+        if cache_key not in cache:
+            cache[cache_key] = bool(instance.can_view_owner(user))
+        return cache[cache_key]
+
     def get_owner_name(self, obj):
-        request = self.context.get('request')
-        user = getattr(request, 'user', None)
-        if obj.owner and obj.can_view_owner(user):
-            return obj.owner.name
-        return None
+        if not self._can_view_owner(obj):
+            return None
+        return obj.owner.name if obj.owner else None
 
     def to_representation(self, instance):
+        allowed_owner = self._can_view_owner(instance)
         data = super().to_representation(instance)
-        request = self.context.get('request')
-        user = getattr(request, 'user', None)
-        if not (user and user.is_authenticated and instance.can_view_owner(user)):
+        if not allowed_owner:
             data['owner'] = None
             data['owner_name'] = None
             data['agreed_commission_rate'] = None

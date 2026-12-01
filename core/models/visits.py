@@ -61,6 +61,9 @@ class PropertyVisit(models.Model):
         verbose_name = 'Visita a Imóvel'
         verbose_name_plural = 'Visitas a Imóveis'
         ordering = ['-scheduled_date']
+        indexes = [
+            models.Index(fields=['agent', 'status', 'scheduled_date'], name='visit_agent_status_dt_idx'),
+        ]
 
     def __str__(self):
         local_dt = timezone.localtime(self.scheduled_date) if timezone.is_aware(self.scheduled_date) else self.scheduled_date

@@ -47,6 +47,9 @@ class Activity(models.Model):
         verbose_name = 'Atividade / Tarefa'
         verbose_name_plural = 'Atividades e Tarefas'
         ordering = ['is_completed', 'due_date']
+        indexes = [
+            models.Index(fields=['assigned_to', 'is_completed', 'due_date'], name='act_user_done_due_idx'),
+        ]
 
     def __str__(self):
         return f"[{self.get_task_type_display()}] {self.title} - {self.assigned_to.username}"
