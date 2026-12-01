@@ -31,15 +31,17 @@ ROLLBACK_NEEDED=1
 check_health() {
     local max_attempts="${1:-15}"
     local attempt
+    local http_code
     for attempt in $(seq 1 "$max_attempts"); do
-        if curl -fsS -o /dev/null \
+        http_code=$(curl -sS -o /dev/null -w "%{http_code}" \
             --unix-socket "$SOCKET_PATH" \
             -H "Host: $HEALTHCHECK_HOST" \
             -H "X-Forwarded-Proto: https" \
-            "http://localhost${HEALTHCHECK_PATH}"; then
+            "http://localhost${HEALTHCHECK_PATH}" 2>/dev/null || echo "000")
+        if [ "$http_code" = "200" ]; then
             return 0
         fi
-        echo "    Aguardando resposta HTTP (${attempt}/${max_attempts})..."
+        echo "    Aguardando resposta HTTP 200 (recebido: ${http_code}, tentativa ${attempt}/${max_attempts})..."
         sleep 1
     done
     return 1
@@ -61,14 +63,14 @@ cleanup() {
             "$APP_DIR/venv/bin/pip" install --no-cache-dir -r "$APP_DIR/requirements.txt" || true
         fi
         if [ "$MIGRATIONS_APPLIED" -eq 1 ]; then
-            echo "AVISO: Migrations já foram aplicadas no banco RDS antes da falha; o rollback de código depende de compatibilidade retroativa do schema." >&2
+            echo "AVISO: O comando migrate foi iniciado no banco RDS antes da falha e pode ter alterado o esquema; o rollback de código depende de compatibilidade retroativa." >&2
         fi
         if [ "$SERVICE_TOUCHED" -eq 1 ]; then
             echo "==> Reiniciando serviço $SERVICE_NAME após rollback..."
             sudo systemctl restart "$SERVICE_NAME" || true
             if ! check_health 10; then
                 if [ "$MIGRATIONS_APPLIED" -eq 1 ]; then
-                    echo "ERRO CRÍTICO: Healthcheck pós-rollback falhou e migrations já foram aplicadas no RDS! Interrompa o tráfego/serviço imediatamente e restaure o snapshot pré-deploy do RDS." >&2
+                    echo "ERRO CRÍTICO: Healthcheck pós-rollback falhou (esperado HTTP 200) após o início do migrate no RDS! Interrompa o tráfego/serviço imediatamente, valide o esquema ou restaure o snapshot pré-deploy do RDS." >&2
                 else
                     echo "ERRO CRÍTICO: Healthcheck pós-rollback falhou! Interrompa o tráfego/serviço e verifique os logs." >&2
                 fi

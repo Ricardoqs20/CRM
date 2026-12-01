@@ -238,10 +238,16 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
             validated = dict(serializer.validated_data)
 
             if not is_user_manager(self.request.user):
+                if locked_lead.agent_id != self.request.user.id:
+                    raise PermissionDenied('Este lead não pertence mais à sua carteira.')
                 client = validated.get('client')
                 if client is not None and not can_access_person(self.request.user, client):
                     raise PermissionDenied('Você não tem permissão para vincular este contato.')
-                validated['agent'] = self.request.user
+                if 'agent' in validated:
+                    requested_agent = validated['agent']
+                    if requested_agent is None or requested_agent.id != self.request.user.id:
+                        raise PermissionDenied('Apenas gestores podem reatribuir o corretor responsável pelo lead.')
+                    validated.pop('agent', None)
 
             requested_stage = validated.pop('stage', None)
             requested_status = validated.pop('status', None)

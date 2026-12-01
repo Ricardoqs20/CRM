@@ -1,7 +1,7 @@
 import logging
 from datetime import timedelta
 from django.contrib.auth.models import User
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from django.conf import settings
 from google.oauth2.credentials import Credentials
@@ -66,36 +66,54 @@ def _record_pending_calendar_deletion(
             .filter(
                 user=user,
                 google_event_id=google_event_id,
-                reason=reason,
+                calendar_id=cal_id,
                 resolved=False,
             )
             .first()
         )
         if existing:
             existing.attempts += 1
-            existing_cal = (existing.calendar_id or '').strip()
-            if explicit_cal_id:
-                if explicit_cal_id != 'primary' or not existing_cal or existing_cal == 'primary':
-                    existing.calendar_id = explicit_cal_id
-            elif existing_cal in ('', 'primary') and cal_id != 'primary':
-                existing.calendar_id = cal_id
+            existing.reason = reason
             if visit is not None:
                 existing.visit = visit
             if err_text:
                 existing.last_error = err_text
-            existing.save(update_fields=['attempts', 'calendar_id', 'visit', 'last_error', 'updated_at'])
+            existing.save(update_fields=['attempts', 'reason', 'visit', 'last_error', 'updated_at'])
             return existing
 
-        return PendingCalendarDeletion.objects.create(
-            user=user,
-            visit=visit,
-            google_event_id=google_event_id,
-            calendar_id=cal_id,
-            reason=reason,
-            last_error=err_text,
-            attempts=1,
-            resolved=False,
-        )
+        try:
+            with transaction.atomic():
+                return PendingCalendarDeletion.objects.create(
+                    user=user,
+                    visit=visit,
+                    google_event_id=google_event_id,
+                    calendar_id=cal_id,
+                    reason=reason,
+                    last_error=err_text,
+                    attempts=1,
+                    resolved=False,
+                )
+        except IntegrityError:
+            raced = (
+                PendingCalendarDeletion.objects.select_for_update(of=('self',))
+                .filter(
+                    user=user,
+                    google_event_id=google_event_id,
+                    calendar_id=cal_id,
+                    resolved=False,
+                )
+                .first()
+            )
+            if raced:
+                raced.attempts += 1
+                raced.reason = reason
+                if visit is not None:
+                    raced.visit = visit
+                if err_text:
+                    raced.last_error = err_text
+                raced.save(update_fields=['attempts', 'reason', 'visit', 'last_error', 'updated_at'])
+                return raced
+            raise
 
 
 def get_calendar_service_for_user(user):
@@ -360,7 +378,16 @@ def resolve_pending_calendar_deletions(user=None) -> int:
         item.resolved = True
         item.resolved_at = timezone.now()
         item.save(update_fields=['resolved', 'resolved_at', 'updated_at'])
-        if item.visit_id and item.visit and item.visit.google_event_id == item.google_event_id:
+        if (
+            item.visit_id
+            and item.visit
+            and item.visit.google_event_id == item.google_event_id
+            and not PendingCalendarDeletion.objects.filter(
+                visit_id=item.visit_id,
+                google_event_id=item.google_event_id,
+                resolved=False,
+            ).exists()
+        ):
             PropertyVisit.objects.filter(
                 pk=item.visit_id,
                 google_event_id=item.google_event_id,

@@ -2301,7 +2301,7 @@ class Phase3ABackendPerformanceTests(TestCase):
         self.assertFalse(loader.detect_conflicts())
         leaves = loader.graph.leaf_nodes('core')
         self.assertEqual(len(leaves), 1)
-        self.assertEqual(leaves[0][1], '0022_fase4b_pending_calendar_and_webhook_terminal')
+        self.assertEqual(leaves[0][1], '0023_fase6_pending_calendar_unique_and_idempotent_backfill')
 
         # Nenhuma migração posterior à 0003 deve usar default=1 em Pipeline/Stage ou DeleteModel em entidades core
         protected_models = {'person', 'pipeline', 'stage', 'property', 'propertylead', 'propertyvisit'}
@@ -4837,6 +4837,414 @@ class Phase5ReleaseReadinessTests(TestCase):
                 caches.close_all()
                 with connection.cursor() as cur:
                     cur.execute(f'DROP TABLE IF EXISTS {connection.ops.quote_name(table_name)}')
+
+
+class Phase6FinalReleaseTests(TestCase):
+    """Testes de aceite da Fase 6: lock de carteira na API, 0021/0023 idempotentes, middleware, calendar_id e cache TTL."""
+
+    def test_lead_patch_revalidates_ownership_under_lock_and_preserves_agent(self):
+        agent_a = User.objects.create_user(username='p6_agent_a', password='StrongPassword!123')
+        UserProfile.objects.create(user=agent_a, role='agent', is_approved=True)
+        agent_b = User.objects.create_user(username='p6_agent_b', password='StrongPassword!123')
+        UserProfile.objects.create(user=agent_b, role='agent', is_approved=True)
+
+        person = Person.objects.create(name='Cliente Carteira P6', phone='(98) 98111-6001', assigned_agent=agent_a)
+        pipeline = Pipeline.objects.create(name='Funil Carteira P6', is_default=True)
+        stage_open = Stage.objects.create(pipeline=pipeline, name='Novo P6', order=1, stage_type='open')
+
+        lead = PropertyLead.objects.create(
+            title='Lead Disputado P6',
+            client=person,
+            pipeline=pipeline,
+            stage=stage_open,
+            agent=agent_a,
+            status='open',
+            notes='Nota original',
+        )
+
+        # Snapshot em memória antes de o gestor transferir o lead para agent_b
+        stale_lead_snapshot = PropertyLead.objects.get(pk=lead.pk)
+
+        # Gestor transfere o lead no banco para agent_b enquanto requisição do agent_a está em voo
+        PropertyLead.objects.filter(pk=lead.pk).update(agent=agent_b)
+
+        self.client.force_login(agent_a)
+        with patch('core.views.PropertyLeadViewSet.get_object', return_value=stale_lead_snapshot):
+            res_stolen = self.client.patch(
+                f'/api/leads/{lead.id}/',
+                data=json.dumps({'notes': 'Tentativa concorrente agent_a'}),
+                content_type='application/json',
+            )
+        self.assertEqual(res_stolen.status_code, 403)
+        lead.refresh_from_db()
+        self.assertEqual(lead.agent_id, agent_b.id)
+        self.assertEqual(lead.notes, 'Nota original')
+
+        # Dono atual edita notes sem enviar agent -> agent_b é preservado
+        self.client.force_login(agent_b)
+        res_owner = self.client.patch(
+            f'/api/leads/{lead.id}/',
+            data=json.dumps({'notes': 'Atualizado pelo dono'}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_owner.status_code, 200)
+        lead.refresh_from_db()
+        self.assertEqual(lead.agent_id, agent_b.id)
+        self.assertEqual(lead.notes, 'Atualizado pelo dono')
+
+        # Tentativa de reatribuir agente por não-gestor é bloqueada (400/403) preservando agent_b
+        res_reassign = self.client.patch(
+            f'/api/leads/{lead.id}/',
+            data=json.dumps({'agent': agent_a.id}),
+            content_type='application/json',
+        )
+        self.assertIn(res_reassign.status_code, (400, 403))
+        lead.refresh_from_db()
+        self.assertEqual(lead.agent_id, agent_b.id)
+
+    def test_migration_0021_preserves_custody_visit_and_0023_backfill_idempotency(self):
+        import importlib
+        from datetime import timedelta
+        from types import SimpleNamespace
+        from django.apps import apps as django_apps
+        from core.models import PropertyKeyCustody, WebhookDelivery
+
+        mod_0021 = importlib.import_module('core.migrations.0021_fase4a_document_textfield_and_key_custody_backfill')
+        mod_0023 = importlib.import_module('core.migrations.0023_fase6_pending_calendar_unique_and_idempotent_backfill')
+
+        agent = User.objects.create_user(username='p6_mig_agent', password='StrongPassword!123')
+        UserProfile.objects.create(user=agent, role='agent', is_approved=True)
+        client_obj = Person.objects.create(name='Cliente Mig P6', phone='(98) 98222-6002', assigned_agent=agent)
+        pipeline = Pipeline.objects.create(name='Funil Mig P6', is_default=True)
+        stage_open = Stage.objects.create(pipeline=pipeline, name='Novo Mig P6', order=1, stage_type='open')
+        lead = PropertyLead.objects.create(
+            title='Lead Mig P6',
+            client=client_obj,
+            pipeline=pipeline,
+            stage=stage_open,
+            agent=agent,
+        )
+        prop = Property.objects.create(
+            code='P6M01',
+            title='Imóvel Custódia Visita Antiga',
+            neighborhood='Calhau',
+            sale_price=500000,
+            captured_by=agent,
+        )
+
+        now = timezone.now()
+        visit_old = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop,
+            agent=agent,
+            scheduled_date=now - timedelta(days=5),
+            status='scheduled',
+            key_status='with_agent',
+            key_withdrawn_at=now - timedelta(days=5),
+        )
+        visit_new = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop,
+            agent=agent,
+            scheduled_date=now - timedelta(days=1),
+            status='scheduled',
+            key_status='with_agent',
+            key_withdrawn_at=now - timedelta(days=1),
+        )
+        # Custódia ativa aponta especificamente para a visita mais antiga (visit_old)
+        custody = PropertyKeyCustody.objects.create(
+            property=prop,
+            status='with_agent',
+            current_holder=agent,
+            current_visit=visit_old,
+            withdrawn_at=now - timedelta(days=5),
+        )
+
+        fake_sqlite_editor = SimpleNamespace(connection=connection, quote_name=connection.ops.quote_name)
+        mod_0021.backfill_documents_and_legacy_key_custody(django_apps, fake_sqlite_editor)
+
+        visit_old.refresh_from_db()
+        visit_new.refresh_from_db()
+        custody.refresh_from_db()
+        self.assertEqual(visit_old.key_status, 'with_agent')
+        self.assertEqual(visit_new.key_status, 'returned')
+        self.assertEqual(custody.current_visit_id, visit_old.id)
+
+        # Simula base vinda da 0021/0022 antiga: visit_old marcada erroneamente como returned e visit_new with_agent,
+        # mais WebhookDelivery legado ainda em status='processing' sem lead_id_snapshot
+        PropertyVisit.objects.filter(pk=visit_old.pk).update(key_status='returned', key_returned_at=now)
+        PropertyVisit.objects.filter(pk=visit_new.pk).update(key_status='with_agent', key_returned_at=None, key_notes='')
+        wd_legacy = WebhookDelivery.objects.create(
+            source='portal_p6',
+            external_event_id='p6-legacy-1',
+            status='processing',
+            lead=lead,
+            lead_id_snapshot=None,
+        )
+
+        executed_pg_sql = []
+
+        class _FakePgCursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return False
+
+            def execute(self, sql, params=None):
+                executed_pg_sql.append(sql)
+
+        class _FakePgConn:
+            vendor = 'postgresql'
+
+            def cursor(self):
+                return _FakePgCursor()
+
+        fake_pg_editor = SimpleNamespace(
+            connection=_FakePgConn(),
+            quote_name=lambda identifier: f'"{identifier}"',
+        )
+        mod_0023.ensure_webhook_default_and_reconcile_custody(django_apps, fake_pg_editor)
+        # Reexecução garante idempotência total
+        mod_0023.ensure_webhook_default_and_reconcile_custody(django_apps, fake_pg_editor)
+
+        self.assertTrue(any("SET DEFAULT 'processed'" in sql for sql in executed_pg_sql))
+        self.assertTrue(any("SET NOT NULL" in sql for sql in executed_pg_sql))
+
+        wd_legacy.refresh_from_db()
+        self.assertEqual(wd_legacy.status, 'processed')
+        self.assertEqual(wd_legacy.lead_id_snapshot, lead.id)
+
+        visit_old.refresh_from_db()
+        visit_new.refresh_from_db()
+        self.assertEqual(visit_old.key_status, 'with_agent')
+        self.assertIsNone(visit_old.key_returned_at)
+        self.assertEqual(visit_new.key_status, 'returned')
+        self.assertIn('Reconciliação automática 0023', visit_new.key_notes)
+
+    @override_settings(WEBHOOK_API_KEY='secret-webhook-p6')
+    def test_approved_user_middleware_allows_revoked_session_on_public_tokenized_routes(self):
+        revoked_user = User.objects.create_user(username='p6_revoked', password='StrongPassword!123')
+        UserProfile.objects.create(user=revoked_user, role='agent', is_approved=True)
+
+        approved_agent = User.objects.create_user(username='p6_approved_ical', password='StrongPassword!123')
+        UserProfile.objects.create(user=approved_agent, role='agent', is_approved=True)
+        integration = CalendarIntegration.objects.create(user=approved_agent)
+
+        Pipeline.objects.create(name='Funil Webhook P6', is_default=True)
+        pipeline = Pipeline.objects.get(name='Funil Webhook P6')
+        Stage.objects.create(pipeline=pipeline, name='Novo Webhook P6', order=1, stage_type='open')
+
+        self.client.force_login(revoked_user)
+        # Revoga aprovação mantendo o cookie de sessão ativo
+        UserProfile.objects.filter(user=revoked_user).update(is_approved=False)
+
+        payload_plural = {
+            'name': 'Lead Webhook Plural P6',
+            'phone': '(98) 98333-6003',
+            'source': 'portal_p6',
+            'external_event_id': 'evt-p6-plural',
+        }
+        res_plural = self.client.post(
+            '/api/webhooks/leads/',
+            data=json.dumps(payload_plural),
+            content_type='application/json',
+            HTTP_X_API_KEY='secret-webhook-p6',
+        )
+        self.assertIn(res_plural.status_code, (200, 201))
+
+        payload_singular = {
+            'name': 'Lead Webhook Singular P6',
+            'phone': '(98) 98333-6004',
+            'source': 'portal_p6',
+            'external_event_id': 'evt-p6-singular',
+        }
+        res_singular = self.client.post(
+            '/api/webhook/leads/',
+            data=json.dumps(payload_singular),
+            content_type='application/json',
+            HTTP_X_API_KEY='secret-webhook-p6',
+        )
+        self.assertIn(res_singular.status_code, (200, 201))
+
+        res_xml = self.client.get('/integrations/feed-portais.xml?raw=1')
+        self.assertEqual(res_xml.status_code, 200)
+
+        res_ical = self.client.get(reverse('visit_ical_feed', kwargs={'token': integration.ical_token}))
+        self.assertEqual(res_ical.status_code, 200)
+
+        # Rota protegida de rotação NÃO deve ser isentada pelo middleware
+        res_rotate = self.client.post(reverse('visit_ical_rotate_token'))
+        self.assertEqual(res_rotate.status_code, 302)
+        self.assertIn(reverse('crm_login'), res_rotate.url)
+
+    @patch('core.calendar_sync.get_calendar_service_for_user')
+    def test_pending_calendar_deletion_uniqueness_includes_calendar_id(self, mock_get_service):
+        from unittest.mock import MagicMock
+        from core.models import PendingCalendarDeletion
+        from core.calendar_sync import (
+            _record_pending_calendar_deletion,
+            resolve_pending_calendar_deletions,
+        )
+
+        agent = User.objects.create_user(username='p6_cal_multi', password='StrongPassword!123')
+        UserProfile.objects.create(user=agent, role='agent', is_approved=True)
+        integration = CalendarIntegration.objects.create(
+            user=agent,
+            google_calendar_id='cal-a@group.calendar.google.com',
+            google_connected=True,
+            google_access_token='tok',
+            google_refresh_token='ref',
+        )
+
+        constraint_names_and_fields = [
+            (c.name, tuple(c.fields))
+            for c in PendingCalendarDeletion._meta.constraints
+            if hasattr(c, 'fields')
+        ]
+        self.assertIn(
+            ('uniq_pending_calendar_deletion_user_event_cal', ('user', 'google_event_id', 'calendar_id')),
+            constraint_names_and_fields,
+        )
+
+        p1 = _record_pending_calendar_deletion(
+            agent,
+            'evt-shared-id-999',
+            calendar_id='cal-a@group.calendar.google.com',
+            reason='visit_canceled',
+            error='err-a',
+        )
+        p2 = _record_pending_calendar_deletion(
+            agent,
+            'evt-shared-id-999',
+            calendar_id='cal-b@group.calendar.google.com',
+            reason='visit_canceled',
+            error='err-b',
+        )
+        self.assertNotEqual(p1.pk, p2.pk)
+        self.assertEqual(
+            PendingCalendarDeletion.objects.filter(user=agent, google_event_id='evt-shared-id-999', resolved=False).count(),
+            2,
+        )
+
+        mock_service = MagicMock()
+        mock_events = MagicMock()
+        mock_service.events.return_value = mock_events
+        mock_events.delete.return_value.execute.return_value = {}
+        mock_get_service.return_value = (mock_service, integration)
+
+        resolved_count = resolve_pending_calendar_deletions(agent)
+        self.assertEqual(resolved_count, 2)
+        deleted_cals = {call.kwargs['calendarId'] for call in mock_events.delete.call_args_list}
+        self.assertEqual(
+            deleted_cals,
+            {'cal-a@group.calendar.google.com', 'cal-b@group.calendar.google.com'},
+        )
+        self.assertFalse(
+            PendingCalendarDeletion.objects.filter(user=agent, google_event_id='evt-shared-id-999', resolved=False).exists()
+        )
+
+    def test_database_cache_retry_after_integrity_error_and_exact_window_expiry(self):
+        from datetime import datetime, timezone as dt_timezone
+        from django.conf import settings as active_settings
+        from django.core.cache import caches
+        from django.core.management import call_command
+        from django.db import IntegrityError
+        from django.test import RequestFactory
+        from pathlib import Path
+        from core.security import _increment_database_cache_counter, check_rate_limit
+
+        table_name = 'test_p6_rl_cache'
+        with override_settings(
+            CACHES={
+                'default': {
+                    'BACKEND': 'django.core.cache.backends.db.DatabaseCache',
+                    'LOCATION': table_name,
+                }
+            }
+        ):
+            caches.close_all()
+            call_command('createcachetable', table_name)
+            try:
+                backend = caches['default']
+                q_table = connection.ops.quote_name(table_name)
+                race_key = 'p6_evict_race_key'
+                full_race_key = backend.make_and_validate_key(race_key)
+                orig_cursor_fn = connection.cursor
+
+                class _EvictRaceCursorProxy:
+                    def __init__(self, inner, state):
+                        self._inner = inner
+                        self._state = state
+
+                    def __enter__(self):
+                        self._inner.__enter__()
+                        return self
+
+                    def __exit__(self, exc_type, exc_val, exc_tb):
+                        return self._inner.__exit__(exc_type, exc_val, exc_tb)
+
+                    def execute(self, sql, params=None):
+                        if 'INSERT INTO' in sql and self._state['attempt'] == 0:
+                            self._state['attempt'] += 1
+                            raise IntegrityError('simulação de corrida no insert')
+                        return self._inner.execute(sql, params)
+
+                    def fetchone(self):
+                        return self._inner.fetchone()
+
+                    def __getattr__(self, name):
+                        return getattr(self._inner, name)
+
+                state = {'attempt': 0}
+                with patch.object(
+                    connection,
+                    'cursor',
+                    side_effect=lambda: _EvictRaceCursorProxy(orig_cursor_fn(), state),
+                ):
+                    persisted_count = _increment_database_cache_counter(backend, race_key, 60)
+
+                self.assertEqual(state['attempt'], 1)
+                self.assertEqual(persisted_count, 1)
+                with connection.cursor() as cur:
+                    cur.execute(f'SELECT value FROM {q_table} WHERE cache_key = %s', [full_race_key])
+                    persisted_row = cur.fetchone()
+                self.assertIsNotNone(persisted_row)
+                self.assertEqual(backend.get(race_key), 1)
+
+                # Valida alinhamento exato do expires no fim da janela fixa sem encurtar 1 segundo
+                rf = RequestFactory()
+                req = rf.get('/', REMOTE_ADDR='203.0.113.66')
+                # bucket para t=1000.7 com window=60: floor(1000.7/60)=16 -> window_end=17*60=1020.0
+                with patch('core.security.time.time', return_value=1000.7):
+                    limited = check_rate_limit(req, 'p6_win_align', max_requests=5, window_seconds=60, scope='ip')
+                self.assertIsNone(limited)
+
+                expected_bucket_key = 'imobicrm_rl:p6_win_align:ip:203.0.113.66:16'
+                full_win_key = backend.make_and_validate_key(expected_bucket_key)
+                with connection.cursor() as cur:
+                    cur.execute(f'SELECT expires FROM {q_table} WHERE cache_key = %s', [full_win_key])
+                    win_row = cur.fetchone()
+                self.assertIsNotNone(win_row)
+                raw_exp = win_row[0]
+                if isinstance(raw_exp, str):
+                    parsed_exp = datetime.fromisoformat(raw_exp)
+                else:
+                    parsed_exp = raw_exp
+                expected_end_dt = datetime.fromtimestamp(1020, tz=dt_timezone.utc if active_settings.USE_TZ else None)
+                if active_settings.USE_TZ and parsed_exp.tzinfo is None:
+                    parsed_exp = parsed_exp.replace(tzinfo=dt_timezone.utc)
+                self.assertGreaterEqual(parsed_exp, expected_end_dt)
+            finally:
+                caches.close_all()
+                with connection.cursor() as cur:
+                    cur.execute(f'DROP TABLE IF EXISTS {connection.ops.quote_name(table_name)}')
+
+        safe_deploy_text = (Path(active_settings.BASE_DIR) / 'scripts' / 'safe_deploy.sh').read_text(encoding='utf-8')
+        self.assertNotIn('curl -fsS', safe_deploy_text)
+        self.assertIn('%{http_code}', safe_deploy_text)
+        self.assertIn('"$http_code" = "200"', safe_deploy_text)
+
 
 
 

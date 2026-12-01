@@ -1,3 +1,5 @@
+import re
+
 from django.contrib import messages
 from django.contrib.auth import logout
 from django.http import JsonResponse
@@ -124,6 +126,11 @@ class ApprovedUserMiddleware:
         '/robots.txt',
         '/sw.js',
         '/manifest.json',
+        '/api/webhooks/leads/',
+        '/api/webhooks/leads',
+        '/api/webhook/leads/',
+        '/api/webhook/leads',
+        '/integrations/feed-portais.xml',
     }
 
     EXEMPT_PREFIXES = (
@@ -136,16 +143,17 @@ class ApprovedUserMiddleware:
         '/admin/login/',
         '/admin/logout/',
         '/static/',
-        '/webhook/',
-        '/portais/',
+        '/integrations/portal-media/',
     )
+
+    _ICAL_FEED_PATH_RE = re.compile(r'^/visits/feed/[0-9a-fA-F-]+\.ics$')
 
     def __init__(self, get_response):
         self.get_response = get_response
 
     @classmethod
     def _is_exempt_path(cls, path: str) -> bool:
-        if path in cls.EXEMPT_EXACT_PATHS:
+        if path in cls.EXEMPT_EXACT_PATHS or cls._ICAL_FEED_PATH_RE.match(path):
             return True
         for prefix in cls.EXEMPT_PREFIXES:
             if path.startswith(prefix) or path == prefix.rstrip('/'):

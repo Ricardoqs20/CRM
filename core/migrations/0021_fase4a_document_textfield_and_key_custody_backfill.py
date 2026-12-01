@@ -137,6 +137,38 @@ def _backfill_legacy_key_custody(apps) -> None:
     )
 
     for visit in active_visits:
+        existing = existing_custody_by_prop.get(visit.visit_property_id)
+
+        if existing is not None:
+            if existing.status == 'with_agent':
+                if existing.current_visit_id is not None:
+                    if visit.id == existing.current_visit_id:
+                        continue
+                    _reconcile_stale_visit(
+                        visit,
+                        '[Reconciliação automática 0021] Custódia ativa vinculada a outra visita do imóvel.',
+                        now,
+                    )
+                    continue
+
+                if visit.visit_property_id not in handled_properties:
+                    handled_properties.add(visit.visit_property_id)
+                    existing.current_visit_id = visit.id
+                    existing.save(update_fields=['current_visit'])
+                else:
+                    _reconcile_stale_visit(
+                        visit,
+                        '[Reconciliação automática 0021] Custódia ativa consolidada na visita mais recente.',
+                        now,
+                    )
+            else:
+                _reconcile_stale_visit(
+                    visit,
+                    '[Reconciliação automática 0021] Custódia já registrada em estado posterior no imóvel.',
+                    existing.updated_at or now,
+                )
+            continue
+
         if visit.visit_property_id in handled_properties:
             _reconcile_stale_visit(
                 visit,
@@ -146,22 +178,6 @@ def _backfill_legacy_key_custody(apps) -> None:
             continue
 
         handled_properties.add(visit.visit_property_id)
-        existing = existing_custody_by_prop.get(visit.visit_property_id)
-
-        if existing is not None:
-            if existing.status != 'with_agent' or (
-                existing.current_visit_id is not None
-                and existing.current_visit_id != visit.id
-            ):
-                _reconcile_stale_visit(
-                    visit,
-                    '[Reconciliação automática 0021] Custódia já registrada em estado posterior no imóvel.',
-                    existing.updated_at or now,
-                )
-            elif existing.status == 'with_agent' and existing.current_visit_id is None:
-                existing.current_visit_id = visit.id
-                existing.save(update_fields=['current_visit'])
-            continue
 
         custody = PropertyKeyCustody.objects.create(
             property_id=visit.visit_property_id,

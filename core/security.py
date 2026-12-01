@@ -3,6 +3,7 @@ import functools
 import ipaddress
 import json
 import logging
+import math
 import pickle
 import re
 import threading
@@ -561,13 +562,13 @@ def can_edit_whatsapp_template(user, template) -> bool:
 # RATE LIMITING NA APLICAÇÃO (django.core.cache)
 # ==========================================
 
-def _get_rate_limit_bucket(
+def _get_rate_limit_bucket_with_end(
     request,
     key_prefix: str,
     window_seconds: int,
     scope: str = 'ip',
-) -> tuple[str, int]:
-    """Calcula a chave do bucket de janela fixa e o TTL restante sem reset de janela."""
+) -> tuple[str, int, float]:
+    """Calcula a chave do bucket de janela fixa, o TTL restante e o timestamp de fim da janela."""
     req_user = getattr(request, 'user', None)
     if scope == 'user_or_ip' and req_user is not None and getattr(req_user, 'is_authenticated', False):
         identifier = f'user:{req_user.pk}'
@@ -577,8 +578,22 @@ def _get_rate_limit_bucket(
     now = time.time()
     safe_window = max(1, int(window_seconds))
     bucket = int(now // safe_window)
-    remaining_ttl = max(1, int(((bucket + 1) * safe_window) - now))
+    window_end_ts = (bucket + 1) * safe_window
+    remaining_ttl = max(1, int(math.ceil(window_end_ts - now)))
     cache_key = f'imobicrm_rl:{key_prefix}:{identifier}:{bucket}'
+    return cache_key, remaining_ttl, window_end_ts
+
+
+def _get_rate_limit_bucket(
+    request,
+    key_prefix: str,
+    window_seconds: int,
+    scope: str = 'ip',
+) -> tuple[str, int]:
+    """Calcula a chave do bucket de janela fixa e o TTL restante sem reset de janela."""
+    cache_key, remaining_ttl, _ = _get_rate_limit_bucket_with_end(
+        request, key_prefix, window_seconds, scope=scope
+    )
     return cache_key, remaining_ttl
 
 
@@ -642,6 +657,8 @@ def _increment_database_cache_counter(
     backend: DatabaseCache,
     cache_key: str,
     remaining_ttl: int,
+    *,
+    window_end_ts: float | None = None,
 ) -> int:
     """
     Incrementa o contador de rate limit no DatabaseCache de forma atômica,
@@ -654,13 +671,13 @@ def _increment_database_cache_counter(
     quote_name = connection.ops.quote_name
     table = quote_name(backend._table)
 
-    now = timezone.now().replace(microsecond=0)
+    tz = dt_timezone.utc if settings.USE_TZ else None
+    now = timezone.now()
     if not settings.USE_TZ:
         now = now.replace(tzinfo=None)
-    tz = dt_timezone.utc if settings.USE_TZ else None
 
-    timeout_ts = backend.get_backend_timeout(remaining_ttl)
-    new_exp_dt = datetime.fromtimestamp(timeout_ts, tz=tz).replace(microsecond=0)
+    target_ts = window_end_ts if window_end_ts is not None else backend.get_backend_timeout(remaining_ttl)
+    new_exp_dt = datetime.fromtimestamp(math.ceil(target_ts), tz=tz).replace(microsecond=0)
     adapted_new_exp = connection.ops.adapt_datetimefield_value(new_exp_dt)
 
     def _encode_val(v):
@@ -685,46 +702,50 @@ def _increment_database_cache_counter(
     )
 
     with _DB_CACHE_RL_LOCK:
-        with transaction.atomic(using=db):
-            with connection.cursor() as cursor:
-                cursor.execute(select_sql, [full_key])
-                row = cursor.fetchone()
+        for _attempt in range(3):
+            with transaction.atomic(using=db):
+                with connection.cursor() as cursor:
+                    cursor.execute(select_sql, [full_key])
+                    row = cursor.fetchone()
 
-                if row is None:
-                    try:
-                        with transaction.atomic(using=db):
-                            cursor.execute(
-                                f"INSERT INTO {table} ({quote_name('cache_key')}, {quote_name('value')}, {quote_name('expires')}) "
-                                f'VALUES (%s, %s, %s)',
-                                [full_key, _encode_val(1), adapted_new_exp],
-                            )
-                        return 1
-                    except IntegrityError:
-                        cursor.execute(select_sql, [full_key])
-                        row = cursor.fetchone()
-                        if row is None:
+                    if row is None:
+                        try:
+                            with transaction.atomic(using=db):
+                                cursor.execute(
+                                    f"INSERT INTO {table} ({quote_name('cache_key')}, {quote_name('value')}, {quote_name('expires')}) "
+                                    f'VALUES (%s, %s, %s)',
+                                    [full_key, _encode_val(1), adapted_new_exp],
+                                )
                             return 1
+                        except IntegrityError:
+                            cursor.execute(select_sql, [full_key])
+                            row = cursor.fetchone()
+                            if row is None:
+                                continue
 
-                raw_val, raw_exp = row
-                current_exp = _decode_expires(raw_exp)
-                if current_exp <= now:
-                    new_count = 1
-                    cursor.execute(
-                        f"UPDATE {table} SET {quote_name('value')} = %s, {quote_name('expires')} = %s "
-                        f"WHERE {quote_name('cache_key')} = %s",
-                        [_encode_val(1), adapted_new_exp, full_key],
-                    )
-                else:
-                    processed_val = connection.ops.process_clob(raw_val)
-                    current_val = pickle.loads(base64.b64decode(processed_val.encode()))
-                    new_count = int(current_val or 0) + 1
-                    cursor.execute(
-                        f"UPDATE {table} SET {quote_name('value')} = %s "
-                        f"WHERE {quote_name('cache_key')} = %s",
-                        [_encode_val(new_count), full_key],
-                    )
+                    raw_val, raw_exp = row
+                    current_exp = _decode_expires(raw_exp)
+                    if current_exp <= now:
+                        new_count = 1
+                        cursor.execute(
+                            f"UPDATE {table} SET {quote_name('value')} = %s, {quote_name('expires')} = %s "
+                            f"WHERE {quote_name('cache_key')} = %s",
+                            [_encode_val(1), adapted_new_exp, full_key],
+                        )
+                    else:
+                        processed_val = connection.ops.process_clob(raw_val)
+                        current_val = pickle.loads(base64.b64decode(processed_val.encode()))
+                        new_count = int(current_val or 0) + 1
+                        cursor.execute(
+                            f"UPDATE {table} SET {quote_name('value')} = %s "
+                            f"WHERE {quote_name('cache_key')} = %s",
+                            [_encode_val(new_count), full_key],
+                        )
 
-                return new_count
+                    return new_count
+
+        backend.set(cache_key, 1, timeout=remaining_ttl)
+        return 1
 
 
 def check_rate_limit(
@@ -738,13 +759,15 @@ def check_rate_limit(
     Avalia e incrementa o contador de rate limit em janela fixa no cache (sem reset de TTL).
     Retorna uma resposta HTTP 429 quando excedido (registrando SecurityAuditLog) ou None.
     """
-    cache_key, remaining_ttl = _get_rate_limit_bucket(
+    cache_key, remaining_ttl, window_end_ts = _get_rate_limit_bucket_with_end(
         request, key_prefix, window_seconds, scope=scope
     )
 
     backend = caches['default']
     if isinstance(backend, DatabaseCache):
-        current_count = _increment_database_cache_counter(backend, cache_key, remaining_ttl)
+        current_count = _increment_database_cache_counter(
+            backend, cache_key, remaining_ttl, window_end_ts=window_end_ts
+        )
     elif cache.add(cache_key, 1, timeout=remaining_ttl):
         current_count = 1
     else:

@@ -231,6 +231,13 @@ class PendingCalendarDeletion(models.Model):
     class Meta:
         verbose_name = 'Exclusão Pendente no Calendário'
         verbose_name_plural = 'Exclusões Pendentes no Calendário'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['user', 'google_event_id', 'calendar_id'],
+                condition=models.Q(resolved=False),
+                name='uniq_pending_calendar_deletion_user_event_cal',
+            ),
+        ]
         ordering = ['-created_at']
 
     def __str__(self):
