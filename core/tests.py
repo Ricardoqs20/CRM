@@ -228,7 +228,8 @@ class RealEstateCRMTestCase(TestCase):
         novo_proprietario = Person.objects.create(
             name='Dona Maria Nova Proprietária',
             phone='(98) 98888-1111',
-            client_type='owner'
+            client_type='owner',
+            assigned_agent=self.agent_user,
         )
 
         # Nova foto a ser enviada no edit

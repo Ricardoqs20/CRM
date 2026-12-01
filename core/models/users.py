@@ -15,6 +15,14 @@ class UserProfile(models.Model):
     phone = models.CharField(max_length=30, blank=True, null=True, verbose_name='Telefone / WhatsApp')
     monthly_goal = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'), verbose_name='Meta Mensal de VGV (R$)')
     bio = models.TextField(blank=True, null=True, verbose_name='Biografia / Especialidade')
+    google_sub = models.CharField(
+        max_length=255,
+        unique=True,
+        null=True,
+        blank=True,
+        verbose_name='Google OIDC Subject (sub)',
+    )
+    is_approved = models.BooleanField(default=True, verbose_name='Aprovado para Operação / Roleta')
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

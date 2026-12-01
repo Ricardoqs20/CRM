@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Atribui permissões operacionais não-destrutivas do grupo 'Corretores' a um usuário existente."""
+"""Associa um usuário existente ao grupo 'Corretores' sem conceder acesso ou permissões ao Django Admin."""
 import argparse
 import os
 import sys
@@ -11,19 +11,6 @@ sys.path.insert(0, str(BASE))
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'crm_api.settings')
 
 REMOTE_DB_TOKENS = ('postgres', 'mysql', 'rds.amazonaws.com')
-
-OPERATIONAL_MODELS = (
-    'person',
-    'clientpreference',
-    'property',
-    'propertyimage',
-    'propertylead',
-    'activity',
-    'interactionlog',
-    'propertyvisit',
-    'whatsapptemplate',
-)
-ALLOWED_ACTIONS = ('view', 'add', 'change')
 
 
 def load_local_env() -> None:
@@ -79,18 +66,12 @@ def ensure_django_sqlite_debug(settings) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Atribui permissões não-destrutivas do grupo 'Corretores' a um usuário existente."
+        description="Configura usuário existente no grupo 'Corretores' sem privilégios de Django Admin."
     )
     parser.add_argument(
         '--username',
         required=True,
         help='Username do usuário existente a ser configurado.',
-    )
-    parser.add_argument(
-        '--grant-staff',
-        action='store_true',
-        default=False,
-        help='Opcionalmente concede is_staff=True para acesso ao /admin/ (padrão: False).',
     )
     return parser.parse_args()
 
@@ -105,7 +86,7 @@ def main() -> None:
     from django.conf import settings
     ensure_django_sqlite_debug(settings)
 
-    from django.contrib.auth.models import Group, Permission, User
+    from django.contrib.auth.models import Group, User
     from core.models import UserProfile
 
     user = User.objects.filter(username=args.username).first()
@@ -114,27 +95,18 @@ def main() -> None:
         sys.exit(1)
 
     user.is_superuser = False
-    if args.grant_staff:
-        user.is_staff = True
+    user.is_staff = False
     user.save()
 
     UserProfile.objects.get_or_create(user=user, defaults={'role': 'agent'})
 
     group, _ = Group.objects.get_or_create(name='Corretores')
-    perms = []
-    for model_name in OPERATIONAL_MODELS:
-        for action in ALLOWED_ACTIONS:
-            try:
-                perms.append(Permission.objects.get(codename=f'{action}_{model_name}'))
-            except Permission.DoesNotExist:
-                print(f'Aviso: permissão ausente ignorada: {action}_{model_name}')
-
-    group.permissions.set(perms)
+    group.permissions.clear()
     user.groups.add(group)
 
     print(f"OK: usuário='{user.username}' configurado no grupo 'Corretores'.")
     print(f'  is_staff={user.is_staff} is_superuser={user.is_superuser}')
-    print(f"  permissões no grupo 'Corretores': {group.permissions.count()} (somente view/add/change)")
+    print(f"  permissões no grupo 'Corretores': {group.permissions.count()} (sem acesso ao Django Admin)")
 
 
 if __name__ == '__main__':

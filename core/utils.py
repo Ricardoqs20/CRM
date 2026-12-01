@@ -1,7 +1,23 @@
+import re
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 from django.utils import timezone
+
+
+def normalize_phone(phone: str) -> str:
+    """Normaliza telefone removendo pontuação e DDI +55 (quando aplicável)."""
+    raw = str(phone or '').strip()
+    if not raw:
+        return ''
+    if raw.startswith('sem-fone-'):
+        return raw
+    digits = re.sub(r'\D', '', raw)
+    if not digits:
+        return raw
+    if digits.startswith('55') and len(digits) in (12, 13):
+        digits = digits[2:]
+    return digits
 
 
 def parse_brl_decimal(value, default: Decimal = Decimal('0.00')) -> Decimal:

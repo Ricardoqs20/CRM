@@ -28,7 +28,7 @@ from core.models import (
     PropertyVisit,
     Stage,
 )
-from core.security import is_user_manager
+from core.security import get_accessible_persons_qs, is_user_manager
 from core.utils import format_brl
 
 
@@ -226,12 +226,12 @@ def _build_filtered_querysets(user, filters):
         )
 
     # 3. Contatos
-    contacts_qs = Person.objects.select_related('assigned_agent', 'preferences')
-    if not is_mgr:
-        contacts_qs = contacts_qs.filter(Q(assigned_agent=user) | Q(leads__agent=user)).distinct()
-    elif agent_id is not None:
+    contacts_qs = get_accessible_persons_qs(user).select_related('assigned_agent').order_by('-created_at')
+    if is_mgr and agent_id is not None:
         contacts_qs = contacts_qs.filter(
-            Q(assigned_agent_id=agent_id) | Q(leads__agent_id=agent_id)
+            Q(assigned_agent_id=agent_id)
+            | Q(leads__agent_id=agent_id)
+            | Q(owned_properties__captured_by_id=agent_id)
         ).distinct()
     contacts_qs = _apply_date_range(contacts_qs, 'created_at', date_from, date_to)
     if status in dict(Person.CLIENT_TYPES):

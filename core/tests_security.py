@@ -668,3 +668,489 @@ class Phase1AInfraAndDataSafetyTests(TestCase):
                 check=False,
             )
             self.assertNotEqual(res_rds.returncode, 0, f'{script_name} deveria bloquear com DATABASE_URL remoto')
+
+
+class Phase1BSecurityTests(TestCase):
+    """Testes de aceite da Fase 1B: C4-C5, A1-A6, A10."""
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+
+        self.manager = User.objects.create_user(username='f1b_manager', email='gestor@crm.local', password='StrongPassword!123')
+        self.manager_profile = UserProfile.objects.create(user=self.manager, role='manager', is_approved=True)
+
+        self.agent_a = User.objects.create_user(username='f1b_agent_a', email='agenta@crm.local', password='StrongPassword!123')
+        self.agent_a_profile = UserProfile.objects.create(user=self.agent_a, role='agent', is_approved=True)
+
+        self.agent_b = User.objects.create_user(username='f1b_agent_b', email='agentb@crm.local', password='StrongPassword!123')
+        self.agent_b_profile = UserProfile.objects.create(user=self.agent_b, role='agent', is_approved=True)
+
+        self.pipeline = Pipeline.objects.create(name='Funil Fase 1B', is_default=True)
+        self.stage_open = Stage.objects.create(pipeline=self.pipeline, name='1. Novo Lead', order=1, stage_type='open')
+
+    @override_settings(WEBHOOK_API_KEY='fase1b-webhook-secret')
+    def test_fase1b_shared_contact_isolation_across_admin_api_ui_owner_and_reports(self):
+        import http.client
+        from django.contrib import admin
+        from django.core.exceptions import PermissionDenied
+        from django.test import RequestFactory
+        from core.admin import PersonAdmin, PropertyAdmin, PropertyLeadAdmin
+        from core.services.report_exporter import build_report_data
+
+        person_shared = Person.objects.create(
+            name='Cliente Compartilhado F1B',
+            phone='(98) 98888-7777',
+            client_type='buyer',
+            assigned_agent=self.agent_a,
+        )
+        person_only_a = Person.objects.create(
+            name='Privado Exclusivo Agent A',
+            phone='(98) 97777-6666',
+            client_type='owner',
+            assigned_agent=self.agent_a,
+        )
+        person_unassigned = Person.objects.create(
+            name='Proprietario Sem Carteira F1B',
+            phone='(98) 96666-5555',
+            client_type='owner',
+            assigned_agent=None,
+        )
+        lead_a = PropertyLead.objects.create(
+            title='Negocio Sigiloso Agent A',
+            client=person_shared,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+            budget=500000,
+        )
+        lead_b = PropertyLead.objects.create(
+            title='Negocio Ativo Agent B',
+            client=person_shared,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_b,
+            budget=650000,
+        )
+        prop_a = Property.objects.create(
+            code='F1BA01',
+            title='Imovel Captado Agent A',
+            neighborhood='Calhau',
+            sale_price=900000,
+            agreed_commission_rate=6.00,
+            owner=person_only_a,
+            captured_by=self.agent_a,
+            share_owner_contact=False,
+        )
+        prop_b = Property.objects.create(
+            code='F1BB01',
+            title='Imovel Captado Agent B',
+            neighborhood='Renascenca',
+            sale_price=700000,
+            captured_by=self.agent_b,
+        )
+
+        # 1. Admin isolation
+        self.agent_b.is_staff = True
+        self.agent_b.save(update_fields=['is_staff'])
+        rf = RequestFactory()
+        req_b = rf.get('/admin/')
+        req_b.user = self.agent_b
+        req_a = rf.get('/admin/')
+        req_a.user = self.agent_a
+
+        p_admin = PersonAdmin(Person, admin.site)
+        p_qs_b = p_admin.get_queryset(req_b)
+        self.assertIn(person_shared, p_qs_b)
+        self.assertNotIn(person_only_a, p_qs_b)
+        self.assertNotIn(person_unassigned, p_qs_b)
+        self.assertTrue(p_admin.has_view_permission(req_b, person_shared))
+        self.assertFalse(p_admin.has_change_permission(req_b, person_shared))
+        self.assertFalse(p_admin.has_delete_permission(req_b, person_shared))
+        self.assertFalse(p_admin.has_delete_permission(req_a, person_shared))
+        with self.assertRaises(PermissionDenied):
+            p_admin.delete_model(req_b, person_shared)
+        with self.assertRaises(PermissionDenied):
+            p_admin.delete_model(req_a, person_shared)
+
+        l_admin = PropertyLeadAdmin(PropertyLead, admin.site)
+        l_qs_b = l_admin.get_queryset(req_b)
+        self.assertIn(lead_b, l_qs_b)
+        self.assertNotIn(lead_a, l_qs_b)
+        self.assertFalse(l_admin.has_view_permission(req_b, lead_a))
+        client_field_b = l_admin.formfield_for_foreignkey(PropertyLead._meta.get_field('client'), req_b)
+        self.assertIn(person_shared, client_field_b.queryset)
+        self.assertNotIn(person_only_a, client_field_b.queryset)
+
+        prop_admin = PropertyAdmin(Property, admin.site)
+        owner_field_b = prop_admin.formfield_for_foreignkey(Property._meta.get_field('owner'), req_b)
+        self.assertNotIn(person_only_a, owner_field_b.queryset)
+        self.assertNotIn(person_unassigned, owner_field_b.queryset)
+
+        # 2. DRF API isolation (GET/PATCH/DELETE + owner privacy)
+        self.client.force_login(self.agent_b)
+        res_persons = self.client.get('/api/persons/')
+        self.assertEqual(res_persons.status_code, 200)
+        returned_ids = {item['id'] for item in res_persons.json()}
+        self.assertIn(person_shared.id, returned_ids)
+        self.assertNotIn(person_only_a.id, returned_ids)
+        self.assertNotIn(person_unassigned.id, returned_ids)
+
+        res_patch_shared = self.client.patch(
+            f'/api/persons/{person_shared.id}/',
+            data=json.dumps({'name': 'Hack Nome'}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_patch_shared.status_code, 403)
+
+        res_del_b = self.client.delete(f'/api/persons/{person_shared.id}/')
+        self.assertEqual(res_del_b.status_code, 403)
+
+        self.client.force_login(self.agent_a)
+        res_del_a = self.client.delete(f'/api/persons/{person_shared.id}/')
+        self.assertEqual(res_del_a.status_code, 403)
+        self.assertTrue(PropertyLead.objects.filter(pk=lead_b.id).exists())
+
+        self.client.force_login(self.agent_b)
+        res_bad_lead = self.client.post(
+            '/api/leads/',
+            data=json.dumps({
+                'title': 'Invasao Client',
+                'client': person_only_a.id,
+                'pipeline': self.pipeline.id,
+                'stage': self.stage_open.id,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_bad_lead.status_code, 400)
+
+        res_transfer_lead = self.client.patch(
+            f'/api/leads/{lead_b.id}/',
+            data=json.dumps({'agent': self.agent_a.id}),
+            content_type='application/json',
+        )
+        self.assertIn(res_transfer_lead.status_code, (400, 403))
+        lead_b.refresh_from_db()
+        self.assertEqual(lead_b.agent_id, self.agent_b.id)
+
+        res_prop_a = self.client.get(f'/api/properties/{prop_a.id}/')
+        self.assertEqual(res_prop_a.status_code, 200)
+        prop_payload = res_prop_a.json()
+        self.assertIsNone(prop_payload['owner'])
+        self.assertIsNone(prop_payload['owner_name'])
+        self.assertIsNone(prop_payload['agreed_commission_rate'])
+
+        # 3. Ficha de contato (leitura compartilhada sem vazar lead alheio; edicao bloqueada)
+        res_detail = self.client.get(reverse('contact_detail', kwargs={'pk': person_shared.id}))
+        self.assertEqual(res_detail.status_code, 200)
+        self.assertEqual(list(res_detail.context['leads']), [lead_b])
+        self.assertContains(res_detail, f'#{lead_b.id}')
+        self.assertNotContains(res_detail, f'#{lead_a.id}')
+
+        res_edit_shared = self.client.get(reverse('contact_edit', kwargs={'pk': person_shared.id}))
+        self.assertEqual(res_edit_shared.status_code, 403)
+
+        res_detail_priv = self.client.get(reverse('contact_detail', kwargs={'pk': person_only_a.id}))
+        self.assertEqual(res_detail_priv.status_code, 404)
+
+        # 4. Seletor de proprietario na UI
+        res_prop_form = self.client.get(reverse('property_create'))
+        self.assertEqual(res_prop_form.status_code, 200)
+        self.assertNotContains(res_prop_form, person_unassigned.name)
+        self.assertNotContains(res_prop_form, person_only_a.name)
+        self.assertNotContains(res_prop_form, person_shared.name)
+
+        self.client.post(
+            reverse('property_edit', kwargs={'pk': prop_b.id}),
+            {
+                'code': prop_b.code,
+                'title': prop_b.title,
+                'property_type': prop_b.property_type,
+                'transaction_type': prop_b.transaction_type,
+                'sale_price': '700000.00',
+                'neighborhood': prop_b.neighborhood,
+                'owner': person_unassigned.id,
+            },
+        )
+        prop_b.refresh_from_db()
+        self.assertIsNone(prop_b.owner)
+
+        # 5. Exportacao de relatorios unificada
+        report_b = build_report_data(self.agent_b, {'dataset': 'contacts'})
+        exported_names = {row[1] for row in report_b['rows']}
+        self.assertIn(person_shared.name, exported_names)
+        self.assertNotIn(person_only_a.name, exported_names)
+        self.assertNotIn(person_unassigned.name, exported_names)
+
+        # 6. Telefones compartilhados/duplicados nao levantam MultipleObjectsReturned
+        dup1 = Person.objects.create(name='Duplicado 1', phone='(98) 99999-8888', assigned_agent=self.agent_a)
+        dup2 = Person.objects.create(name='Duplicado 2', phone='98999998888', assigned_agent=self.agent_a)
+        res_quick = self.client.post(
+            reverse('lead_quick_create'),
+            {
+                'title': 'Lead Novo Mesma Linha',
+                'client_name': 'Cliente B Mesma Linha',
+                'client_phone': '(98) 99999-8888',
+                'transaction_type': 'buy',
+                'property_type': 'apartment',
+                'budget': '400000',
+            },
+        )
+        self.assertEqual(res_quick.status_code, 302)
+        new_lead = PropertyLead.objects.filter(title='Lead Novo Mesma Linha').first()
+        self.assertIsNotNone(new_lead)
+        self.assertNotIn(new_lead.client_id, (dup1.id, dup2.id))
+        self.assertEqual(new_lead.client.assigned_agent_id, self.agent_b.id)
+
+        res_webhook = self.client.post(
+            reverse('webhook_lead_ingest'),
+            data=json.dumps({'name': 'Webhook Repetido', 'phone': '(98) 99999-8888'}),
+            content_type='application/json',
+            HTTP_X_API_KEY='fase1b-webhook-secret',
+            REMOTE_ADDR='198.51.100.77',
+        )
+        self.assertEqual(res_webhook.status_code, 201)
+
+    @override_settings(GOOGLE_CLIENT_ID='test-client-id', GOOGLE_CLIENT_SECRET='test-client-secret')
+    def test_fase1b_google_login_blocks_external_signup_and_lead_router_requires_approval(self):
+        from unittest.mock import MagicMock
+        from django.contrib.auth.models import Group
+        from core.services.lead_router import assign_lead_smart
+
+        def _make_google_urlopen(userinfo_payload):
+            tok_resp = MagicMock()
+            tok_resp.read.return_value = json.dumps({'access_token': 'tok-ok'}).encode('utf-8')
+            tok_resp.__enter__.return_value = tok_resp
+            tok_resp.__exit__.return_value = False
+
+            info_resp = MagicMock()
+            info_resp.read.return_value = json.dumps(userinfo_payload).encode('utf-8')
+            info_resp.__enter__.return_value = info_resp
+            info_resp.__exit__.return_value = False
+            return [tok_resp, info_resp]
+
+        # 1. Conta Google externa desconhecida é bloqueada e NÃO entra em Corretores
+        session = self.client.session
+        session['google_oauth_state'] = 'state-ext-1'
+        session.save()
+
+        with patch('core.views.urllib.request.urlopen', side_effect=_make_google_urlopen({
+            'sub': 'google-ext-999',
+            'email': 'invasor@gmail.com',
+            'email_verified': True,
+            'given_name': 'Invasor',
+        })):
+            res_ext = self.client.get(reverse('google_callback'), {'state': 'state-ext-1', 'code': 'abc'})
+
+        self.assertEqual(res_ext.status_code, 302)
+        self.assertFalse(User.objects.filter(email__iexact='invasor@gmail.com').exists())
+        corretores_grp = Group.objects.filter(name='Corretores').first()
+        if corretores_grp:
+            self.assertFalse(corretores_grp.user_set.filter(email='invasor@gmail.com').exists())
+        self.assertTrue(
+            SecurityAuditLog.objects.filter(action='unauthorized_access', target='invasor@gmail.com').exists()
+        )
+
+        # 2. Usuário pré-cadastrado aprovado vincula google_sub; conflito de sub é bloqueado
+        session = self.client.session
+        session['google_oauth_state'] = 'state-ok-1'
+        session.save()
+        with patch('core.views.urllib.request.urlopen', side_effect=_make_google_urlopen({
+            'sub': 'google-sub-agent-a',
+            'email': 'agenta@crm.local',
+            'email_verified': True,
+        })):
+            res_ok = self.client.get(reverse('google_callback'), {'state': 'state-ok-1', 'code': 'abc'})
+
+        self.assertEqual(res_ok.status_code, 302)
+        self.agent_a_profile.refresh_from_db()
+        self.assertEqual(self.agent_a_profile.google_sub, 'google-sub-agent-a')
+
+        self.client.logout()
+        session = self.client.session
+        session['google_oauth_state'] = 'state-conflict-1'
+        session.save()
+        with patch('core.views.urllib.request.urlopen', side_effect=_make_google_urlopen({
+            'sub': 'google-sub-atacante',
+            'email': 'agenta@crm.local',
+            'email_verified': True,
+        })):
+            res_conflict = self.client.get(reverse('google_callback'), {'state': 'state-conflict-1', 'code': 'abc'})
+        self.assertEqual(res_conflict.status_code, 302)
+        self.assertNotIn('_auth_user_id', self.client.session)
+
+        # 3. Roleta (lead_router) nunca distribui para usuários não aprovados ou sem perfil
+        UserProfile.objects.filter(user__in=[self.manager, self.agent_a, self.agent_b]).update(is_approved=False)
+        unapproved_user = User.objects.create_user(username='pendente', password='123', is_active=True)
+        UserProfile.objects.create(user=unapproved_user, role='agent', is_approved=False)
+        no_profile_user = User.objects.create_user(username='sem_perfil', password='123', is_active=True)
+        prop_unapproved = Property.objects.create(
+            code='PROPUN',
+            title='Imovel Captador Pendente',
+            neighborhood='Calhau',
+            captured_by=unapproved_user,
+        )
+
+        self.assertIsNone(assign_lead_smart(property_obj=prop_unapproved))
+
+        self.agent_b_profile.is_approved = True
+        self.agent_b_profile.save(update_fields=['is_approved'])
+        chosen = assign_lead_smart(property_obj=prop_unapproved)
+        self.assertEqual(chosen, self.agent_b)
+        self.assertNotIn(chosen, (unapproved_user, no_profile_user))
+
+    def test_fase1b_xss_blocked_in_whatsapp_templates_and_property_view_mode(self):
+        self.client.force_login(self.agent_a)
+        xss_payload = "`${alert('xss')}` </script><img src=x onerror=alert(1)>"
+        res_save = self.client.post(
+            reverse('whatsapp_template_save'),
+            {
+                'title': 'Tpl XSS Test',
+                'category': 'categoria_invalida_xss',
+                'content': xss_payload,
+                'is_active': 'true',
+            },
+        )
+        self.assertEqual(res_save.status_code, 302)
+        tpl = WhatsAppTemplate.objects.get(title='Tpl XSS Test')
+        self.assertEqual(tpl.category, 'welcome')
+
+        res_list = self.client.get(reverse('whatsapp_template_list'))
+        self.assertEqual(res_list.status_code, 200)
+        html_tpl = res_list.content.decode('utf-8')
+        self.assertNotIn(f'sendWhatsApp(`{xss_payload}`)', html_tpl)
+        self.assertIn(f'sendWhatsAppById({tpl.id})', html_tpl)
+        self.assertNotIn('</script><img src=x onerror=alert(1)>', html_tpl)
+
+        # Reflected XSS em view_mode bloqueado via whitelist + json_script
+        res_props = self.client.get(reverse('property_list'), {'view_mode': "'};alert(1);//"})
+        self.assertEqual(res_props.status_code, 200)
+        self.assertEqual(res_props.context['view_mode'], 'grid')
+        html_props = res_props.content.decode('utf-8')
+        self.assertNotIn("alert(1)", html_props)
+
+    def test_fase1b_ical_inactive_user_rotation_and_no_token_in_audit_log(self):
+        integration = CalendarIntegration.objects.create(user=self.agent_a)
+        initial_token = integration.ical_token
+
+        # Ativo consegue acessar feed
+        res_active = self.client.get(reverse('visit_ical_feed', kwargs={'token': initial_token}))
+        self.assertEqual(res_active.status_code, 200)
+
+        # Rotação manual via view
+        self.client.force_login(self.agent_a)
+        res_rotate = self.client.post(reverse('visit_ical_rotate_token'))
+        self.assertEqual(res_rotate.status_code, 302)
+        integration.refresh_from_db()
+        manual_token = integration.ical_token
+        self.assertNotEqual(manual_token, initial_token)
+        self.assertEqual(
+            self.client.get(reverse('visit_ical_feed', kwargs={'token': initial_token})).status_code,
+            404,
+        )
+
+        # Desativar usuário rotaciona token e bloqueia mesmo o novo token com 403
+        self.agent_a.is_active = False
+        self.agent_a.save()
+        integration.refresh_from_db()
+        deactivated_token = integration.ical_token
+        self.assertNotEqual(deactivated_token, manual_token)
+        self.assertEqual(
+            self.client.get(reverse('visit_ical_feed', kwargs={'token': manual_token})).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get(reverse('visit_ical_feed', kwargs={'token': deactivated_token})).status_code,
+            403,
+        )
+
+        # Reativar e mudar cargo também rotaciona token
+        self.agent_a.is_active = True
+        self.agent_a.save()
+        integration.refresh_from_db()
+        token_before_role = integration.ical_token
+        self.agent_a_profile.role = 'manager'
+        self.agent_a_profile.save()
+        integration.refresh_from_db()
+        self.assertNotEqual(integration.ical_token, token_before_role)
+
+        # Disparar rate limit no feed iCal e garantir que nenhum token vaze no SecurityAuditLog
+        cache.clear()
+        current_token = integration.ical_token
+        url_feed = reverse('visit_ical_feed', kwargs={'token': current_token})
+        for _ in range(30):
+            r = self.client.get(url_feed, REMOTE_ADDR='198.51.100.88')
+            self.assertEqual(r.status_code, 200)
+        r31 = self.client.get(url_feed, REMOTE_ADDR='198.51.100.88')
+        self.assertEqual(r31.status_code, 429)
+
+        all_tokens = {str(initial_token), str(manual_token), str(deactivated_token), str(current_token)}
+        for log in SecurityAuditLog.objects.all():
+            for tok in all_tokens:
+                self.assertNotIn(tok, log.target or '')
+                self.assertNotIn(tok, log.details or '')
+
+    def test_fase1b_ssrf_dns_rebinding_pins_ip_and_blocks_private_redirect(self):
+        import http.client
+        import socket
+        import ssl
+        from unittest.mock import MagicMock
+        from core.services.portal_importer import SSRFBlockedError, fetch_and_extract_property
+
+        html_ok = b'<html><head><title>Apartamento Pinning OK</title></head><body></body></html>'
+        mock_http_resp = MagicMock()
+        mock_http_resp.status = 200
+        mock_http_resp.code = 200
+        mock_http_resp.reason = 'OK'
+        mock_http_resp.headers = http.client.HTTPMessage()
+        mock_http_resp.headers['Content-Type'] = 'text/html; charset=utf-8'
+        mock_http_resp.info.return_value = mock_http_resp.headers
+        mock_http_resp.geturl.return_value = 'https://www.zapimoveis.com.br/imovel/teste-pinning/'
+        mock_http_resp.read.return_value = html_ok
+        mock_http_resp.close.return_value = None
+        mock_http_resp.__enter__.return_value = mock_http_resp
+        mock_http_resp.__exit__.return_value = False
+
+        fake_sock = MagicMock()
+        dns_calls = [
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 443))],
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 443))],
+        ]
+
+        with patch('core.services.portal_importer.socket.getaddrinfo', side_effect=dns_calls) as mock_dns, \
+             patch('core.services.portal_importer.socket.create_connection', return_value=fake_sock) as mock_conn, \
+             patch.object(ssl.SSLContext, 'wrap_socket', return_value=fake_sock) as mock_wrap, \
+             patch.object(http.client.HTTPSConnection, 'getresponse', return_value=mock_http_resp):
+            result = fetch_and_extract_property('https://www.zapimoveis.com.br/imovel/teste-pinning/')
+
+        self.assertEqual(result['data']['title'], 'Apartamento Pinning OK')
+        self.assertEqual(mock_dns.call_count, 1)
+        self.assertEqual(mock_conn.call_args[0][0], ('93.184.216.34', 443))
+        self.assertEqual(mock_wrap.call_args.kwargs.get('server_hostname'), 'www.zapimoveis.com.br')
+
+        # Redirecionamento 302 para host que resolve para IP de metadata deve bloquear
+        redirect_resp = MagicMock()
+        redirect_resp.status = 302
+        redirect_resp.code = 302
+        redirect_resp.reason = 'Found'
+        redirect_resp.headers = http.client.HTTPMessage()
+        redirect_resp.headers['Location'] = 'https://rebind.evil.example/latest/meta-data/'
+        redirect_resp.info.return_value = redirect_resp.headers
+        redirect_resp.geturl.return_value = 'https://www.zapimoveis.com.br/imovel/redirect-ssrf/'
+        redirect_resp.read.return_value = b''
+        redirect_resp.close.return_value = None
+        redirect_resp.__enter__.return_value = redirect_resp
+        redirect_resp.__exit__.return_value = False
+
+        redirect_dns = [
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 443))],
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('169.254.169.254', 443))],
+        ]
+
+        with patch('core.services.portal_importer.socket.getaddrinfo', side_effect=redirect_dns), \
+             patch('core.services.portal_importer.socket.create_connection', return_value=fake_sock), \
+             patch.object(ssl.SSLContext, 'wrap_socket', return_value=fake_sock), \
+             patch.object(http.client.HTTPSConnection, 'getresponse', return_value=redirect_resp):
+            with self.assertRaises(SSRFBlockedError):
+                fetch_and_extract_property('https://www.zapimoveis.com.br/imovel/redirect-ssrf/')
+

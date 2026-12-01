@@ -4,7 +4,8 @@
 {% block header_title %}Estoque de Imóveis &amp; Captações{% endblock %}
 
 {% block content %}
-<div class="space-y-6" x-data="{ viewMode: '{{ view_mode|default:'grid' }}' }">
+{{ property_list_config|json_script:"property-list-config" }}
+<div class="space-y-6" x-data="{ viewMode: ((JSON.parse(document.getElementById('property-list-config')?.textContent || '{}').viewMode === 'table') ? 'table' : 'grid') }">
 
     <!-- Barra Superior: Busca, Filtros e Alternância de Visualização -->
     <div class="bg-white rounded-xl p-5 border border-slate-200 shadow-xs">

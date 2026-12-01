@@ -1,5 +1,8 @@
 import re
 from django.contrib import admin, messages
+from django.contrib.auth.models import User
+from django.core.exceptions import PermissionDenied
+from django.db.models import Q
 from django.utils.html import format_html
 from .models import (
     UserProfile, Person, Company, ClientPreference,
@@ -9,13 +12,45 @@ from .models import (
     PropertyVisit, WhatsAppTemplate, CalendarIntegration,
     SecurityAuditLog,
 )
-from .security import anonymize_person_lgpd, is_user_manager
+from .security import (
+    anonymize_person_lgpd,
+    can_access_lead,
+    can_access_person,
+    can_access_task,
+    can_access_visit,
+    can_delete_person,
+    can_edit_person,
+    can_edit_property,
+    can_edit_whatsapp_template,
+    get_accessible_persons_qs,
+    get_permitted_owners_qs,
+    is_user_manager,
+)
+
+
+class ManagerOnlyAdminMixin:
+    """Restringe acesso no Django Admin exclusivamente a gestores/superusuários."""
+
+    def has_module_permission(self, request):
+        return is_user_manager(request.user)
+
+    def has_view_permission(self, request, obj=None):
+        return is_user_manager(request.user)
+
+    def has_add_permission(self, request):
+        return is_user_manager(request.user)
+
+    def has_change_permission(self, request, obj=None):
+        return is_user_manager(request.user)
+
+    def has_delete_permission(self, request, obj=None):
+        return is_user_manager(request.user)
 
 
 @admin.register(UserProfile)
-class UserProfileAdmin(admin.ModelAdmin):
-    list_display = ['user', 'role', 'creci', 'phone', 'created_at']
-    list_filter = ['role']
+class UserProfileAdmin(ManagerOnlyAdminMixin, admin.ModelAdmin):
+    list_display = ['user', 'role', 'is_approved', 'google_sub', 'creci', 'phone', 'created_at']
+    list_filter = ['role', 'is_approved']
     search_fields = ['user__username', 'user__first_name', 'user__last_name', 'creci', 'phone']
 
 
@@ -49,9 +84,66 @@ class PersonAdmin(admin.ModelAdmin):
         return obj.masked_document or '—'
     masked_doc_col.short_description = 'CPF / CNPJ'
 
+    def get_queryset(self, request):
+        if is_user_manager(request.user):
+            return super().get_queryset(request)
+        return get_accessible_persons_qs(request.user)
+
+    def has_view_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return can_access_person(request.user, obj)
+
+    def has_change_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return can_edit_person(request.user, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        if obj is None:
+            return is_user_manager(request.user)
+        return can_delete_person(request.user, obj)
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        if not is_user_manager(request.user):
+            actions.pop('delete_selected', None)
+            actions.pop('admin_anonymize_persons', None)
+            actions.pop('admin_anonymize_selected_persons', None)
+        return actions
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if not is_user_manager(request.user) and db_field.name == 'assigned_agent':
+            kwargs['queryset'] = User.objects.filter(pk=request.user.pk)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def save_model(self, request, obj, form, change):
+        if not is_user_manager(request.user):
+            if not change:
+                obj.assigned_agent = request.user
+            else:
+                original_agent_id = (
+                    Person.objects.filter(pk=obj.pk)
+                    .values_list('assigned_agent_id', flat=True)
+                    .first()
+                )
+                obj.assigned_agent_id = original_agent_id
+        super().save_model(request, obj, form, change)
+
+    def delete_model(self, request, obj):
+        if not can_delete_person(request.user, obj):
+            raise PermissionDenied('Você não tem permissão para excluir este contato.')
+        super().delete_model(request, obj)
+
+    def delete_queryset(self, request, queryset):
+        for obj in queryset:
+            if not can_delete_person(request.user, obj):
+                raise PermissionDenied('Você não tem permissão para excluir um ou mais contatos selecionados.')
+        super().delete_queryset(request, queryset)
+
 
 @admin.register(Company)
-class CompanyAdmin(admin.ModelAdmin):
+class CompanyAdmin(ManagerOnlyAdminMixin, admin.ModelAdmin):
     list_display = ['trade_name', 'name', 'masked_cnpj_col', 'contact_name', 'phone', 'email']
     search_fields = ['name', 'trade_name', 'contact_name']
 
@@ -96,6 +188,46 @@ class PropertyAdmin(admin.ModelAdmin):
         }),
     )
 
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        if is_user_manager(request.user):
+            return qs
+        return qs.filter(captured_by=request.user)
+
+    def has_view_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return can_edit_property(request.user, obj)
+
+    def has_change_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return can_edit_property(request.user, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return can_edit_property(request.user, obj)
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        if not is_user_manager(request.user):
+            actions.pop('delete_selected', None)
+        return actions
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if not is_user_manager(request.user):
+            if db_field.name == 'owner':
+                kwargs['queryset'] = get_permitted_owners_qs(request.user)
+            elif db_field.name == 'captured_by':
+                kwargs['queryset'] = User.objects.filter(pk=request.user.pk)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def save_model(self, request, obj, form, change):
+        if not is_user_manager(request.user):
+            obj.captured_by = request.user
+        super().save_model(request, obj, form, change)
+
 
 class StageInline(admin.TabularInline):
     model = Stage
@@ -104,13 +236,13 @@ class StageInline(admin.TabularInline):
 
 
 @admin.register(Pipeline)
-class PipelineAdmin(admin.ModelAdmin):
+class PipelineAdmin(ManagerOnlyAdminMixin, admin.ModelAdmin):
     list_display = ['name', 'is_default', 'is_active']
     inlines = [StageInline]
 
 
 @admin.register(Stage)
-class StageAdmin(admin.ModelAdmin):
+class StageAdmin(ManagerOnlyAdminMixin, admin.ModelAdmin):
     list_display = ['name', 'pipeline', 'order', 'stage_type', 'color_badge']
     list_filter = ['pipeline', 'stage_type']
     list_editable = ['order']
@@ -153,12 +285,90 @@ class PropertyLeadAdmin(admin.ModelAdmin):
     inlines = [InteractionLogInline]
     actions = [admin_anonymize_lead_clients]
 
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        if is_user_manager(request.user):
+            return qs
+        return qs.filter(agent=request.user)
+
+    def has_view_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return can_access_lead(request.user, obj)
+
+    def has_change_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return can_access_lead(request.user, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return can_access_lead(request.user, obj)
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        if not is_user_manager(request.user):
+            actions.pop('delete_selected', None)
+            actions.pop('admin_anonymize_lead_clients', None)
+        return actions
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if not is_user_manager(request.user):
+            if db_field.name == 'client':
+                kwargs['queryset'] = get_accessible_persons_qs(request.user)
+            elif db_field.name == 'agent':
+                kwargs['queryset'] = User.objects.filter(pk=request.user.pk)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def save_model(self, request, obj, form, change):
+        if not is_user_manager(request.user):
+            if obj.client_id and not can_access_person(request.user, obj.client):
+                raise PermissionDenied('Você não tem permissão para vincular este contato.')
+            obj.agent = request.user
+        super().save_model(request, obj, form, change)
+
 
 @admin.register(Activity)
 class ActivityAdmin(admin.ModelAdmin):
     list_display = ['title', 'activity_type', 'priority', 'assigned_to', 'lead', 'due_date', 'is_completed']
     list_filter = ['activity_type', 'priority', 'is_completed', 'assigned_to', 'due_date']
     search_fields = ['title', 'description', 'lead__title', 'lead__client__name']
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        if is_user_manager(request.user):
+            return qs
+        return qs.filter(Q(assigned_to=request.user) | Q(lead__agent=request.user)).distinct()
+
+    def has_view_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return can_access_task(request.user, obj)
+
+    def has_change_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return can_access_task(request.user, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return can_access_task(request.user, obj)
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        if not is_user_manager(request.user):
+            actions.pop('delete_selected', None)
+        return actions
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if not is_user_manager(request.user):
+            if db_field.name == 'lead':
+                kwargs['queryset'] = PropertyLead.objects.filter(agent=request.user)
+            elif db_field.name == 'assigned_to':
+                kwargs['queryset'] = User.objects.filter(pk=request.user.pk)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
 
 @admin.register(PropertyVisit)
@@ -175,12 +385,90 @@ class PropertyVisitAdmin(admin.ModelAdmin):
         return format_html('<span style="color: #10b981; font-weight: bold;">✓ OK</span>')
     key_overdue_badge.short_description = 'Status Chave'
 
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        if is_user_manager(request.user):
+            return qs
+        return qs.filter(Q(agent=request.user) | Q(lead__agent=request.user)).distinct()
+
+    def has_view_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return can_access_visit(request.user, obj)
+
+    def has_change_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return can_access_visit(request.user, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return can_access_visit(request.user, obj)
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        if not is_user_manager(request.user):
+            actions.pop('delete_selected', None)
+        return actions
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if not is_user_manager(request.user):
+            if db_field.name == 'lead':
+                kwargs['queryset'] = PropertyLead.objects.filter(agent=request.user)
+            elif db_field.name == 'agent':
+                kwargs['queryset'] = User.objects.filter(pk=request.user.pk)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
 
 @admin.register(WhatsAppTemplate)
 class WhatsAppTemplateAdmin(admin.ModelAdmin):
     list_display = ['title', 'category', 'created_by', 'is_active', 'created_at']
     list_filter = ['category', 'is_active']
     search_fields = ['title', 'content']
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        if is_user_manager(request.user):
+            return qs
+        return qs.filter(created_by=request.user)
+
+    def has_view_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return can_edit_whatsapp_template(request.user, obj)
+
+    def has_change_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return can_edit_whatsapp_template(request.user, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return can_edit_whatsapp_template(request.user, obj)
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        if not is_user_manager(request.user):
+            actions.pop('delete_selected', None)
+        return actions
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if not is_user_manager(request.user) and db_field.name == 'created_by':
+            kwargs['queryset'] = User.objects.filter(pk=request.user.pk)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+
+@admin.action(description='Rotacionar token secreto iCal (revogar link anterior)')
+def admin_rotate_ical_tokens(modeladmin, request, queryset):
+    items = list(queryset)
+    for obj in items:
+        if not (is_user_manager(request.user) or obj.user_id == request.user.id):
+            raise PermissionDenied('Você não tem permissão para rotacionar o token iCal de outro usuário.')
+    for obj in items:
+        obj.rotate_ical_token()
+    messages.success(request, f'{len(items)} token(s) iCal rotacionado(s) com sucesso.')
 
 
 @admin.register(CalendarIntegration)
@@ -189,10 +477,38 @@ class CalendarIntegrationAdmin(admin.ModelAdmin):
     list_filter = ['google_connected']
     exclude = ['google_access_token', 'google_refresh_token']
     readonly_fields = ['ical_token', 'created_at', 'updated_at']
+    actions = [admin_rotate_ical_tokens]
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        if is_user_manager(request.user):
+            return qs
+        return qs.filter(user=request.user)
+
+    def has_view_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return is_user_manager(request.user) or obj.user_id == request.user.id
+
+    def has_change_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return is_user_manager(request.user) or obj.user_id == request.user.id
+
+    def has_delete_permission(self, request, obj=None):
+        if obj is None:
+            return True
+        return is_user_manager(request.user) or obj.user_id == request.user.id
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        if not is_user_manager(request.user):
+            actions.pop('delete_selected', None)
+        return actions
 
 
 @admin.register(SecurityAuditLog)
-class SecurityAuditLogAdmin(admin.ModelAdmin):
+class SecurityAuditLogAdmin(ManagerOnlyAdminMixin, admin.ModelAdmin):
     list_display = ['created_at', 'action', 'user', 'target', 'ip_address']
     list_filter = ['action', 'created_at']
     search_fields = ['target', 'details', 'user__username', 'ip_address']

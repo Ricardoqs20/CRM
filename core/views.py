@@ -5,6 +5,7 @@ import re
 import secrets
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
 from xml.sax.saxutils import escape as xml_escape
@@ -29,7 +30,7 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError as DRFValidationError
 from rest_framework.response import Response
 
 from .models import (
@@ -53,8 +54,13 @@ from .security import (
     can_access_person,
     can_access_task,
     can_access_visit,
+    can_delete_person,
+    can_edit_person,
     can_edit_property,
     can_edit_whatsapp_template,
+    find_person_by_phone,
+    get_accessible_persons_qs,
+    get_permitted_owners_qs,
     get_safe_redirect_url,
     is_user_manager,
     log_security_event,
@@ -74,7 +80,7 @@ from .services.match_engine import (
     get_matching_leads_for_property,
     get_matching_properties_for_lead,
 )
-from .utils import format_brl, parse_brl_decimal, parse_split_datetime
+from .utils import format_brl, normalize_phone, parse_brl_decimal, parse_split_datetime
 
 
 # ==========================================
@@ -87,9 +93,7 @@ class PersonViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        if is_user_manager(self.request.user):
-            return Person.objects.all()
-        return Person.objects.filter(assigned_agent=self.request.user)
+        return get_accessible_persons_qs(self.request.user)
 
     def perform_create(self, serializer):
         extra = {}
@@ -99,6 +103,29 @@ class PersonViewSet(viewsets.ModelViewSet):
             extra['lgpd_consent_at'] = timezone.now()
             extra['lgpd_origin'] = serializer.validated_data.get('lgpd_origin') or 'api_drf'
         serializer.save(**extra)
+
+    def perform_update(self, serializer):
+        if not can_edit_person(self.request.user, serializer.instance):
+            raise PermissionDenied('Você só pode editar contatos sob sua titularidade.')
+        extra = {}
+        if not is_user_manager(self.request.user):
+            extra['assigned_agent'] = serializer.instance.assigned_agent
+        serializer.save(**extra)
+
+    def perform_destroy(self, instance):
+        if not can_delete_person(self.request.user, instance):
+            has_other_agent_deals = (
+                PropertyLead.objects.filter(client=instance).exclude(agent=self.request.user).exists()
+                or Property.objects.filter(owner=instance).exclude(captured_by=self.request.user).exists()
+            )
+            if (not is_user_manager(self.request.user) and instance.assigned_agent_id != self.request.user.id) or has_other_agent_deals:
+                raise PermissionDenied(
+                    'Não é possível excluir este contato pois há negócios ou imóveis vinculados a outros corretores.'
+                )
+            raise DRFValidationError({
+                'detail': 'Não é possível excluir um contato com leads vinculados. Utilize a anonimização LGPD ou remova os leads primeiro.'
+            })
+        instance.delete()
 
 
 class StageViewSet(viewsets.ModelViewSet):
@@ -124,6 +151,18 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         if not is_user_manager(self.request.user):
+            client = serializer.validated_data.get('client')
+            if client is not None and not can_access_person(self.request.user, client):
+                raise PermissionDenied('Você não tem permissão para vincular este contato.')
+            serializer.save(agent=self.request.user)
+        else:
+            serializer.save()
+
+    def perform_update(self, serializer):
+        if not is_user_manager(self.request.user):
+            client = serializer.validated_data.get('client')
+            if client is not None and not can_access_person(self.request.user, client):
+                raise PermissionDenied('Você não tem permissão para vincular este contato.')
             serializer.save(agent=self.request.user)
         else:
             serializer.save()
@@ -201,7 +240,10 @@ class PropertyViewSet(viewsets.ModelViewSet):
     def perform_update(self, serializer):
         if not can_edit_property(self.request.user, serializer.instance):
             raise PermissionDenied('Você só pode editar imóveis captados por sua carteira.')
-        serializer.save()
+        if not is_user_manager(self.request.user):
+            serializer.save(captured_by=serializer.instance.captured_by)
+        else:
+            serializer.save()
 
     def perform_destroy(self, instance):
         if not can_edit_property(self.request.user, instance):
@@ -566,17 +608,18 @@ def lead_quick_create_view(request):
         budget = parse_brl_decimal(request.POST.get('budget'))
         origin = _resolve_origin_choice(request.POST.get('origin'), default='manual')
 
-        client, _ = Person.objects.get_or_create(
-            phone=client_phone,
-            defaults={
-                'name': client_name,
-                'client_type': 'buyer' if transaction_type == 'buy' else 'renter',
-                'assigned_agent': request.user,
-                'lgpd_consent': True,
-                'lgpd_consent_at': timezone.now(),
-                'lgpd_origin': origin,
-            }
-        )
+        normalized_phone = normalize_phone(client_phone)
+        client = find_person_by_phone(client_phone, queryset=get_accessible_persons_qs(request.user))
+        if client is None:
+            client = Person.objects.create(
+                phone=normalized_phone or f"sem-fone-{uuid.uuid4().hex[:8]}",
+                name=client_name,
+                client_type='buyer' if transaction_type == 'buy' else 'renter',
+                assigned_agent=request.user,
+                lgpd_consent=True,
+                lgpd_consent_at=timezone.now(),
+                lgpd_origin=origin,
+            )
 
         pipeline = Pipeline.objects.filter(is_default=True).first() or Pipeline.objects.first()
         first_stage = Stage.objects.filter(pipeline=pipeline).order_by('order').first()
@@ -672,7 +715,8 @@ def property_list_view(request):
     if my_captures == 'true' and request.user.is_authenticated:
         queryset = queryset.filter(captured_by=request.user)
 
-    view_mode = request.GET.get('view_mode', 'grid')
+    raw_view_mode = (request.GET.get('view_mode') or 'grid').strip().lower()
+    view_mode = raw_view_mode if raw_view_mode in ('grid', 'table') else 'grid'
 
     paginator = Paginator(queryset.order_by('-id'), 12)
     page_obj = paginator.get_page(request.GET.get('page', 1))
@@ -684,6 +728,7 @@ def property_list_view(request):
         'page_obj': page_obj,
         'neighborhoods': neighborhoods,
         'view_mode': view_mode,
+        'property_list_config': {'viewMode': view_mode},
         'q': q,
         'current_neighborhood': neighborhood,
         'current_type': property_type,
@@ -714,15 +759,8 @@ def property_detail_view(request, pk):
     })
 
 
-def _get_permitted_owners_qs(user):
-    if is_user_manager(user):
-        qs = Person.objects.all()
-    else:
-        qs = Person.objects.filter(Q(assigned_agent=user) | Q(assigned_agent__isnull=True))
-    return qs.order_by(
-        Case(When(client_type='owner', then=0), default=1),
-        'name',
-    )
+def _get_permitted_owners_qs(user, current_owner_id=None):
+    return get_permitted_owners_qs(user, current_owner_id=current_owner_id)
 
 
 @login_required(login_url='crm_login')
@@ -880,7 +918,7 @@ def property_edit_view(request, pk):
         )
         return HttpResponseForbidden('Você não tem permissão para editar este imóvel.')
 
-    owners_qs = _get_permitted_owners_qs(request.user)
+    owners_qs = _get_permitted_owners_qs(request.user, current_owner_id=prop.owner_id)
 
     if request.method == 'POST':
         prop.code = request.POST.get('code')
@@ -973,17 +1011,18 @@ def property_quick_create_view(request):
 
         owner = None
         if owner_name or owner_phone:
-            owner, _ = Person.objects.get_or_create(
-                phone=owner_phone or f"sem-fone-{random.randint(1000, 9999)}",
-                defaults={
-                    'name': owner_name or 'Proprietário a Identificar',
-                    'client_type': 'owner',
-                    'assigned_agent': request.user,
-                    'lgpd_consent': True,
-                    'lgpd_consent_at': timezone.now(),
-                    'lgpd_origin': 'captacao_rapida',
-                }
-            )
+            normalized_owner_phone = normalize_phone(owner_phone)
+            owner = find_person_by_phone(owner_phone, queryset=get_permitted_owners_qs(request.user))
+            if owner is None:
+                owner = Person.objects.create(
+                    phone=normalized_owner_phone or f"sem-fone-{uuid.uuid4().hex[:8]}",
+                    name=owner_name or 'Proprietário a Identificar',
+                    client_type='owner',
+                    assigned_agent=request.user,
+                    lgpd_consent=True,
+                    lgpd_consent_at=timezone.now(),
+                    lgpd_origin='captacao_rapida',
+                )
 
         prefix = 'AP' if property_type == 'apartment' else ('CS' if property_type == 'house' else 'IM')
         auto_code = f"{prefix}{random.randint(1000, 9999)}"
@@ -1047,16 +1086,14 @@ def visit_schedule_view(request):
     for d in week_days:
         birthday_q |= Q(birth_date__month=d.month, birth_date__day=d.day)
 
-    birthdays_qs = Person.objects.filter(birth_date__isnull=False).exclude(
+    birthdays_qs = get_accessible_persons_qs(request.user).filter(birth_date__isnull=False).exclude(
         lgpd_origin='anonimizado_lgpd'
     ).filter(birthday_q)
-    if not user_is_mgr:
+    if user_is_mgr and selected_agent:
         birthdays_qs = birthdays_qs.filter(
-            Q(assigned_agent=request.user) | Q(leads__agent=request.user)
-        ).distinct()
-    elif selected_agent:
-        birthdays_qs = birthdays_qs.filter(
-            Q(assigned_agent_id=selected_agent) | Q(leads__agent_id=selected_agent)
+            Q(assigned_agent_id=selected_agent)
+            | Q(leads__agent_id=selected_agent)
+            | Q(owned_properties__captured_by_id=selected_agent)
         ).distinct()
 
     birthdays_by_md = {}
@@ -1471,7 +1508,7 @@ def dashboard_view(request):
     else:
         leads_filtered_qs = leads_base_qs
 
-    now = timezone.now()
+    now = timezone.localtime()
     start_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     won_month_q = Q(status='won') & (
         Q(closed_at__gte=start_of_month) | Q(closed_at__isnull=True, updated_at__gte=start_of_month)
@@ -1788,28 +1825,36 @@ def lead_webhook_ingest_view(request):
     if not phone and not email:
         return JsonResponse({'error': 'É necessário informar ao menos um telefone ou e-mail de contato.'}, status=400)
 
-    client_phone = phone or f"sem-fone-{random.randint(10000, 99999)}"
-    client, _ = Person.objects.get_or_create(
-        phone=client_phone,
-        defaults={
-            'name': name,
-            'email': email,
-            'client_type': 'buyer' if transaction_type == 'buy' else 'renter',
-            'lgpd_consent': bool(data.get('lgpd_consent', True)),
-            'lgpd_consent_at': timezone.now(),
-            'lgpd_origin': f'webhook:{origin}',
-        }
-    )
-
-    if email and not client.email:
-        client.email = email
-        client.save()
-
     matched_property = None
     if property_code:
         matched_property = Property.objects.filter(code__iexact=property_code).first()
 
     assigned_agent = assign_lead_smart(property_obj=matched_property)
+
+    normalized_phone = normalize_phone(phone)
+    client = None
+    if normalized_phone:
+        if assigned_agent:
+            client = find_person_by_phone(phone, queryset=get_accessible_persons_qs(assigned_agent))
+        if client is None:
+            client = find_person_by_phone(phone)
+
+    if client is None:
+        client = Person.objects.create(
+            phone=normalized_phone or f"sem-fone-{uuid.uuid4().hex[:8]}",
+            name=name,
+            email=email or None,
+            client_type='buyer' if transaction_type == 'buy' else 'renter',
+            assigned_agent=assigned_agent,
+            lgpd_consent=bool(data.get('lgpd_consent', True)),
+            lgpd_consent_at=timezone.now(),
+            lgpd_origin=f'webhook:{origin}',
+        )
+
+    if email and not client.email:
+        client.email = email
+        client.save(update_fields=['email', 'updated_at'])
+
     if assigned_agent and not client.assigned_agent_id:
         client.assigned_agent = assigned_agent
         client.save(update_fields=['assigned_agent', 'updated_at'])
@@ -1964,15 +2009,28 @@ def whatsapp_template_list_view(request):
     if not user_is_mgr:
         templates_qs = templates_qs.filter(Q(created_by__isnull=True) | Q(created_by=request.user))
 
-    contacts_qs = Person.objects.exclude(phone='')
-    if not user_is_mgr:
-        contacts_qs = contacts_qs.filter(assigned_agent=request.user)
+    contacts_qs = get_accessible_persons_qs(request.user).exclude(phone='')
+    templates_list = list(templates_qs.order_by('category', 'title'))
+    whatsapp_page_config = {
+        'agentName': request.user.get_full_name() or request.user.username,
+        'templates': [
+            {
+                'id': tpl.id,
+                'title': tpl.title,
+                'category': tpl.category,
+                'content': tpl.content,
+                'is_active': tpl.is_active,
+            }
+            for tpl in templates_list
+        ],
+    }
 
     return render(request, 'templates_whatsapp/list.html', {
-        'templates': templates_qs.order_by('category', 'title'),
+        'templates': templates_list,
         'categories': WhatsAppTemplate.CATEGORY_CHOICES,
         'contacts': contacts_qs.order_by('name'),
         'properties': Property.objects.all().order_by('-created_at'),
+        'whatsapp_page_config': whatsapp_page_config,
     })
 
 
@@ -1981,10 +2039,16 @@ def whatsapp_template_save_view(request):
     """Criação ou Edição de Modelo de Mensagem do WhatsApp"""
     if request.method == 'POST':
         template_id = request.POST.get('template_id')
-        title = request.POST.get('title')
-        category = request.POST.get('category', 'welcome')
+        title = (request.POST.get('title') or '').strip()
+        raw_category = (request.POST.get('category') or 'welcome').strip()
+        valid_categories = dict(WhatsAppTemplate.CATEGORY_CHOICES)
+        category = raw_category if raw_category in valid_categories else 'welcome'
         content = request.POST.get('content', '')
         is_active = 'is_active' in request.POST or request.POST.get('is_active') == 'true'
+
+        if not title:
+            messages.error(request, 'O título do modelo é obrigatório.')
+            return redirect('whatsapp_template_list')
 
         if template_id:
             tpl = get_object_or_404(WhatsAppTemplate, pk=template_id)
@@ -2073,10 +2137,7 @@ def lead_template_message_view(request, lead_id, template_id):
 def contact_list_view(request):
     """Listagem de contatos / clientes com busca e filtros — vinculados à conta"""
     user_is_mgr = is_user_manager(request.user)
-    base_qs = Person.objects.select_related('assigned_agent').all()
-
-    if not user_is_mgr:
-        base_qs = base_qs.filter(assigned_agent=request.user)
+    base_qs = get_accessible_persons_qs(request.user).select_related('assigned_agent')
 
     client_type = request.GET.get('type', '')
     if client_type:
@@ -2200,6 +2261,15 @@ def contact_edit_view(request, pk):
         )
         raise Http404("Contato não encontrado na sua carteira.")
 
+    if not can_edit_person(request.user, person):
+        log_security_event(
+            action='unauthorized_access',
+            target=f'Person #{pk}',
+            details='Tentativa bloqueada de edição de contato compartilhado sob titularidade de outro corretor.',
+            request=request,
+        )
+        return HttpResponseForbidden('Você não tem permissão para editar contato sob titularidade de outro corretor.')
+
     if request.method == 'POST':
         name = request.POST.get('name', '').strip()
         phone = request.POST.get('phone', '').strip()
@@ -2274,14 +2344,21 @@ def contact_detail_view(request, pk):
         )
         raise Http404("Contato não encontrado na sua carteira.")
 
+    user_is_mgr = is_user_manager(request.user)
+    leads_qs = person.leads.select_related('stage', 'pipeline')
+    owned_qs = person.owned_properties.all()
+    if not user_is_mgr:
+        leads_qs = leads_qs.filter(agent=request.user)
+        owned_qs = owned_qs.filter(Q(captured_by=request.user) | Q(share_owner_contact=True))
+
     prefs = getattr(person, 'preferences', None)
     return render(request, 'contacts/detail.html', {
         'contact': person,
         'person': person,
         'prefs': prefs,
-        'leads': person.leads.select_related('stage', 'pipeline').all()[:20],
-        'owned': person.owned_properties.all()[:20],
-        'is_manager': is_user_manager(request.user),
+        'leads': leads_qs[:20],
+        'owned': owned_qs[:20],
+        'is_manager': user_is_mgr,
         'contact_origin_label': _get_origin_label(person.lgpd_origin),
     })
 
@@ -2493,7 +2570,7 @@ def google_login_callback(request):
         return redirect('crm_login')
 
     state = request.GET.get('state', '')
-    expected_state = request.session.get('google_oauth_state') or ''
+    expected_state = request.session.pop('google_oauth_state', None) or ''
     if not state or not expected_state or not hmac.compare_digest(state, expected_state):
         messages.error(request, 'Estado OAuth inválido. Tente novamente.')
         return redirect('crm_login')
@@ -2525,7 +2602,7 @@ def google_login_callback(request):
             raise ValueError('Sem access_token')
 
         req2 = urllib.request.Request(
-            'https://www.googleapis.com/oauth2/v2/userinfo',
+            'https://openidconnect.googleapis.com/v1/userinfo',
             headers={'Authorization': f'Bearer {access_token}'},
         )
         with urllib.request.urlopen(req2, timeout=15) as resp2:
@@ -2534,51 +2611,107 @@ def google_login_callback(request):
         messages.error(request, f'Falha ao autenticar com Google: {e}')
         return redirect('crm_login')
 
+    sub = str(info.get('sub') or info.get('id') or '').strip()
     email = (info.get('email') or '').lower().strip()
+    if not sub:
+        log_security_event(
+            action='login_failed',
+            target=email or 'google_oauth',
+            details='Provedor Google OIDC não retornou identificador estável (sub).',
+            request=request,
+        )
+        messages.error(request, 'Google não retornou identificador de conta válido.')
+        return redirect('crm_login')
+
     if not email:
         messages.error(request, 'Google não retornou e-mail.')
+        return redirect('crm_login')
+
+    if info.get('email_verified') is False:
+        log_security_event(
+            action='unauthorized_access',
+            target=email,
+            details='Tentativa bloqueada de login Google com e-mail não verificado.',
+            request=request,
+        )
+        messages.error(request, 'Seu e-mail do Google não está verificado.')
         return redirect('crm_login')
 
     given = info.get('given_name') or ''
     family = info.get('family_name') or ''
 
-    user = User.objects.filter(email__iexact=email).first()
-    if user is None:
-        base_username = email.split('@')[0][:30]
-        username = base_username
-        i = 1
-        while User.objects.filter(username=username).exists():
-            username = f'{base_username}{i}'
-            i += 1
-        user = User.objects.create_user(
-            username=username,
-            email=email,
-            first_name=given,
-            last_name=family,
-        )
-        user.set_unusable_password()
-        user.save()
-        from django.contrib.auth.models import Group
-        group, _ = Group.objects.get_or_create(name='Corretores')
-        user.groups.add(group)
+    profile_match = UserProfile.objects.select_related('user').filter(google_sub=sub).first()
+    if profile_match is not None:
+        user = profile_match.user
+        profile = profile_match
     else:
-        if given and not user.first_name:
-            user.first_name = given
-            user.last_name = family or user.last_name
-            user.save(update_fields=['first_name', 'last_name'])
+        email_matches = list(User.objects.filter(email__iexact=email)[:2])
+        if len(email_matches) > 1:
+            log_security_event(
+                action='login_failed',
+                target=email,
+                details='Login Google bloqueado devido a múltiplos usuários com o mesmo e-mail.',
+                request=request,
+            )
+            messages.error(request, 'Conflito de contas para este e-mail. Contate um gestor.')
+            return redirect('crm_login')
 
-    UserProfile.objects.get_or_create(user=user, defaults={'role': 'agent'})
+        if len(email_matches) == 0:
+            log_security_event(
+                action='unauthorized_access',
+                target=email,
+                details='Tentativa bloqueada de autocadastro via Google OAuth (conta externa não autorizada).',
+                request=request,
+            )
+            messages.error(
+                request,
+                'Acesso não autorizado: sua conta Google não está pré-cadastrada. Solicite liberação a um gestor.',
+            )
+            return redirect('crm_login')
+
+        user = email_matches[0]
+        profile, _ = UserProfile.objects.get_or_create(user=user, defaults={'role': 'agent', 'is_approved': False})
+        if profile.google_sub and profile.google_sub != sub:
+            log_security_event(
+                action='unauthorized_access',
+                target=user.username,
+                details='Conflito de identificador OIDC (sub) no login Google.',
+                user=user,
+                request=request,
+            )
+            messages.error(request, 'Identificador Google não confere com a conta vinculada.')
+            return redirect('crm_login')
+
+    if not user.is_active or not profile.is_approved:
+        log_security_event(
+            action='login_failed',
+            target=user.username,
+            details='Tentativa bloqueada de login Google para conta inativa ou pendente de aprovação.',
+            user=user,
+            request=request,
+        )
+        messages.error(request, 'Sua conta está inativa ou aguardando aprovação de um gestor.')
+        return redirect('crm_login')
+
+    if not profile.google_sub:
+        profile.google_sub = sub
+        profile.save(update_fields=['google_sub'])
+
+    if given and not user.first_name:
+        user.first_name = given
+        user.last_name = family or user.last_name
+        user.save(update_fields=['first_name', 'last_name'])
+
     login(request, user, backend='django.contrib.auth.backends.ModelBackend')
     log_security_event(
         action='login_success',
         target=user.username,
-        details='Login realizado via Google OAuth2.',
+        details='Login realizado via Google OIDC.',
         user=user,
         request=request,
     )
 
     next_url = get_safe_redirect_url(request, request.session.pop('google_oauth_next', '/'), '/')
-    request.session.pop('google_oauth_state', None)
     messages.success(request, f'Bem-vindo, {user.get_full_name() or user.email}!')
     return redirect(next_url)
 
@@ -2682,6 +2815,15 @@ def visit_ical_feed_view(request, token):
     """
     integration = get_object_or_404(CalendarIntegration.objects.select_related('user'), ical_token=token)
     user = integration.user
+    if not user.is_active:
+        log_security_event(
+            action='unauthorized_access',
+            target=f'visit_ical_feed ({user.username})',
+            details='Acesso bloqueado ao feed iCal de usuário inativo.',
+            user=user,
+            request=request,
+        )
+        return HttpResponseForbidden('Feed iCal indisponível para usuário inativo.')
 
     log_security_event(
         action='data_export',
@@ -2754,3 +2896,22 @@ def visit_ical_feed_view(request, token):
     response = HttpResponse(ics_content, content_type='text/calendar; charset=utf-8')
     response['Content-Disposition'] = f'inline; filename="visitas-{user.username}.ics"'
     return response
+
+
+@login_required(login_url='crm_login')
+def visit_ical_rotate_token_view(request):
+    """Revoga o link iCal atual e gera um novo token secreto UUID4 para o usuário."""
+    if request.method != 'POST':
+        return HttpResponseNotAllowed(['POST'])
+
+    integration, _ = CalendarIntegration.objects.get_or_create(user=request.user)
+    integration.rotate_ical_token()
+    log_security_event(
+        action='permission_changed',
+        target=f'CalendarIntegration ({request.user.username})',
+        details='Token secreto do feed iCal rotacionado manualmente.',
+        user=request.user,
+        request=request,
+    )
+    messages.success(request, 'Novo link iCal gerado! A assinatura anterior foi revogada.')
+    return redirect('visit_schedule')

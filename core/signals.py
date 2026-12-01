@@ -4,7 +4,7 @@ from django.contrib.auth.signals import user_login_failed
 from django.db.models.signals import m2m_changed, post_delete, post_save, pre_save
 from django.dispatch import receiver
 from core.calendar_sync import delete_visit_from_google, sync_visit_to_google
-from core.models import PropertyVisit, UserProfile
+from core.models import CalendarIntegration, PropertyVisit, UserProfile
 from core.security import log_security_event
 
 logger = logging.getLogger(__name__)
@@ -56,32 +56,89 @@ def audit_user_login_failed_handler(sender, credentials, request=None, **kwargs)
     )
 
 
-@receiver(pre_save, sender=UserProfile)
-def audit_user_profile_role_change(sender, instance, **kwargs):
-    """Detecta e audita alterações de papel/permissão no perfil do usuário (ex: agent -> manager)."""
-    if kwargs.get('raw', False) or not instance.pk:
+def _rotate_user_ical_token(user):
+    """Rotaciona o token secreto iCal do usuário quando há revogação ou mudança de privilégios."""
+    if not user or not getattr(user, 'pk', None):
         return
     try:
-        old = UserProfile.objects.filter(pk=instance.pk).values('role').first()
-        if old and old['role'] != instance.role:
+        integration = CalendarIntegration.objects.filter(user=user).first()
+        if integration is not None:
+            integration.rotate_ical_token()
+    except Exception as exc:
+        logger.warning('Falha ao rotacionar token iCal do usuário #%s: %s', user.pk, exc)
+
+
+@receiver(pre_save, sender=UserProfile)
+def capture_user_profile_role_before_save(sender, instance, **kwargs):
+    """Captura role e is_approved anteriores antes de salvar UserProfile."""
+    if kwargs.get('raw', False) or not instance.pk:
+        instance._old_role = None
+        instance._old_is_approved = None
+        return
+    try:
+        old = UserProfile.objects.filter(pk=instance.pk).values('role', 'is_approved').first()
+        instance._old_role = old['role'] if old else None
+        instance._old_is_approved = old['is_approved'] if old else None
+    except Exception as exc:
+        logger.warning('Falha ao capturar estado anterior de UserProfile: %s', exc)
+        instance._old_role = None
+        instance._old_is_approved = None
+
+
+@receiver(post_save, sender=UserProfile)
+def audit_user_profile_role_change(sender, instance, created, **kwargs):
+    """Detecta alterações de papel/aprovação no perfil do usuário, audita e rotaciona token iCal."""
+    old_role = instance.__dict__.pop('_old_role', None)
+    old_is_approved = instance.__dict__.pop('_old_is_approved', None)
+    if kwargs.get('raw', False) or created:
+        return
+    try:
+        role_changed = old_role is not None and old_role != instance.role
+        approval_revoked = old_is_approved is True and instance.is_approved is False
+        approval_changed = old_is_approved is not None and old_is_approved != instance.is_approved
+
+        if role_changed:
             log_security_event(
                 action='permission_changed',
                 target=f'User #{instance.user_id} ({instance.user.username})',
-                details=f"Papel UserProfile alterado de '{old['role']}' para '{instance.role}'.",
+                details=f"Papel UserProfile alterado de '{old_role}' para '{instance.role}'.",
             )
+        if approval_changed:
+            log_security_event(
+                action='permission_changed',
+                target=f'User #{instance.user_id} ({instance.user.username})',
+                details=f'Aprovação UserProfile alterada de {old_is_approved} para {instance.is_approved}.',
+            )
+        if role_changed or approval_revoked:
+            _rotate_user_ical_token(instance.user)
     except Exception as exc:
         logger.warning('Falha ao auditar mudança de papel em UserProfile: %s', exc)
 
 
 @receiver(pre_save, sender=User)
-def audit_user_privilege_change(sender, instance, **kwargs):
-    """Detecta alterações em flags sensíveis de privilégio (is_superuser, is_staff, is_active)."""
+def capture_user_privilege_before_save(sender, instance, **kwargs):
+    """Captura flags sensíveis de privilégio antes de salvar User."""
     if kwargs.get('raw', False) or not instance.pk:
+        instance._old_privileges = None
         return
     try:
-        old = User.objects.filter(pk=instance.pk).values('is_superuser', 'is_staff', 'is_active').first()
-        if not old:
-            return
+        instance._old_privileges = (
+            User.objects.filter(pk=instance.pk)
+            .values('is_superuser', 'is_staff', 'is_active')
+            .first()
+        )
+    except Exception as exc:
+        logger.warning('Falha ao capturar privilégios anteriores de User: %s', exc)
+        instance._old_privileges = None
+
+
+@receiver(post_save, sender=User)
+def audit_user_privilege_changes(sender, instance, created, **kwargs):
+    """Detecta alterações em flags sensíveis de privilégio, audita e rotaciona token iCal."""
+    old = instance.__dict__.pop('_old_privileges', None)
+    if kwargs.get('raw', False) or created or not old:
+        return
+    try:
         changes = []
         for flag in ('is_superuser', 'is_staff', 'is_active'):
             new_val = getattr(instance, flag)
@@ -93,6 +150,13 @@ def audit_user_privilege_change(sender, instance, **kwargs):
                 target=f'User #{instance.pk} ({instance.username})',
                 details='Flags de privilégio alteradas: ' + ', '.join(changes),
             )
+        should_rotate = (
+            (old['is_active'] is True and instance.is_active is False)
+            or old['is_superuser'] != instance.is_superuser
+            or old['is_staff'] != instance.is_staff
+        )
+        if should_rotate:
+            _rotate_user_ical_token(instance)
     except Exception as exc:
         logger.warning('Falha ao auditar mudança de privilégio em User: %s', exc)
 

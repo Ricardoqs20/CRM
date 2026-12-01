@@ -26,6 +26,13 @@ class CalendarIntegration(models.Model):
         status = "Conectado" if self.google_connected else "Desconectado"
         return f"Calendário de {self.user.username} ({status})"
 
+    def rotate_ical_token(self, save: bool = True):
+        """Gera um novo token secreto UUID4 para o feed iCal, revogando imediatamente o anterior."""
+        self.ical_token = uuid.uuid4()
+        if save:
+            self.save(update_fields=['ical_token', 'updated_at'])
+        return self.ical_token
+
 
 class WhatsAppTemplate(models.Model):
     """Modelos de Mensagens Rápidas do WhatsApp com Interpolação de Variáveis"""

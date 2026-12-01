@@ -24,7 +24,7 @@ from core.views import (
     privacy_policy_view,
     crm_login_view, crm_logout_view, google_login_start, google_login_callback,
     google_calendar_connect_view, google_calendar_callback_view,
-    google_calendar_sync_now_view, visit_ical_feed_view
+    google_calendar_sync_now_view, visit_ical_feed_view, visit_ical_rotate_token_view
 )
 from core.views_reports import (
     reports_index_view,
@@ -76,6 +76,7 @@ urlpatterns = [
     path('visits/<int:visit_id>/key_action/', visit_key_action_view, name='visit_key_action'),
     path('visits/<int:visit_id>/whatsapp/', visit_whatsapp_confirm_view, name='visit_whatsapp_confirm'),
     path('visits/feed/<uuid:token>.ics', visit_ical_feed_view, name='visit_ical_feed'),
+    path('visits/feed/rotate/', visit_ical_rotate_token_view, name='visit_ical_rotate_token'),
 
     # Integrações de Calendário (Google Calendar & Apple)
     path('integrations/google-calendar/connect/', google_calendar_connect_view, name='google_calendar_connect'),

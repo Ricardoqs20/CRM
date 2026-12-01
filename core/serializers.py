@@ -6,6 +6,11 @@ from .models import (
     Activity, InteractionLog,
     PropertyVisit, UserProfile
 )
+from .security import (
+    can_access_person,
+    get_permitted_owners_qs,
+    is_user_manager,
+)
 
 
 class ClientPreferenceSerializer(serializers.ModelSerializer):
@@ -31,6 +36,14 @@ class PersonSerializer(serializers.ModelSerializer):
             'document': {'write_only': True},
             'phone': {'required': True, 'allow_blank': False},
         }
+
+    def validate_assigned_agent(self, value):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if user and user.is_authenticated and not is_user_manager(user):
+            if value is not None and value != user:
+                raise serializers.ValidationError('Apenas gestores podem atribuir contato a outro corretor.')
+        return value
 
 
 class CompanySerializer(serializers.ModelSerializer):
@@ -63,7 +76,23 @@ class PropertySerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Property
-        fields = '__all__'
+        fields = [
+            'id', 'code', 'title', 'description',
+            'property_type', 'property_type_display',
+            'transaction_type', 'transaction_type_display',
+            'status', 'status_display',
+            'sale_price', 'rental_price', 'condo_fee', 'iptu',
+            'building_name', 'street', 'number', 'complement',
+            'neighborhood', 'city', 'state', 'zip_code',
+            'usable_area', 'total_area', 'bedrooms', 'suites',
+            'bathrooms', 'parking_spaces', 'floor',
+            'pets_allowed', 'gourmet_balcony', 'pool', 'gym',
+            'elevator', 'morning_sun', 'furnished', 'extra_features',
+            'owner', 'owner_name', 'captured_by', 'captured_by_name',
+            'is_exclusive', 'exclusivity_start', 'exclusivity_end',
+            'agreed_commission_rate', 'share_owner_contact', 'key_location',
+            'images', 'created_at', 'updated_at',
+        ]
 
     def get_owner_name(self, obj):
         request = self.context.get('request')
@@ -71,6 +100,32 @@ class PropertySerializer(serializers.ModelSerializer):
         if obj.owner and obj.can_view_owner(user):
             return obj.owner.name
         return None
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if not (user and user.is_authenticated and instance.can_view_owner(user)):
+            data['owner'] = None
+            data['owner_name'] = None
+            data['agreed_commission_rate'] = None
+        return data
+
+    def validate_owner(self, value):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if value and user and user.is_authenticated and not is_user_manager(user):
+            if not get_permitted_owners_qs(user).filter(pk=value.pk).exists():
+                raise serializers.ValidationError('Você não tem permissão para vincular este contato como proprietário.')
+        return value
+
+    def validate_captured_by(self, value):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if value and user and user.is_authenticated and not is_user_manager(user):
+            if value != user:
+                raise serializers.ValidationError('Apenas gestores podem definir outro captador.')
+        return value
 
 
 class StageSerializer(serializers.ModelSerializer):
@@ -92,15 +147,43 @@ class PipelineSerializer(serializers.ModelSerializer):
 class PropertyLeadSerializer(serializers.ModelSerializer):
     client_name = serializers.CharField(source='client.name', read_only=True)
     client_phone = serializers.CharField(source='client.phone', read_only=True)
+    stage_name = serializers.CharField(source='stage.name', read_only=True)
     transaction_type_display = serializers.CharField(source='get_transaction_type_display', read_only=True)
     property_type_display = serializers.CharField(source='get_property_type_display', read_only=True)
     origin_display = serializers.CharField(source='get_origin_display', read_only=True)
     agent_name = serializers.CharField(source='agent.get_full_name', read_only=True)
     is_followup_overdue = serializers.BooleanField(read_only=True)
+    interested_properties_details = PropertySerializer(source='interested_properties', many=True, read_only=True)
 
     class Meta:
         model = PropertyLead
-        fields = '__all__'
+        fields = [
+            'id', 'title', 'client', 'client_name', 'client_phone',
+            'pipeline', 'stage', 'stage_name', 'agent', 'agent_name',
+            'transaction_type', 'transaction_type_display',
+            'property_type', 'property_type_display',
+            'budget', 'preferred_location',
+            'interested_properties', 'interested_properties_details',
+            'origin', 'origin_display', 'status', 'lost_reason', 'notes',
+            'last_contact_at', 'closed_at', 'is_followup_overdue',
+            'created_at', 'updated_at',
+        ]
+
+    def validate_client(self, value):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if value and user and user.is_authenticated and not is_user_manager(user):
+            if not can_access_person(user, value):
+                raise serializers.ValidationError('Você não tem permissão para vincular este contato.')
+        return value
+
+    def validate_agent(self, value):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if user and user.is_authenticated and not is_user_manager(user):
+            if value is not None and value != user:
+                raise serializers.ValidationError('Apenas gestores podem transferir leads para outro corretor.')
+        return value
 
 
 class ActivitySerializer(serializers.ModelSerializer):

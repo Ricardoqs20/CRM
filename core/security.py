@@ -2,7 +2,9 @@ import functools
 import ipaddress
 import json
 import logging
+import re
 from django.core.cache import cache
+from django.db.models import Case, IntegerField, Q, When
 from django.http import HttpResponse, JsonResponse
 from django.utils.http import url_has_allowed_host_and_scheme
 from core.models import (
@@ -14,6 +16,16 @@ from core.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+_ICAL_FEED_UUID_RE = re.compile(r'(/visits/feed/)[0-9a-f-]+(\.ics)', re.IGNORECASE)
+
+
+def sanitize_audit_text(text: str) -> str:
+    """Mascara tokens UUID do feed iCal em textos gravados em logs de auditoria."""
+    raw = str(text or '')
+    if not raw:
+        return ''
+    return _ICAL_FEED_UUID_RE.sub(r'\1[REDACTED]\2', raw)
 
 
 def get_client_ip(request) -> str:
@@ -67,9 +79,9 @@ def log_security_event(
         return SecurityAuditLog.objects.create(
             user=resolved_user,
             action=action,
-            target=str(target or '')[:255],
+            target=sanitize_audit_text(target)[:255],
             ip_address=anon_ip,
-            details=str(details or ''),
+            details=sanitize_audit_text(details),
         )
     except Exception as exc:
         logger.error('Falha ao gravar SecurityAuditLog (%s): %s', action, exc, exc_info=True)
@@ -172,24 +184,116 @@ def can_access_lead(user, lead: PropertyLead) -> bool:
     return lead.agent_id == user.id
 
 
+def get_accessible_persons_qs(user):
+    """
+    Retorna QuerySet de Person acessíveis ao usuário conforme isolamento Anti-IDOR de carteira.
+    """
+    if not user or not getattr(user, 'is_authenticated', False):
+        return Person.objects.none()
+    if is_user_manager(user):
+        return Person.objects.all()
+    return Person.objects.filter(
+        Q(assigned_agent=user)
+        | Q(leads__agent=user)
+        | Q(owned_properties__captured_by=user)
+    ).distinct()
+
+
+def get_permitted_owners_qs(user, current_owner_id=None):
+    """
+    Retorna QuerySet de proprietários permitidos para seleção em formulários de imóveis.
+    """
+    if not user or not getattr(user, 'is_authenticated', False):
+        return Person.objects.none()
+    if is_user_manager(user):
+        qs = Person.objects.all()
+    else:
+        q_filter = Q(assigned_agent=user, client_type='owner') | Q(owned_properties__captured_by=user)
+        if current_owner_id:
+            q_filter |= Q(pk=current_owner_id, owned_properties__captured_by=user)
+        qs = Person.objects.filter(q_filter).distinct()
+    return qs.order_by(
+        Case(When(client_type='owner', then=0), default=1, output_field=IntegerField()),
+        'name',
+    )
+
+
 def can_access_person(user, person: Person) -> bool:
     """
     Garante que corretores não-administradores acessem apenas contatos atribuídos à sua carteira,
     clientes de leads sob sua responsabilidade ou proprietários de imóveis que captaram.
     """
-    if not user or not user.is_authenticated:
+    if not user or not getattr(user, 'is_authenticated', False) or person is None:
         return False
     if is_user_manager(user):
         return True
     if person.assigned_agent_id == user.id:
         return True
-    if person.assigned_agent_id is not None and person.assigned_agent_id != user.id:
-        return False
     if PropertyLead.objects.filter(client=person, agent=user).exists():
         return True
     if Property.objects.filter(owner=person, captured_by=user).exists():
         return True
     return False
+
+
+def can_edit_person(user, person: Person) -> bool:
+    """Apenas gestores, o corretor atribuído ou corretor com acesso quando não há responsável."""
+    if not user or not getattr(user, 'is_authenticated', False) or person is None:
+        return False
+    if is_user_manager(user):
+        return True
+    if person.assigned_agent_id == user.id:
+        return True
+    if person.assigned_agent_id is None and can_access_person(user, person):
+        return True
+    return False
+
+
+def can_delete_person(user, person: Person) -> bool:
+    """
+    Impede deleção quando há negócios vinculados (PROTECT) ou imóveis captados por outros corretores.
+    Para não-gestores, exige ainda que o contato esteja atribuído ao próprio usuário.
+    """
+    if not user or not getattr(user, 'is_authenticated', False) or person is None:
+        return False
+    if PropertyLead.objects.filter(client=person).exists():
+        return False
+    if Property.objects.filter(owner=person).exclude(captured_by=user).exists():
+        return False
+    if is_user_manager(user):
+        return True
+    return person.assigned_agent_id == user.id
+
+
+def find_person_by_phone(phone: str, queryset=None):
+    """
+    Busca determinística de contato por telefone normalizado sem levantar MultipleObjectsReturned.
+    """
+    from core.utils import normalize_phone
+
+    qs = queryset if queryset is not None else Person.objects.all()
+    raw = str(phone or '').strip()
+    if not raw:
+        return None
+    if raw.startswith('sem-fone-'):
+        return qs.filter(phone=raw).order_by('id').first()
+
+    normalized = normalize_phone(raw)
+    if not normalized:
+        return None
+    if normalized.startswith('sem-fone-'):
+        return qs.filter(phone=normalized).order_by('id').first()
+
+    exact = qs.filter(phone__in={raw, normalized}).order_by('id').first()
+    if exact is not None:
+        return exact
+
+    if len(normalized) >= 8:
+        for candidate in qs.exclude(phone='').order_by('id'):
+            if normalize_phone(candidate.phone) == normalized:
+                return candidate
+
+    return None
 
 
 def can_edit_property(user, prop: Property) -> bool:
@@ -280,7 +384,7 @@ def rate_limit(
             if current_count > max_requests:
                 log_security_event(
                     action='rate_limit_exceeded',
-                    target=f'{key_prefix} ({request.path})',
+                    target=f'{key_prefix} ({sanitize_audit_text(request.path)})',
                     details=f'Limite excedido: {current_count}/{max_requests} requisições em {window_seconds}s.',
                     request=request,
                 )

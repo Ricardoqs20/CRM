@@ -326,7 +326,7 @@
                         <option value="">— Sem proprietário vinculado —</option>
                         {% for owner_person in owners %}
                             <option value="{{ owner_person.id }}" {% if property.owner_id == owner_person.id %}selected{% endif %}>
-                                {{ owner_person.name }} ({{ owner_person.get_client_type_display }}{% if owner_person.phone %} • {{ owner_person.phone }}{% endif %})
+                                {{ owner_person.name }} ({{ owner_person.get_client_type_display }})
                             </option>
                         {% endfor %}
                     </select>

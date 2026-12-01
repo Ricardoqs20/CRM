@@ -1,3 +1,4 @@
+import http.client
 import ipaddress
 import json
 import re
@@ -11,6 +12,7 @@ from html.parser import HTMLParser
 from core.utils import format_brl, parse_brl_decimal
 
 MAX_DOWNLOAD_BYTES = 1024 * 1024  # 1 MB limite de segurança
+_MAX_RESPONSE_BYTES = MAX_DOWNLOAD_BYTES
 REQUEST_TIMEOUT_SECONDS = 6
 USER_AGENT = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
@@ -26,12 +28,20 @@ BLOCKED_HOSTNAMES = {
     'metadata.google.internal',
 }
 
+_ALLOWED_PORTS = {None, 80, 443}
+_REDIRECT_STATUS_CODES = (301, 302, 303, 307, 308)
+
 
 class SSRFBlockedError(ValueError):
     """Erro levantado quando uma URL falha na validação anti-SSRF."""
 
 
 def _is_forbidden_ip(ip_obj) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        if _is_forbidden_ip(ip_obj.ipv4_mapped):
+            return True
+    if str(ip_obj) == '169.254.169.254':
+        return True
     return (
         ip_obj.is_private
         or ip_obj.is_loopback
@@ -43,42 +53,60 @@ def _is_forbidden_ip(ip_obj) -> bool:
     )
 
 
-def validate_safe_public_url(url: str) -> urllib.parse.ParseResult:
+def resolve_and_validate_public_url(raw_url: str) -> tuple[str, str, int, str, str]:
     """
-    Valida que a URL usa http/https e aponta exclusivamente para endereços públicos,
-    bloqueando localhost, domínios locais e IPs privados/reservados/link-local (Anti-SSRF).
+    Valida a URL contra SSRF, resolve o DNS uma única vez, valida todos os IPs
+    retornados e devolve (normalized_url, hostname, port, pinned_ip, scheme)
+    para conexão com IP fixado (anti-DNS Rebinding).
     """
-    raw = (url or '').strip()
-    if not raw:
+    raw = (raw_url or '').strip()
+    if not raw or any(ch.isspace() for ch in raw):
         raise SSRFBlockedError('Informe uma URL válida para importar.')
 
     parsed = urllib.parse.urlparse(raw)
-    if parsed.scheme.lower() not in ('http', 'https'):
+    scheme = parsed.scheme.lower()
+    if scheme not in ('http', 'https'):
         raise SSRFBlockedError('Esquema inválido. Utilize apenas links http:// ou https://.')
 
+    if parsed.username is not None or parsed.password is not None or '@' in (parsed.netloc or ''):
+        raise SSRFBlockedError('Acesso bloqueado: URLs com credenciais embutidas não são permitidas.')
+
+    try:
+        parsed_port = parsed.port
+    except ValueError as exc:
+        raise SSRFBlockedError('URL inválida: porta não reconhecida.') from exc
+
+    if parsed_port not in _ALLOWED_PORTS:
+        raise SSRFBlockedError('Acesso bloqueado: apenas portas HTTP/HTTPS padrão (80 ou 443) são permitidas.')
+
     hostname = (parsed.hostname or '').strip().lower()
-    if not hostname:
+    hostname_clean = hostname.rstrip('.')
+    if not hostname_clean:
         raise SSRFBlockedError('URL inválida: domínio não identificado.')
 
     if (
-        hostname in BLOCKED_HOSTNAMES
-        or hostname.endswith('.local')
-        or hostname.endswith('.localhost')
-        or hostname.endswith('.internal')
-        or hostname.endswith('.lan')
+        hostname_clean in BLOCKED_HOSTNAMES
+        or hostname_clean.endswith('.local')
+        or hostname_clean.endswith('.localhost')
+        or hostname_clean.endswith('.internal')
+        or hostname_clean.endswith('.lan')
     ):
         raise SSRFBlockedError('Acesso bloqueado: domínios locais ou internos não são permitidos.')
 
+    normalized_url = parsed._replace(scheme=scheme).geturl()
+    port = parsed_port or (443 if scheme == 'https' else 80)
+
     # Verifica se o hostname já é um IP literal
     try:
-        ip_literal = ipaddress.ip_address(hostname)
+        ip_literal = ipaddress.ip_address(hostname_clean)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
         if _is_forbidden_ip(ip_literal):
             raise SSRFBlockedError('Acesso bloqueado: endereços IP privados ou reservados não são permitidos.')
-        return parsed
-    except ValueError:
-        pass
+        return (normalized_url, hostname, port, str(ip_literal), scheme)
 
-    port = parsed.port or (443 if parsed.scheme.lower() == 'https' else 80)
     try:
         addr_info = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
@@ -87,25 +115,116 @@ def validate_safe_public_url(url: str) -> urllib.parse.ParseResult:
     if not addr_info:
         raise SSRFBlockedError(f'Nenhum endereço encontrado para "{hostname}".')
 
+    validated_ips = []
     for entry in addr_info:
-        ip_str = entry[4][0]
+        ip_raw = entry[4][0]
+        ip_str = str(ip_raw).split('%', 1)[0]
         try:
             ip_obj = ipaddress.ip_address(ip_str)
-        except ValueError:
-            continue
+        except ValueError as exc:
+            raise SSRFBlockedError('Acesso bloqueado: endereço IP inválido retornado pelo DNS.') from exc
         if _is_forbidden_ip(ip_obj):
             raise SSRFBlockedError('Acesso bloqueado: o domínio resolve para um endereço IP privado ou reservado.')
+        validated_ips.append(ip_obj)
 
-    return parsed
+    if not validated_ips:
+        raise SSRFBlockedError(f'Nenhum endereço válido encontrado para "{hostname}".')
+
+    ipv4_ips = [ip for ip in validated_ips if isinstance(ip, ipaddress.IPv4Address)]
+    pinned_ip = str(ipv4_ips[0] if ipv4_ips else validated_ips[0])
+    return (normalized_url, hostname, port, pinned_ip, scheme)
 
 
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Valida cada destino de redirecionamento HTTP contra SSRF."""
+def validate_safe_public_url(raw_url: str) -> tuple[str, str]:
+    """
+    Valida que a URL usa http/https e aponta exclusivamente para endereços públicos,
+    retornando (normalized_url, hostname).
+    """
+    normalized_url, hostname, _port, _pinned_ip, _scheme = resolve_and_validate_public_url(raw_url)
+    return (normalized_url, hostname)
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection que abre socket diretamente para o IP fixado, preservando Host."""
+
+    def __init__(self, host, port=None, *args, pinned_ip: str = '', **kwargs):
+        super().__init__(host, port=port, *args, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        target_host = self._pinned_ip or self.host
+        self.sock = socket.create_connection(
+            (target_host, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection que abre socket TCP no IP fixado e aplica TLS com SNI do hostname."""
+
+    def __init__(self, host, port=None, *args, pinned_ip: str = '', **kwargs):
+        super().__init__(host, port=port, *args, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        target_host = self._pinned_ip or self.host
+        sock = socket.create_connection(
+            (target_host, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        server_hostname = self._tunnel_host if self._tunnel_host else self.host
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+        except Exception:
+            sock.close()
+            raise
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, pinned_ip: str, debuglevel: int = 0):
+        super().__init__(debuglevel=debuglevel)
+        self._pinned_ip = pinned_ip
+
+    def http_open(self, req):
+        return self.do_open(_PinnedHTTPConnection, req, pinned_ip=self._pinned_ip)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pinned_ip: str, debuglevel=None, context=None, check_hostname=None):
+        super().__init__(debuglevel=debuglevel, context=context, check_hostname=check_hostname)
+        self._pinned_ip = pinned_ip
+
+    def https_open(self, req):
+        return self.do_open(
+            _PinnedHTTPSConnection,
+            req,
+            context=self._context,
+            pinned_ip=self._pinned_ip,
+        )
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Bloqueia redirecionamentos automáticos para validação manual a cada salto."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        absolute_url = urllib.parse.urljoin(req.full_url, newurl)
-        validate_safe_public_url(absolute_url)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        return None
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        return fp
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 class _ListingHTMLParser(HTMLParser):
@@ -413,41 +532,80 @@ def extract_property_from_html(html_text: str, source_url: str) -> dict:
     }
 
 
+def _fetch_url_bytes(url: str) -> tuple[bytes, str, str]:
+    """
+    Executa requisição HTTP(S) segura com IP fixado (anti-DNS Rebinding)
+    e validação anti-SSRF manual em cada redirecionamento.
+    """
+    max_redirects = 5
+    current_url = url
+    request_headers = {
+        'User-Agent': USER_AGENT,
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
+    }
+
+    for redirect_count in range(max_redirects + 1):
+        normalized_url, _hostname, _port, pinned_ip, _scheme = resolve_and_validate_public_url(current_url)
+        opener = urllib.request.build_opener(
+            _PinnedHTTPHandler(pinned_ip),
+            _PinnedHTTPSHandler(pinned_ip),
+            _NoRedirectHandler(),
+        )
+        req = urllib.request.Request(normalized_url, headers=request_headers)
+
+        redirect_location = None
+        try:
+            with opener.open(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
+                status_code = getattr(resp, 'status', None)
+                if isinstance(status_code, int) and status_code in _REDIRECT_STATUS_CODES:
+                    headers = getattr(resp, 'headers', None)
+                    redirect_location = headers.get('Location') if headers else None
+                else:
+                    raw_bytes = resp.read(_MAX_RESPONSE_BYTES + 1)
+                    if len(raw_bytes) > _MAX_RESPONSE_BYTES:
+                        raw_bytes = raw_bytes[:_MAX_RESPONSE_BYTES]
+                    headers = getattr(resp, 'headers', None)
+                    charset = (headers.get_content_charset() if headers else None) or 'utf-8'
+                    final_url = resp.geturl() or normalized_url
+                    return raw_bytes, final_url, charset
+        except SSRFBlockedError:
+            raise
+        except urllib.error.HTTPError as exc:
+            try:
+                if exc.code in _REDIRECT_STATUS_CODES:
+                    headers = getattr(exc, 'headers', None)
+                    redirect_location = headers.get('Location') if headers else None
+                elif exc.code in (401, 403, 429):
+                    raise RuntimeError(
+                        f'O portal bloqueou a leitura automatizada (HTTP {exc.code}). '
+                        'Preencha os campos do anúncio manualmente abaixo.'
+                    ) from exc
+                else:
+                    raise RuntimeError(f'Não foi possível acessar o anúncio (HTTP {exc.code}).') from exc
+            finally:
+                if hasattr(exc, 'close'):
+                    exc.close()
+        except Exception as exc:
+            raise RuntimeError(
+                'Não foi possível conectar ao link informado dentro do tempo limite. '
+                'Verifique a URL ou preencha os campos manualmente.'
+            ) from exc
+
+        if not redirect_location:
+            raise RuntimeError('Redirecionamento HTTP sem cabeçalho Location válido.')
+        if redirect_count >= max_redirects:
+            raise RuntimeError('Número máximo de redirecionamentos excedido ao acessar o anúncio.')
+        current_url = urllib.parse.urljoin(normalized_url, str(redirect_location).strip())
+
+    raise RuntimeError('Número máximo de redirecionamentos excedido ao acessar o anúncio.')
+
+
 def fetch_and_extract_property(url: str) -> dict:
     """Executa requisição HTTP segura (Anti-SSRF) e extrai dados do anúncio imobiliário."""
-    validate_safe_public_url(url)
-
-    opener = urllib.request.build_opener(_SafeRedirectHandler())
-    req = urllib.request.Request(
-        url,
-        headers={
-            'User-Agent': USER_AGENT,
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
-        },
-    )
-
+    raw_bytes, final_url, charset = _fetch_url_bytes(url)
     try:
-        with opener.open(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
-            raw_bytes = resp.read(MAX_DOWNLOAD_BYTES + 1)
-            if len(raw_bytes) > MAX_DOWNLOAD_BYTES:
-                raw_bytes = raw_bytes[:MAX_DOWNLOAD_BYTES]
-            charset = resp.headers.get_content_charset() or 'utf-8'
-            html_text = raw_bytes.decode(charset, errors='replace')
-            final_url = resp.geturl() or url
-    except SSRFBlockedError:
-        raise
-    except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403, 429):
-            raise RuntimeError(
-                f'O portal bloqueou a leitura automatizada (HTTP {exc.code}). '
-                'Preencha os campos do anúncio manualmente abaixo.'
-            ) from exc
-        raise RuntimeError(f'Não foi possível acessar o anúncio (HTTP {exc.code}).') from exc
-    except Exception as exc:
-        raise RuntimeError(
-            'Não foi possível conectar ao link informado dentro do tempo limite. '
-            'Verifique a URL ou preencha os campos manualmente.'
-        ) from exc
-
+        html_text = raw_bytes.decode(charset, errors='replace')
+    except LookupError:
+        html_text = raw_bytes.decode('utf-8', errors='replace')
     return extract_property_from_html(html_text, final_url)
