@@ -11,7 +11,13 @@ from .visits import (
     return_property_key,
     withdraw_property_key,
 )
-from .integrations import CalendarIntegration, LeadRouterState, WebhookDelivery, WhatsAppTemplate
+from .integrations import (
+    CalendarIntegration,
+    LeadRouterState,
+    PendingCalendarDeletion,
+    WebhookDelivery,
+    WhatsAppTemplate,
+)
 from .security import SecurityAuditLog
 
 __all__ = [
@@ -34,6 +40,7 @@ __all__ = [
     'return_property_key',
     'WhatsAppTemplate',
     'CalendarIntegration',
+    'PendingCalendarDeletion',
     'WebhookDelivery',
     'LeadRouterState',
     'SecurityAuditLog',

@@ -7,7 +7,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone as dt_timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from xml.sax.saxutils import escape as xml_escape
 
 from django.conf import settings
@@ -26,6 +26,7 @@ from django.http import (
     FileResponse,
     Http404,
     HttpResponse,
+    HttpResponseBadRequest,
     HttpResponseForbidden,
     HttpResponseNotAllowed,
     JsonResponse,
@@ -63,6 +64,7 @@ from .models import (
     return_property_key,
     withdraw_property_key,
 )
+from .models.properties import _safe_delete_storage_file
 from .security import (
     anonymize_person_lgpd,
     can_access_lead,
@@ -95,6 +97,7 @@ from .services.lead_router import assign_lead_smart
 from .services.lead_transitions import (
     LeadTransitionError,
     advance_lead_to_visit_stage_if_open,
+    sync_lead_initial_stage_state,
     transition_lead_stage,
 )
 from .services.match_engine import (
@@ -136,15 +139,24 @@ class PersonViewSet(viewsets.ModelViewSet):
         if not is_user_manager(self.request.user):
             extra['assigned_agent'] = serializer.instance.assigned_agent
         prev_consent = serializer.instance.lgpd_consent
+        was_revoked = serializer.instance.lgpd_revoked_at is not None
+        regranted_after_revocation = False
         if 'lgpd_consent' in serializer.validated_data:
             new_consent = bool(serializer.validated_data['lgpd_consent'])
             if prev_consent and not new_consent:
                 extra['lgpd_revoked_at'] = timezone.now()
             elif not prev_consent and new_consent:
                 extra['lgpd_revoked_at'] = None
-                if not serializer.validated_data.get('lgpd_consent_at') and not serializer.instance.lgpd_consent_at:
-                    extra['lgpd_consent_at'] = timezone.now()
+                extra['lgpd_consent_at'] = serializer.validated_data.get('lgpd_consent_at') or timezone.now()
+                regranted_after_revocation = was_revoked
         serializer.save(**extra)
+        if regranted_after_revocation:
+            log_security_event(
+                action='lgpd_consent_regranted',
+                target=f'Person #{serializer.instance.pk}',
+                details='Titular concedeu novamente o consentimento LGPD após revogação anterior via API.',
+                request=self.request,
+            )
 
     def perform_destroy(self, instance):
         if not can_delete_person(self.request.user, instance):
@@ -202,20 +214,23 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
         return PropertyLead.objects.filter(agent=self.request.user)
 
     def perform_create(self, serializer):
+        save_kwargs = {}
         if not is_user_manager(self.request.user):
             client = serializer.validated_data.get('client')
             if client is not None and not can_access_person(self.request.user, client):
                 raise PermissionDenied('Você não tem permissão para vincular este contato.')
-            serializer.save(agent=self.request.user)
-        else:
-            serializer.save()
+            save_kwargs['agent'] = self.request.user
+        with transaction.atomic():
+            lead = serializer.save(**save_kwargs)
+            try:
+                sync_lead_initial_stage_state(lead, user=self.request.user)
+            except LeadTransitionError as exc:
+                raise DRFValidationError({'stage': str(exc)})
 
     def perform_update(self, serializer):
         with transaction.atomic():
             instance = serializer.instance
             old_stage_id = instance.stage_id
-            requested_stage = serializer.validated_data.get('stage')
-            lost_reason = serializer.validated_data.get('lost_reason', '')
 
             extra = {}
             if not is_user_manager(self.request.user):
@@ -224,16 +239,49 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
                     raise PermissionDenied('Você não tem permissão para vincular este contato.')
                 extra['agent'] = self.request.user
 
+            requested_stage = serializer.validated_data.pop('stage', None)
+            requested_status = serializer.validated_data.pop('status', None)
+
+            if (
+                requested_stage is not None
+                and requested_status is not None
+                and requested_stage.stage_type != requested_status
+            ):
+                raise DRFValidationError({'status': 'O status informado diverge do tipo da etapa de destino.'})
+
+            if requested_stage is None and requested_status is not None and requested_status != instance.status:
+                target_pipeline = serializer.validated_data.get('pipeline')
+                pipeline_id = target_pipeline.id if target_pipeline is not None else instance.pipeline_id
+                target_stage = (
+                    Stage.objects.filter(pipeline_id=pipeline_id, stage_type=requested_status)
+                    .order_by('order')
+                    .first()
+                )
+                if target_stage is None:
+                    raise DRFValidationError({'status': 'Nenhuma etapa compatível encontrada neste funil.'})
+            else:
+                target_stage = requested_stage
+
+            has_transition_fields = (
+                requested_status is not None
+                or 'closed_value' in serializer.validated_data
+                or 'commission_rate' in serializer.validated_data
+                or 'lost_reason' in serializer.validated_data
+            )
+            lost_reason = serializer.validated_data.get('lost_reason', '') or ''
+            closed_value = serializer.validated_data.get('closed_value')
+            commission_rate = serializer.validated_data.get('commission_rate')
+
             lead = serializer.save(**extra)
-            if requested_stage is not None and requested_stage.id != old_stage_id:
+            if target_stage is not None and (target_stage.id != old_stage_id or has_transition_fields):
                 try:
                     lead, _old_id, _old_name = transition_lead_stage(
                         lead,
-                        requested_stage,
+                        target_stage,
                         user=self.request.user,
-                        lost_reason=lost_reason or '',
-                        closed_value=serializer.validated_data.get('closed_value'),
-                        commission_rate=serializer.validated_data.get('commission_rate'),
+                        lost_reason=lost_reason,
+                        closed_value=closed_value,
+                        commission_rate=commission_rate,
                         record_log=True,
                         allow_reopen=True,
                     )
@@ -357,6 +405,20 @@ def _parse_strict_non_negative_int(raw_value, field_label: str, *, default: int 
     if val < 0:
         raise ValueError(f'{field_label} não pode ser negativo.')
     return val
+
+
+def _parse_optional_positive_int(raw_value, field_label: str = 'ID') -> int | None:
+    """Converte parâmetro opcional em inteiro positivo (> 0) ou None, levantando ValueError se inválido."""
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, bool):
+        raise ValueError(f'{field_label} inválido.')
+    s = str(raw_value).strip()
+    if s == '':
+        return None
+    if not (s.isascii() and s.isdigit()) or int(s) <= 0:
+        raise ValueError(f'{field_label} deve ser um número inteiro positivo.')
+    return int(s)
 
 
 def _generate_unique_property_code(prefix: str) -> str:
@@ -589,7 +651,12 @@ def kanban_view(request):
     pipeline = Pipeline.objects.filter(is_default=True).first() or Pipeline.objects.first()
 
     q = request.GET.get('q', '').strip()
-    agent_id = request.GET.get('agent_id', '').strip()
+    raw_agent_id = request.GET.get('agent_id', '').strip()
+    try:
+        agent_pk = _parse_optional_positive_int(raw_agent_id, 'Corretor')
+    except ValueError:
+        return HttpResponseBadRequest('Parâmetro de ID inválido.')
+    agent_id = str(agent_pk) if agent_pk is not None else ''
     transaction_type = request.GET.get('transaction_type', '').strip()
 
     lead_filter = Q()
@@ -600,8 +667,8 @@ def kanban_view(request):
 
     if not user_is_mgr:
         lead_filter &= Q(agent=request.user)
-    elif agent_id:
-        lead_filter &= Q(agent_id=agent_id)
+    elif agent_pk is not None:
+        lead_filter &= Q(agent_id=agent_pk)
 
     stages = list(
         Stage.objects.filter(pipeline=pipeline).prefetch_related(
@@ -1118,6 +1185,7 @@ def property_create_view(request):
             )
 
         images = request.FILES.getlist('images')
+        saved_files_in_tx: list[tuple[object, str]] = []
 
         try:
             with transaction.atomic():
@@ -1127,12 +1195,16 @@ def property_create_view(request):
                 )
 
                 for idx, img_file in enumerate(images):
-                    PropertyImage.objects.create(
+                    pimg = PropertyImage.objects.create(
                         property=prop,
                         image=img_file,
                         is_featured=(idx == 0),
                     )
+                    if pimg.image:
+                        saved_files_in_tx.append((pimg.image.storage, pimg.image.name))
         except (DjangoValidationError, IntegrityError) as exc:
+            for st, fname in saved_files_in_tx:
+                _safe_delete_storage_file(st, fname)
             err_msg = '; '.join(exc.messages) if hasattr(exc, 'messages') else str(exc)
             messages.error(request, err_msg)
             return render(
@@ -1149,6 +1221,10 @@ def property_create_view(request):
                 },
                 status=400,
             )
+        except Exception:
+            for st, fname in saved_files_in_tx:
+                _safe_delete_storage_file(st, fname)
+            raise
 
         messages.success(request, f'Imóvel {prop.code} cadastrado com sucesso!')
         return redirect('property_detail', pk=prop.id)
@@ -1256,6 +1332,7 @@ def property_edit_view(request, pk):
         delete_images_ids = [img_id for img_id in request.POST.getlist('delete_images') if str(img_id).isdigit()]
         featured_image_id = request.POST.get('featured_image')
         new_images = request.FILES.getlist('images')
+        saved_files_in_tx: list[tuple[object, str]] = []
 
         try:
             with transaction.atomic():
@@ -1274,17 +1351,21 @@ def property_edit_view(request, pk):
                     if not has_featured and idx == 0:
                         is_feat = True
                         has_featured = True
-                    PropertyImage.objects.create(
+                    pimg = PropertyImage.objects.create(
                         property=prop,
                         image=img_file,
                         is_featured=is_feat,
                     )
+                    if pimg.image:
+                        saved_files_in_tx.append((pimg.image.storage, pimg.image.name))
 
                 if not prop.images.filter(is_featured=True).exists() and prop.images.exists():
                     first_img = prop.images.first()
                     first_img.is_featured = True
                     first_img.save(update_fields=['is_featured'])
         except (DjangoValidationError, IntegrityError) as exc:
+            for st, fname in saved_files_in_tx:
+                _safe_delete_storage_file(st, fname)
             prop.refresh_from_db()
             err_msg = '; '.join(exc.messages) if hasattr(exc, 'messages') else str(exc)
             messages.error(request, err_msg)
@@ -1302,6 +1383,10 @@ def property_edit_view(request, pk):
                 },
                 status=400,
             )
+        except Exception:
+            for st, fname in saved_files_in_tx:
+                _safe_delete_storage_file(st, fname)
+            raise
 
         messages.success(request, f'Imóvel {prop.code} atualizado com sucesso!')
         return redirect('property_detail', pk=prop.id)
@@ -1388,6 +1473,7 @@ def property_quick_create_view(request):
                     continue
 
             if prop is None:
+                transaction.set_rollback(True)
                 messages.error(request, 'Não foi possível gerar um código único para o imóvel. Tente novamente.')
                 return redirect('property_list')
 
@@ -1409,7 +1495,12 @@ def visit_schedule_view(request):
         week_offset = int(request.GET.get('week_offset', 0))
     except (TypeError, ValueError):
         week_offset = 0
-    selected_agent = request.GET.get('agent', '')
+    raw_selected_agent = request.GET.get('agent', '')
+    try:
+        selected_agent_pk = _parse_optional_positive_int(raw_selected_agent, 'Corretor')
+    except ValueError:
+        return HttpResponseBadRequest('Parâmetro de ID inválido.')
+    selected_agent = str(selected_agent_pk) if selected_agent_pk is not None else ''
 
     today = timezone.localdate()
     start_of_current_week = today - timedelta(days=today.weekday())
@@ -1425,8 +1516,8 @@ def visit_schedule_view(request):
 
     if not user_is_mgr:
         visits_qs = visits_qs.filter(Q(agent=request.user) | Q(lead__agent=request.user))
-    elif selected_agent:
-        visits_qs = visits_qs.filter(agent_id=selected_agent)
+    elif selected_agent_pk is not None:
+        visits_qs = visits_qs.filter(agent_id=selected_agent_pk)
 
     weekday_names = ['Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado', 'Domingo']
     week_days = [week_start + timedelta(days=i) for i in range(7)]
@@ -1438,11 +1529,11 @@ def visit_schedule_view(request):
     birthdays_qs = get_accessible_persons_qs(request.user).filter(birth_date__isnull=False).exclude(
         lgpd_origin='anonimizado_lgpd'
     ).filter(birthday_q)
-    if user_is_mgr and selected_agent:
+    if user_is_mgr and selected_agent_pk is not None:
         birthdays_qs = birthdays_qs.filter(
-            Q(assigned_agent_id=selected_agent)
-            | Q(leads__agent_id=selected_agent)
-            | Q(owned_properties__captured_by_id=selected_agent)
+            Q(assigned_agent_id=selected_agent_pk)
+            | Q(leads__agent_id=selected_agent_pk)
+            | Q(owned_properties__captured_by_id=selected_agent_pk)
         ).distinct()
 
     birthdays_by_md = {}
@@ -1513,9 +1604,15 @@ def visit_schedule_view(request):
 def visit_schedule_create_view(request):
     """Criação de Visita a partir do Modal do Calendário"""
     if request.method == 'POST':
-        lead_id = request.POST.get('lead_id')
-        property_id = request.POST.get('property_id')
-        agent_id = request.POST.get('agent_id')
+        try:
+            lead_id = _parse_optional_positive_int(request.POST.get('lead_id'), 'Lead')
+            property_id = _parse_optional_positive_int(request.POST.get('property_id'), 'Imóvel')
+            agent_id = _parse_optional_positive_int(request.POST.get('agent_id'), 'Corretor')
+        except ValueError:
+            return HttpResponseBadRequest('Parâmetro de ID inválido.')
+        if lead_id is None or property_id is None:
+            return HttpResponseBadRequest('Parâmetro de ID inválido.')
+
         meeting_point = request.POST.get('meeting_point', 'No próprio imóvel')
         raw_key_status = (request.POST.get('key_status') or 'concierge').strip()
         key_status = raw_key_status if raw_key_status in dict(PropertyVisit.KEY_STATUS_CHOICES) else 'concierge'
@@ -1602,7 +1699,12 @@ def visit_create_from_lead_view(request, lead_id):
         raise Http404("Lead não encontrado na sua carteira.")
 
     if request.method == 'POST':
-        property_id = request.POST.get('property_id')
+        try:
+            property_id = _parse_optional_positive_int(request.POST.get('property_id'), 'Imóvel')
+        except ValueError:
+            return HttpResponseBadRequest('Parâmetro de ID inválido.')
+        if property_id is None:
+            return HttpResponseBadRequest('Parâmetro de ID inválido.')
         meeting_point = request.POST.get('meeting_point', 'No próprio imóvel')
 
         prop = get_object_or_404(Property, pk=property_id)
@@ -1654,10 +1756,6 @@ def visit_create_from_lead_view(request, lead_id):
 @require_POST
 def visit_update_status_view(request, visit_id):
     """Atualiza o ciclo de vida da visita (confirmar, concluir com feedback, cancelar ou no_show)."""
-    visit = get_object_or_404(PropertyVisit.objects.select_related('lead', 'visit_property', 'agent'), pk=visit_id)
-    if not can_access_visit(request.user, visit):
-        raise Http404("Visita não encontrada na sua carteira.")
-
     safe_ref = get_safe_redirect_url(request, request.META.get('HTTP_REFERER'), reverse('visit_schedule'))
     wants_json = 'application/json' in request.headers.get('Accept', '')
 
@@ -1679,42 +1777,51 @@ def visit_update_status_view(request, visit_id):
         messages.error(request, err_msg)
         return redirect(safe_ref)
 
-    if visit.status in ('completed', 'canceled', 'no_show'):
-        err_msg = (
-            f'Esta visita já está com status "{visit.get_status_display()}" '
-            'e não pode ser alterada novamente.'
-        )
-        if wants_json:
-            return JsonResponse({'error': err_msg}, status=400)
-        messages.error(request, err_msg)
-        return redirect(safe_ref)
-
-    update_fields = ['status', 'updated_at']
-    visit.status = target_status
-
-    if target_status == 'completed':
-        raw_rating = (request.POST.get('client_rating') or '').strip()
-        if raw_rating:
-            try:
-                rating_val = int(raw_rating)
-                if 1 <= rating_val <= 5:
-                    visit.client_rating = rating_val
-                    update_fields.append('client_rating')
-            except (TypeError, ValueError):
-                pass
-
-        for text_field in ('feedback_notes', 'proposal_details', 'rejection_reason'):
-            if text_field in request.POST:
-                text_val = (request.POST.get(text_field) or '').strip()
-                if text_val:
-                    setattr(visit, text_field, text_val)
-                    update_fields.append(text_field)
-
-        if 'will_make_proposal' in request.POST:
-            visit.will_make_proposal = parse_strict_bool(request.POST.get('will_make_proposal'), default=False)
-            update_fields.append('will_make_proposal')
-
     with transaction.atomic():
+        visit = (
+            PropertyVisit.objects.select_for_update()
+            .select_related('lead', 'visit_property', 'agent')
+            .filter(pk=visit_id)
+            .first()
+        )
+        if visit is None or not can_access_visit(request.user, visit):
+            raise Http404("Visita não encontrada na sua carteira.")
+
+        if visit.status in ('completed', 'canceled', 'no_show'):
+            err_msg = (
+                f'Esta visita já está com status "{visit.get_status_display()}" '
+                'e não pode ser alterada novamente.'
+            )
+            if wants_json:
+                return JsonResponse({'error': err_msg}, status=400)
+            messages.error(request, err_msg)
+            return redirect(safe_ref)
+
+        update_fields = ['status', 'updated_at']
+        visit.status = target_status
+
+        if target_status == 'completed':
+            raw_rating = (request.POST.get('client_rating') or '').strip()
+            if raw_rating:
+                try:
+                    rating_val = int(raw_rating)
+                    if 1 <= rating_val <= 5:
+                        visit.client_rating = rating_val
+                        update_fields.append('client_rating')
+                except (TypeError, ValueError):
+                    pass
+
+            for text_field in ('feedback_notes', 'proposal_details', 'rejection_reason'):
+                if text_field in request.POST:
+                    text_val = (request.POST.get(text_field) or '').strip()
+                    if text_val:
+                        setattr(visit, text_field, text_val)
+                        update_fields.append(text_field)
+
+            if 'will_make_proposal' in request.POST:
+                visit.will_make_proposal = parse_strict_bool(request.POST.get('will_make_proposal'), default=False)
+                update_fields.append('will_make_proposal')
+
         visit.save(update_fields=update_fields)
 
         if target_status == 'completed':
@@ -1903,9 +2010,12 @@ def task_create_view(request):
         title = request.POST.get('title')
         task_type = request.POST.get('task_type', 'general')
         priority = request.POST.get('priority', 'medium')
-        assigned_to_id = request.POST.get('assigned_to')
-        lead_id = request.POST.get('lead_id')
-        property_id = request.POST.get('property_id')
+        try:
+            assigned_to_id = _parse_optional_positive_int(request.POST.get('assigned_to'), 'Responsável')
+            lead_id = _parse_optional_positive_int(request.POST.get('lead_id'), 'Lead')
+            property_id = _parse_optional_positive_int(request.POST.get('property_id'), 'Imóvel')
+        except ValueError:
+            return HttpResponseBadRequest('Parâmetro de ID inválido.')
         description = request.POST.get('description', '')
 
         try:
@@ -2024,13 +2134,18 @@ def dashboard_view(request):
     user = request.user
     is_manager = is_user_manager(user)
 
-    selected_agent_id = request.GET.get('agent', '').strip()
+    raw_selected_agent_id = request.GET.get('agent', '').strip()
+    try:
+        selected_agent_pk = _parse_optional_positive_int(raw_selected_agent_id, 'Corretor')
+    except ValueError:
+        return HttpResponseBadRequest('Parâmetro de ID inválido.')
+    selected_agent_id = str(selected_agent_pk) if selected_agent_pk is not None else ''
     trans_type_filter = request.GET.get('trans_type', 'all').strip()
 
     if is_manager:
-        if selected_agent_id:
-            leads_base_qs = PropertyLead.objects.filter(agent_id=selected_agent_id)
-            target_agent = User.objects.filter(id=selected_agent_id).first()
+        if selected_agent_pk is not None:
+            leads_base_qs = PropertyLead.objects.filter(agent_id=selected_agent_pk)
+            target_agent = User.objects.filter(id=selected_agent_pk).first()
         else:
             leads_base_qs = PropertyLead.objects.all()
             target_agent = None
@@ -2052,7 +2167,7 @@ def dashboard_view(request):
 
     won_month_q = Q(status='won') & (
         Q(closed_at__gte=start_of_month, closed_at__lt=end_of_month)
-        | Q(closed_at__isnull=True, updated_at__gte=start_of_month, updated_at__lt=end_of_month)
+        | Q(closed_at__isnull=True, created_at__gte=start_of_month, created_at__lt=end_of_month)
     )
     realized_value_expr = Coalesce('closed_value', 'budget')
 
@@ -2065,14 +2180,17 @@ def dashboard_view(request):
 
     filtered_kpis = leads_filtered_qs.aggregate(
         vgv_pipeline=Sum('budget', filter=Q(status='open')),
-        vgv_fechado_mes=Sum(realized_value_expr, filter=won_month_q),
+        vgv_realizado_mes=Sum('closed_value', filter=won_month_q & Q(closed_value__isnull=False)),
+        vgv_estimado_ganhos_mes=Sum('budget', filter=won_month_q & Q(closed_value__isnull=True)),
         ticket_medio=Avg(realized_value_expr, filter=Q(status='won')),
         total_leads_count=Count('id'),
         total_won=Count('id', filter=Q(status='won')),
         total_lost=Count('id', filter=Q(status='lost')),
     )
     vgv_pipeline = filtered_kpis['vgv_pipeline'] or Decimal('0.00')
-    vgv_fechado_mes = filtered_kpis['vgv_fechado_mes'] or Decimal('0.00')
+    vgv_realizado_mes = filtered_kpis['vgv_realizado_mes'] or Decimal('0.00')
+    vgv_estimado_ganhos_mes = filtered_kpis['vgv_estimado_ganhos_mes'] or Decimal('0.00')
+    vgv_fechado_mes = vgv_realizado_mes + vgv_estimado_ganhos_mes
     ticket_medio = filtered_kpis['ticket_medio'] or Decimal('0.00')
     total_leads_count = filtered_kpis['total_leads_count'] or 0
     total_won = filtered_kpis['total_won'] or 0
@@ -2086,10 +2204,12 @@ def dashboard_view(request):
             comissao_prevista += (budget_val * rate / Decimal('100')).quantize(Decimal('0.01'))
 
     comissao_realizada = Decimal('0.00')
+    comissao_estimada_ganhos = Decimal('0.00')
     for won_lead in leads_filtered_qs.filter(won_month_q).prefetch_related('interested_properties'):
-        rate = won_lead.effective_commission_rate
-        if rate > 0:
-            comissao_realizada += (won_lead.effective_closed_value * rate / Decimal('100')).quantize(Decimal('0.01'))
+        if won_lead.closed_value is not None and won_lead.commission_rate is not None:
+            comissao_realizada += won_lead.realized_commission_value
+        else:
+            comissao_estimada_ganhos += won_lead.estimated_commission_value
 
     if target_agent and hasattr(target_agent, 'profile') and target_agent.profile.monthly_goal is not None:
         meta_mensal = target_agent.profile.monthly_goal
@@ -2235,11 +2355,14 @@ def dashboard_view(request):
         'agents': agents,
 
         'vgv_pipeline': vgv_pipeline,
+        'vgv_realizado_mes': vgv_realizado_mes,
+        'vgv_estimado_ganhos_mes': vgv_estimado_ganhos_mes,
         'vgv_fechado_mes': vgv_fechado_mes,
         'vgv_vendas_mes': vgv_vendas_mes,
         'vgv_locacao_mes': vgv_locacao_mes,
         'comissao_prevista': comissao_prevista,
         'comissao_realizada': comissao_realizada,
+        'comissao_estimada_ganhos': comissao_estimada_ganhos,
         'meta_mensal': meta_mensal,
         'has_meta_mensal': meta_mensal > 0,
         'meta_mensal_input': format_brl(meta_mensal) if meta_mensal > 0 else '',
@@ -2424,22 +2547,41 @@ def lead_webhook_ingest_view(request):
             'duplicate': True,
             'idempotent_replay': True,
             'event_id': external_event_id,
-            'lead_id': existing_lead.id,
-            'title': existing_lead.title,
-            'assigned_agent': existing_lead.agent.username if existing_lead.agent else None,
-            'assigned_agent_name': existing_lead.agent.get_full_name() if existing_lead.agent else None,
+            'lead_id': existing_lead.id if existing_lead else existing_delivery.lead_id_snapshot,
+            'lead_deleted': (existing_lead is None),
+            'title': existing_lead.title if existing_lead else None,
+            'assigned_agent': existing_lead.agent.username if (existing_lead and existing_lead.agent) else None,
+            'assigned_agent_name': existing_lead.agent.get_full_name() if (existing_lead and existing_lead.agent) else None,
             'property_linked': matched_property.code if matched_property else None,
-            'stage': existing_lead.stage.name if existing_lead.stage else None,
+            'stage': existing_lead.stage.name if (existing_lead and existing_lead.stage) else None,
         }, status=200)
+
+    def _check_existing_delivery_or_conflict(existing_delivery):
+        if existing_delivery is None:
+            return None
+        if existing_delivery.payload_hash and existing_delivery.payload_hash != payload_hash:
+            return JsonResponse(
+                {'error': 'Conflito de idempotência: chave já utilizada com payload diferente.'},
+                status=409,
+            )
+        if (
+            existing_delivery.status == 'processed'
+            or existing_delivery.lead_id is not None
+            or existing_delivery.lead_id_snapshot is not None
+        ):
+            return _build_replay_response(existing_delivery)
+        return None
 
     with transaction.atomic():
         existing = (
-            WebhookDelivery.objects.select_related('lead', 'lead__agent', 'lead__stage')
+            WebhookDelivery.objects.select_for_update()
+            .select_related('lead', 'lead__agent', 'lead__stage')
             .filter(source=source, external_event_id=external_event_id)
             .first()
         )
-        if existing and existing.lead:
-            return _build_replay_response(existing)
+        early_response = _check_existing_delivery_or_conflict(existing)
+        if early_response is not None:
+            return early_response
 
         pipeline = Pipeline.objects.filter(is_default=True).first() or Pipeline.objects.first()
         first_stage = Stage.objects.filter(pipeline=pipeline).order_by('order').first() if pipeline else None
@@ -2457,12 +2599,14 @@ def lead_webhook_ingest_view(request):
                     )
             except IntegrityError:
                 existing_race = (
-                    WebhookDelivery.objects.select_related('lead', 'lead__agent', 'lead__stage')
+                    WebhookDelivery.objects.select_for_update()
+                    .select_related('lead', 'lead__agent', 'lead__stage')
                     .filter(source=source, external_event_id=external_event_id)
                     .first()
                 )
-                if existing_race and existing_race.lead:
-                    return _build_replay_response(existing_race)
+                race_response = _check_existing_delivery_or_conflict(existing_race)
+                if race_response is not None:
+                    return race_response
                 delivery = existing_race
 
         assigned_agent = assign_lead_smart(property_obj=matched_property)
@@ -2536,7 +2680,9 @@ def lead_webhook_ingest_view(request):
 
         if delivery is not None:
             delivery.lead = lead
-            delivery.save(update_fields=['lead'])
+            delivery.lead_id_snapshot = lead.id
+            delivery.status = 'processed'
+            delivery.save(update_fields=['lead', 'lead_id_snapshot', 'status'])
 
     return JsonResponse({
         'success': True,
@@ -2562,6 +2708,12 @@ def _format_vrsync_number(val) -> str:
     if dec == dec.to_integral_value():
         return str(int(dec))
     return f'{dec:.2f}'
+
+
+def _format_vrsync_money_int(val) -> str:
+    """Formata valor monetário para VRSync como inteiro arredondado sem casas decimais."""
+    dec = val if isinstance(val, Decimal) else Decimal(str(val or '0'))
+    return str(int(dec.quantize(Decimal('1'), rounding=ROUND_HALF_UP)))
 
 
 def portal_property_image_view(request, image_id):
@@ -2639,6 +2791,7 @@ def portal_xml_feed_view(request):
         'rural': 'Residential / Farm Ranch',
     }
     portal_media_base = getattr(settings, 'PORTAL_MEDIA_BASE_URL', '').rstrip('/')
+    contact_email = getattr(settings, 'PORTAL_CONTACT_EMAIL', '') or 'contato@imobicrm.com.br'
 
     xml_lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -2647,7 +2800,7 @@ def portal_xml_feed_view(request):
         'xsi:schemaLocation="http://www.vivareal.com/schemas/1.0/VRSync http://xml.vivareal.com/vrsync.xsd">',
         '  <Header>',
         '    <Provider>ImobiCRM</Provider>',
-        '    <Email>contato@imobicrm.com.br</Email>',
+        f'    <Email>{xml_escape(contact_email)}</Email>',
         '    <ContactName>Equipe Comercial ImobiCRM</ContactName>',
         f'    <PublishDate>{timezone.now().strftime("%Y-%m-%dT%H:%M:%S")}</PublishDate>',
         '  </Header>',
@@ -2682,15 +2835,15 @@ def portal_xml_feed_view(request):
         xml_lines.append(f'        <PropertyType>{vrsync_prop_type}</PropertyType>')
         xml_lines.append(f'        <Description><![CDATA[{_safe_cdata(prop.description or "")}]]></Description>')
         if prop.transaction_type in ('sale', 'both'):
-            xml_lines.append(f'        <ListPrice currency="BRL">{_format_vrsync_number(prop.sale_price)}</ListPrice>')
+            xml_lines.append(f'        <ListPrice currency="BRL">{_format_vrsync_money_int(prop.sale_price)}</ListPrice>')
         if prop.transaction_type in ('rent', 'both'):
             xml_lines.append(
-                f'        <RentalPrice currency="BRL" period="Monthly">{_format_vrsync_number(prop.rental_price)}</RentalPrice>'
+                f'        <RentalPrice currency="BRL" period="Monthly">{_format_vrsync_money_int(prop.rental_price)}</RentalPrice>'
             )
         xml_lines.append(
-            f'        <PropertyAdministrationFee currency="BRL">{_format_vrsync_number(prop.condo_fee)}</PropertyAdministrationFee>'
+            f'        <PropertyAdministrationFee currency="BRL">{_format_vrsync_money_int(prop.condo_fee)}</PropertyAdministrationFee>'
         )
-        xml_lines.append(f'        <YearlyTax currency="BRL">{_format_vrsync_number(prop.iptu)}</YearlyTax>')
+        xml_lines.append(f'        <YearlyTax currency="BRL">{_format_vrsync_money_int(prop.iptu)}</YearlyTax>')
         xml_lines.append(f'        <LivingArea unit="square metres">{_format_vrsync_number(prop.usable_area)}</LivingArea>')
         xml_lines.append(f'        <LotArea unit="square metres">{_format_vrsync_number(prop.total_area)}</LotArea>')
         xml_lines.append(f'        <Bedrooms>{prop.bedrooms}</Bedrooms>')
@@ -2724,6 +2877,7 @@ def portal_xml_feed_view(request):
 
         xml_lines.append('      <ContactInfo>')
         xml_lines.append('        <Name>Equipe Comercial ImobiCRM</Name>')
+        xml_lines.append(f'        <Email>{xml_escape(contact_email)}</Email>')
         xml_lines.append('      </ContactInfo>')
         xml_lines.append('    </Listing>')
 
@@ -2746,6 +2900,7 @@ def whatsapp_template_list_view(request):
     templates_list = list(templates_qs.order_by('category', 'title'))
     whatsapp_page_config = {
         'agentName': request.user.get_full_name() or request.user.username,
+        'agentPhone': (request.user.profile.phone or '') if hasattr(request.user, 'profile') else '',
         'templates': [
             {
                 'id': tpl.id,
@@ -2841,6 +2996,7 @@ def whatsapp_template_delete_view(request, template_id):
 
 
 @login_required(login_url='crm_login')
+@require_POST
 def lead_template_message_view(request, lead_id, template_id):
     """Renderiza a mensagem de um template para o lead e redireciona direto ao WhatsApp"""
     lead = get_object_or_404(PropertyLead.objects.select_related('client', 'agent'), pk=lead_id)
@@ -3076,11 +3232,14 @@ def contact_edit_view(request, pk):
                 return redirect('contact_edit', pk=person.pk)
 
         prev_consent = person.lgpd_consent
+        prev_revoked_at = person.lgpd_revoked_at
+        regranted_after_revocation = False
         if 'lgpd_form_present' in request.POST or 'lgpd_consent' in request.POST:
             new_consent = parse_strict_bool(request.POST.get('lgpd_consent'), default=False)
             if not prev_consent and new_consent:
                 person.lgpd_consent_at = timezone.now()
                 person.lgpd_revoked_at = None
+                regranted_after_revocation = prev_revoked_at is not None
             elif prev_consent and not new_consent:
                 person.lgpd_revoked_at = timezone.now()
             person.lgpd_consent = new_consent
@@ -3095,6 +3254,13 @@ def contact_edit_view(request, pk):
             person.lgpd_origin = (request.POST.get('lgpd_origin') or request.POST.get('origin') or '').strip()
 
         person.save()
+        if regranted_after_revocation:
+            log_security_event(
+                action='lgpd_consent_regranted',
+                target=f'Person #{person.pk}',
+                details='Titular concedeu novamente o consentimento LGPD após revogação anterior via painel.',
+                request=request,
+            )
         messages.success(request, f'Contato "{person.name}" atualizado.')
         return redirect('contact_list')
 
@@ -3199,6 +3365,7 @@ def client_preferences_save_view(request, person_id):
         min_area_m2 = parse_brl_decimal(request.POST.get('min_area_m2'), default=Decimal('0.00'))
         min_bedrooms = _parse_strict_non_negative_int(request.POST.get('min_bedrooms'), 'Quartos mínimos', default=0)
         min_suites = _parse_strict_non_negative_int(request.POST.get('min_suites'), 'Suítes mínimas', default=0)
+        min_bathrooms = _parse_strict_non_negative_int(request.POST.get('min_bathrooms'), 'Banheiros mínimos', default=0)
         min_parking_spaces = _parse_strict_non_negative_int(
             request.POST.get('min_parking_spaces'), 'Vagas mínimas', default=0
         )
@@ -3220,6 +3387,7 @@ def client_preferences_save_view(request, person_id):
         'payment_method': pay_method,
         'min_bedrooms': min_bedrooms,
         'min_suites': min_suites,
+        'min_bathrooms': min_bathrooms,
         'min_parking_spaces': min_parking_spaces,
         'min_area_m2': min_area_m2,
         'pets_allowed': 'pets_allowed' in request.POST,
@@ -3288,6 +3456,7 @@ def contact_export_lgpd_view(request, pk):
             'leads__agent',
             'leads__interactions__user',
             'leads__visits__visit_property',
+            'leads__visits__key_movements',
             'leads__activities__assigned_to',
             'owned_properties',
         ),
@@ -3330,6 +3499,7 @@ def contact_export_lgpd_view(request, pk):
     leads_data = []
     interactions_data = []
     visits_data = []
+    key_movements_data = []
     activities_data = []
 
     for lead in leads_list:
@@ -3342,6 +3512,9 @@ def contact_export_lgpd_view(request, pk):
             'property_type': lead.property_type,
             'budget': str(lead.budget) if lead.budget is not None else None,
             'origin': lead.origin,
+            'notes': lead.notes,
+            'lost_reason': lead.lost_reason,
+            'loss_reason': lead.lost_reason,
             'agent': (lead.agent.get_full_name() or lead.agent.username) if lead.agent else None,
             'created_at': lead.created_at.isoformat(),
         })
@@ -3355,6 +3528,21 @@ def contact_export_lgpd_view(request, pk):
                 'created_at': interaction.created_at.isoformat(),
             })
         for visit in lead.visits.all():
+            visit_key_movements = [
+                {
+                    'id': km.id,
+                    'action': km.action,
+                    'notes': km.notes,
+                    'created_at': km.created_at.isoformat() if km.created_at else None,
+                }
+                for km in visit.key_movements.all()
+            ]
+            for km_dict in visit_key_movements:
+                key_movements_data.append({
+                    'visit_id': visit.id,
+                    'lead_id': lead.id,
+                    **km_dict,
+                })
             visits_data.append({
                 'id': visit.id,
                 'lead_id': lead.id,
@@ -3362,9 +3550,12 @@ def contact_export_lgpd_view(request, pk):
                 'property_title': visit.visit_property.title if visit.visit_property else None,
                 'scheduled_date': visit.scheduled_date.isoformat() if visit.scheduled_date else None,
                 'status': visit.status,
+                'meeting_point': visit.meeting_point,
+                'rejection_reason': visit.rejection_reason,
                 'feedback_notes': visit.feedback_notes,
                 'proposal_details': visit.proposal_details,
                 'key_notes': visit.key_notes,
+                'key_movements': visit_key_movements,
             })
         for activity in lead.activities.all():
             activities_data.append({
@@ -3411,6 +3602,7 @@ def contact_export_lgpd_view(request, pk):
         'leads': leads_data,
         'interactions': interactions_data,
         'visits': visits_data,
+        'key_movements': key_movements_data,
         'activities': activities_data,
         'owned_properties': owned_properties_data,
     }
@@ -3765,6 +3957,7 @@ def google_calendar_callback_view(request):
 
 
 @login_required(login_url='crm_login')
+@require_POST
 def google_calendar_sync_now_view(request):
     """Dispara sincronização manual imediata das visitas futuras para o Google Agenda"""
     from core.calendar_sync import initial_sync_future_visits

@@ -1632,7 +1632,7 @@ class Phase2ALGPDComplianceTests(TestCase):
         self.assertEqual(res_drawer.status_code, 200)
         self.assertNotContains(res_drawer, 'Script Secreto Autor Removido')
 
-        res_send = self.client.get(
+        res_send = self.client.post(
             reverse('lead_template_message', kwargs={'lead_id': lead_b.id, 'template_id': private_tpl.id})
         )
         self.assertEqual(res_send.status_code, 404)
@@ -2036,18 +2036,25 @@ class Phase2BIntegrationsConcurrencyHTTPTests(TestCase):
         task.refresh_from_db()
         self.assertTrue(task.is_completed)
 
-        # WhatsApp com telefone inválido NÃO grava InteractionLog
+        # GET em lead_template_message agora exige POST (405 sem gravar InteractionLog)
         logs_before = InteractionLog.objects.filter(lead=lead, action_type='whatsapp_sent').count()
-        res_wa_invalid = self.client.get(
+        self.assertEqual(
+            self.client.get(reverse('lead_template_message', kwargs={'lead_id': lead.id, 'template_id': tpl.id})).status_code,
+            405,
+        )
+        self.assertEqual(InteractionLog.objects.filter(lead=lead, action_type='whatsapp_sent').count(), logs_before)
+
+        # WhatsApp com telefone inválido via POST NÃO grava InteractionLog
+        res_wa_invalid = self.client.post(
             reverse('lead_template_message', kwargs={'lead_id': lead.id, 'template_id': tpl.id})
         )
         self.assertEqual(res_wa_invalid.status_code, 302)
         self.assertEqual(InteractionLog.objects.filter(lead=lead, action_type='whatsapp_sent').count(), logs_before)
 
-        # Com telefone válido redireciona e registra abertura/início de contato
+        # Com telefone válido via POST redireciona e registra abertura/início de contato
         person_no_phone.phone = '(98) 98111-2233'
         person_no_phone.save()
-        res_wa_ok = self.client.get(
+        res_wa_ok = self.client.post(
             reverse('lead_template_message', kwargs={'lead_id': lead.id, 'template_id': tpl.id})
         )
         self.assertEqual(res_wa_ok.status_code, 302)
@@ -2197,6 +2204,8 @@ class Phase2BIntegrationsConcurrencyHTTPTests(TestCase):
         self.assertEqual(len(listings), 1)
         self.assertEqual(listings[0].findtext('vr:ListingID', default='', namespaces=ns), 'VRS001')
         self.assertEqual(listings[0].findtext('vr:TransactionType', default='', namespaces=ns), 'For Sale')
+        self.assertEqual(listings[0].findtext('vr:Details/vr:ListPrice', default='', namespaces=ns), '1450000')
+        self.assertTrue(listings[0].findtext('vr:ContactInfo/vr:Email', default='', namespaces=ns))
         media_item = listings[0].find('vr:Media/vr:Item', ns)
         self.assertIsNotNone(media_item)
         media_url = media_item.text or ''
@@ -2289,7 +2298,7 @@ class Phase3ABackendPerformanceTests(TestCase):
         self.assertFalse(loader.detect_conflicts())
         leaves = loader.graph.leaf_nodes('core')
         self.assertEqual(len(leaves), 1)
-        self.assertEqual(leaves[0][1], '0021_fase4a_document_textfield_and_key_custody_backfill')
+        self.assertEqual(leaves[0][1], '0022_fase4b_pending_calendar_and_webhook_terminal')
 
         # Nenhuma migração posterior à 0003 deve usar default=1 em Pipeline/Stage ou DeleteModel em entidades core
         protected_models = {'person', 'pipeline', 'stage', 'property', 'propertylead', 'propertyvisit'}
@@ -3402,6 +3411,843 @@ class Phase4AProductionBlockersTests(TestCase):
         cal_admin.save_model(req_b, cal_b, form=None, change=True)
         cal_b.refresh_from_db()
         self.assertEqual(cal_b.user_id, self.agent_b.id)
+
+
+class Phase4BIntegrityAndConcurrencyTests(TestCase):
+    """Testes de aceite da Fase 4B (A8-A9, A13, A18-A23, M3, M5-M6, M8, M11-M12, M14-M15, M18)."""
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+
+        self.superuser = User.objects.create_superuser(
+            username='p4b_super',
+            email='p4b_super@exemplo.com',
+            password='StrongPassword!123',
+        )
+        UserProfile.objects.create(user=self.superuser, role='manager', is_approved=True)
+
+        self.manager = User.objects.create_user(
+            username='p4b_manager',
+            password='StrongPassword!123',
+            first_name='Gestor',
+        )
+        UserProfile.objects.create(user=self.manager, role='manager', is_approved=True)
+
+        self.agent_a = User.objects.create_user(
+            username='p4b_agent_a',
+            password='StrongPassword!123',
+            first_name='Corretor A',
+        )
+        UserProfile.objects.create(
+            user=self.agent_a,
+            role='agent',
+            is_approved=True,
+            phone='(98) 98888-1111',
+        )
+
+        self.agent_b = User.objects.create_user(
+            username='p4b_agent_b',
+            password='StrongPassword!123',
+            first_name='Corretor B',
+        )
+        UserProfile.objects.create(user=self.agent_b, role='agent', is_approved=True)
+
+        self.pipeline = Pipeline.objects.create(name='Funil Fase 4B', is_default=True)
+        self.stage_open = Stage.objects.create(pipeline=self.pipeline, name='1. Novo Lead', order=1, stage_type='open')
+        self.stage_visit = Stage.objects.create(pipeline=self.pipeline, name='2. Visita', order=2, stage_type='open')
+        self.stage_won = Stage.objects.create(pipeline=self.pipeline, name='5. Fechado (Ganho)', order=5, stage_type='won')
+        self.stage_lost = Stage.objects.create(pipeline=self.pipeline, name='6. Perdido', order=6, stage_type='lost')
+
+    def tearDown(self):
+        cache.clear()
+
+    @override_settings(WEBHOOK_API_KEY='fase4b-webhook-secret')
+    def test_a20_webhook_terminal_replay_after_lead_deletion_and_409_conflict(self):
+        from core.models import WebhookDelivery
+
+        payload_1 = {
+            'name': 'Lead Terminal A20',
+            'phone': '98981119900',
+            'origin': 'portal_zap',
+            'notes': 'Interesse apartamento Calhau',
+        }
+        res_1 = self.client.post(
+            reverse('webhook_lead_ingest'),
+            data=json.dumps(payload_1),
+            content_type='application/json',
+            HTTP_X_API_KEY='fase4b-webhook-secret',
+            HTTP_IDEMPOTENCY_KEY='k-term-1',
+        )
+        self.assertEqual(res_1.status_code, 201)
+        data_1 = res_1.json()
+        self.assertTrue(data_1['success'])
+        created_lead_id = data_1['lead_id']
+        self.assertTrue(PropertyLead.objects.filter(pk=created_lead_id).exists())
+
+        # Exclui o PropertyLead criado, preservando estado terminal em WebhookDelivery
+        PropertyLead.objects.filter(pk=created_lead_id).delete()
+        self.assertFalse(PropertyLead.objects.filter(pk=created_lead_id).exists())
+        delivery = WebhookDelivery.objects.get(external_event_id='k-term-1')
+        self.assertEqual(delivery.status, 'processed')
+        self.assertEqual(delivery.lead_id_snapshot, created_lead_id)
+
+        # Reenvia mesma chave + mesmo payload -> HTTP 200 idempotente sem recriar lead
+        res_replay = self.client.post(
+            reverse('webhook_lead_ingest'),
+            data=json.dumps(payload_1),
+            content_type='application/json',
+            HTTP_X_API_KEY='fase4b-webhook-secret',
+            HTTP_IDEMPOTENCY_KEY='k-term-1',
+        )
+        self.assertEqual(res_replay.status_code, 200)
+        data_replay = res_replay.json()
+        self.assertTrue(data_replay['duplicate'])
+        self.assertTrue(data_replay['idempotent_replay'])
+        self.assertTrue(data_replay['lead_deleted'])
+        self.assertEqual(data_replay['lead_id'], created_lead_id)
+        self.assertEqual(PropertyLead.objects.filter(title__icontains='Lead Terminal A20').count(), 0)
+
+        # Mesma chave com payload diferente -> HTTP 409 Conflict
+        payload_conflict = {
+            'name': 'Outro Cliente Conflito',
+            'phone': '98989998877',
+            'origin': 'portal_zap',
+        }
+        res_conflict = self.client.post(
+            reverse('webhook_lead_ingest'),
+            data=json.dumps(payload_conflict),
+            content_type='application/json',
+            HTTP_X_API_KEY='fase4b-webhook-secret',
+            HTTP_IDEMPOTENCY_KEY='k-term-1',
+        )
+        self.assertEqual(res_conflict.status_code, 409)
+
+    def test_a19_drf_atomic_lead_creation_and_stage_status_transitions(self):
+        from core.models import InteractionLog
+
+        person = Person.objects.create(
+            name='Cliente DRF A19',
+            phone='98982221100',
+            assigned_agent=self.agent_a,
+        )
+        self.client.force_login(self.agent_a)
+
+        # 1. POST /api/leads/ já na etapa 'won' cria lead sincronizado
+        res_create_won = self.client.post(
+            '/api/leads/',
+            data=json.dumps({
+                'title': 'Lead Criado Ganho DRF',
+                'client': person.id,
+                'pipeline': self.pipeline.id,
+                'stage': self.stage_won.id,
+                'closed_value': '750000.00',
+                'commission_rate': '5.00',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_create_won.status_code, 201)
+        lead_won_created = PropertyLead.objects.get(pk=res_create_won.json()['id'])
+        self.assertEqual(lead_won_created.status, 'won')
+        self.assertIsNotNone(lead_won_created.closed_at)
+
+        # 2. Cria lead aberto e move etapa via PATCH /api/leads/<id>/
+        lead = PropertyLead.objects.create(
+            title='Lead Transicoes DRF',
+            client=person,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+            status='open',
+        )
+        res_move_open = self.client.patch(
+            f'/api/leads/{lead.id}/',
+            data=json.dumps({'stage': self.stage_visit.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_move_open.status_code, 200)
+        lead.refresh_from_db()
+        self.assertEqual(lead.stage_id, self.stage_visit.id)
+        self.assertEqual(lead.status, 'open')
+        self.assertIsNone(lead.closed_at)
+
+        stage_logs = InteractionLog.objects.filter(lead=lead, action_type='stage_change')
+        self.assertEqual(stage_logs.count(), 1)
+        self.assertIn(f"Movido de '{self.stage_open.name}' para '{self.stage_visit.name}'", stage_logs.first().content)
+
+        # 3. PATCH para etapa 'won' preenche status='won' e closed_at; reabrir zera closed_at e lost_reason
+        res_patch_won = self.client.patch(
+            f'/api/leads/{lead.id}/',
+            data=json.dumps({'stage': self.stage_won.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_patch_won.status_code, 200)
+        lead.refresh_from_db()
+        self.assertEqual(lead.status, 'won')
+        self.assertIsNotNone(lead.closed_at)
+
+        res_reopen = self.client.patch(
+            f'/api/leads/{lead.id}/',
+            data=json.dumps({'stage': self.stage_open.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_reopen.status_code, 200)
+        lead.refresh_from_db()
+        self.assertEqual(lead.status, 'open')
+        self.assertIsNone(lead.closed_at)
+        self.assertEqual(lead.lost_reason, '')
+
+        # 4. PATCH mudando apenas status='lost' com lost_reason resolve etapa 'lost', sincroniza stage e registra log
+        res_only_status = self.client.patch(
+            f'/api/leads/{lead.id}/',
+            data=json.dumps({'status': 'lost', 'lost_reason': 'Desistiu da compra'}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_only_status.status_code, 200)
+        lead.refresh_from_db()
+        self.assertEqual(lead.status, 'lost')
+        self.assertEqual(lead.stage_id, self.stage_lost.id)
+        self.assertIsNotNone(lead.closed_at)
+        self.assertEqual(lead.lost_reason, 'Desistiu da compra')
+
+        last_stage_log = InteractionLog.objects.filter(lead=lead, action_type='stage_change').order_by('-id').first()
+        self.assertIsNotNone(last_stage_log)
+        self.assertIn(f"Movido de '{self.stage_open.name}' para '{self.stage_lost.name}'", last_stage_log.content)
+
+    def test_a23_vrsync_strict_integer_money_and_required_contact_email(self):
+        import re
+        import xml.etree.ElementTree as ET
+        from decimal import Decimal
+
+        Property.objects.create(
+            code='VRS4B-SALE',
+            title='Casa Venda VRSync',
+            transaction_type='sale',
+            sale_price=Decimal('500000.40'),
+            condo_fee=Decimal('650.25'),
+            iptu=Decimal('1200.75'),
+            neighborhood='Calhau',
+            status='available',
+            captured_by=self.agent_a,
+        )
+        Property.objects.create(
+            code='VRS4B-RENT',
+            title='Apto Locacao VRSync',
+            transaction_type='rent',
+            rental_price=Decimal('2500.60'),
+            condo_fee=Decimal('650.25'),
+            iptu=Decimal('1200.75'),
+            neighborhood='Renascenca',
+            status='available',
+            captured_by=self.agent_a,
+        )
+        Property.objects.create(
+            code='VRS4B-BOTH',
+            title='Sala Mista VRSync',
+            transaction_type='both',
+            sale_price=Decimal('500000.40'),
+            rental_price=Decimal('2500.60'),
+            condo_fee=Decimal('650.25'),
+            iptu=Decimal('1200.75'),
+            neighborhood='Centro',
+            status='available',
+            captured_by=self.agent_a,
+        )
+
+        res = self.client.get(reverse('portal_xml_feed') + '?format=xml')
+        self.assertEqual(res.status_code, 200)
+        root = ET.fromstring(res.content.decode('utf-8'))
+        ns = {'vr': 'http://www.vivareal.com/schemas/1.0/VRSync'}
+        listings = root.findall('vr:Listings/vr:Listing', ns)
+        self.assertEqual(len(listings), 3)
+
+        by_id = {item.findtext('vr:ListingID', default='', namespaces=ns): item for item in listings}
+        for listing_id, listing in by_id.items():
+            email = listing.findtext('vr:ContactInfo/vr:Email', default='', namespaces=ns)
+            self.assertTrue(email.strip(), f'<Email> ausente em <ContactInfo> para {listing_id}')
+
+            for tag in ('ListPrice', 'RentalPrice', 'PropertyAdministrationFee', 'YearlyTax'):
+                val_text = listing.findtext(f'vr:Details/vr:{tag}', default=None, namespaces=ns)
+                if val_text is not None:
+                    self.assertRegex(val_text, r'^\d+$', f'Tag {tag} não é inteiro estrito: {val_text}')
+                    self.assertNotIn('.', val_text)
+                    self.assertNotIn(',', val_text)
+
+        self.assertEqual(by_id['VRS4B-SALE'].findtext('vr:Details/vr:ListPrice', '', ns), '500000')
+        self.assertEqual(by_id['VRS4B-SALE'].findtext('vr:Details/vr:PropertyAdministrationFee', '', ns), '650')
+        self.assertEqual(by_id['VRS4B-SALE'].findtext('vr:Details/vr:YearlyTax', '', ns), '1201')
+        self.assertEqual(by_id['VRS4B-RENT'].findtext('vr:Details/vr:RentalPrice', '', ns), '2501')
+        self.assertEqual(by_id['VRS4B-BOTH'].findtext('vr:Details/vr:ListPrice', '', ns), '500000')
+        self.assertEqual(by_id['VRS4B-BOTH'].findtext('vr:Details/vr:RentalPrice', '', ns), '2501')
+
+    def test_a8_a9_m18_lgpd_portability_full_anonymization_pending_calendar_and_regrant(self):
+        from django.contrib import admin, messages as django_messages
+        from django.contrib.messages.storage.fallback import FallbackStorage
+        from django.contrib.sessions.middleware import SessionMiddleware
+        from django.test import RequestFactory
+        from core.admin import PersonAdmin, admin_anonymize_persons
+        from core.models import (
+            PendingCalendarDeletion,
+            PropertyKeyMovement,
+            withdraw_property_key,
+        )
+        from core.security import anonymize_person_lgpd
+
+        person = Person.objects.create(
+            name='Titular Completo LGPD',
+            email='titular.p4b@exemplo.com',
+            phone='98983339900',
+            assigned_agent=self.agent_a,
+            lgpd_consent=True,
+            lgpd_consent_at=timezone.now(),
+            lgpd_legal_basis='consent',
+        )
+        prop = Property.objects.create(
+            code='LGPD4B1',
+            title='Imovel LGPD 4B',
+            neighborhood='Calhau',
+            sale_price=700000,
+            captured_by=self.agent_a,
+        )
+        lead = PropertyLead.objects.create(
+            title='Lead LGPD 4B',
+            client=person,
+            pipeline=self.pipeline,
+            stage=self.stage_lost,
+            agent=self.agent_a,
+            status='lost',
+            notes='Observacao sensivel do lead',
+            lost_reason='Motivo sensivel de perda',
+            closed_at=timezone.now(),
+        )
+        visit = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop,
+            agent=self.agent_a,
+            scheduled_date=timezone.now() + timedelta(days=1),
+            status='confirmed',
+            meeting_point='Portaria bloco C',
+            rejection_reason='Achou cozinha pequena',
+            feedback_notes='Cliente gostou da vista',
+            proposal_details='Propôs 650k à vista',
+            key_notes='Retirar com porteiro',
+            google_event_id='lgpd-gcal-evt-4b-1',
+        )
+        withdraw_property_key(
+            prop,
+            holder=self.agent_a,
+            actor=self.agent_a,
+            visit=visit,
+            notes='Movimentacao chave titular especifico',
+        )
+
+        # 1. Portabilidade antes da anonimização
+        self.client.force_login(self.manager)
+        res_export = self.client.get(reverse('contact_export_lgpd', kwargs={'pk': person.id}))
+        self.assertEqual(res_export.status_code, 200)
+        export_json = res_export.json()
+        self.assertEqual(export_json['leads'][0]['notes'], 'Observacao sensivel do lead')
+        self.assertEqual(export_json['leads'][0]['lost_reason'], 'Motivo sensivel de perda')
+        self.assertEqual(export_json['leads'][0]['loss_reason'], 'Motivo sensivel de perda')
+        self.assertEqual(export_json['visits'][0]['meeting_point'], 'Portaria bloco C')
+        self.assertEqual(export_json['visits'][0]['rejection_reason'], 'Achou cozinha pequena')
+        self.assertEqual(len(export_json['visits'][0]['key_movements']), 1)
+        self.assertEqual(export_json['visits'][0]['key_movements'][0]['notes'], 'Movimentacao chave titular especifico')
+        self.assertEqual(len(export_json['key_movements']), 1)
+        self.assertEqual(export_json['key_movements'][0]['notes'], 'Movimentacao chave titular especifico')
+
+        # 2. Anonimização com Google Calendar indisponível limpa campos locais + cria PendingCalendarDeletion
+        with patch('core.calendar_sync.get_calendar_service_for_user', return_value=(None, None)):
+            anonymize_person_lgpd(person, actor=self.manager)
+
+        visit.refresh_from_db()
+        self.assertIsNone(visit.meeting_point)
+        self.assertIsNone(visit.rejection_reason)
+        self.assertIsNone(visit.feedback_notes)
+        self.assertIsNone(visit.proposal_details)
+        self.assertIsNone(visit.key_notes)
+        self.assertFalse(
+            PropertyKeyMovement.objects.filter(visit=visit).exclude(notes='').exists()
+        )
+        self.assertTrue(
+            PendingCalendarDeletion.objects.filter(
+                user=self.agent_a,
+                visit=visit,
+                google_event_id='lgpd-gcal-evt-4b-1',
+                reason='lgpd_anonymization',
+                resolved=False,
+            ).exists()
+        )
+
+        # 3. Admin action admin_anonymize_persons emite WARNING quando há pendência no Google Calendar
+        person_adm = Person.objects.create(
+            name='Titular Admin Warning',
+            phone='98983339911',
+            assigned_agent=self.agent_a,
+        )
+        lead_adm = PropertyLead.objects.create(
+            title='Lead Admin Warning',
+            client=person_adm,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+        PropertyVisit.objects.create(
+            lead=lead_adm,
+            visit_property=prop,
+            agent=self.agent_a,
+            scheduled_date=timezone.now() + timedelta(days=2),
+            status='confirmed',
+            google_event_id='lgpd-gcal-admin-warn',
+        )
+        rf = RequestFactory()
+        req = rf.post('/admin/core/person/')
+        req.user = self.manager
+        SessionMiddleware(lambda r: None).process_request(req)
+        req.session.save()
+        msg_storage = FallbackStorage(req)
+        setattr(req, '_messages', msg_storage)
+
+        with patch('core.calendar_sync.get_calendar_service_for_user', return_value=(None, None)):
+            admin_anonymize_persons(
+                PersonAdmin(Person, admin.site),
+                req,
+                Person.objects.filter(pk=person_adm.pk),
+            )
+
+        emitted = list(msg_storage)
+        self.assertTrue(any(m.level == django_messages.WARNING for m in emitted))
+        self.assertFalse(any(m.level == django_messages.SUCCESS for m in emitted))
+
+        # 4. [A9] Reconcessão de consentimento via PATCH /api/persons/<id>/
+        t_grant = timezone.now() - timedelta(days=5)
+        t_revoke = timezone.now() - timedelta(days=2)
+        t_regrant = timezone.now()
+
+        person_consent = Person.objects.create(
+            name='Titular Reconcessao A9',
+            phone='98983339922',
+            assigned_agent=self.agent_a,
+            lgpd_consent=False,
+        )
+        self.client.force_login(self.agent_a)
+
+        with patch('core.views.timezone.now', return_value=t_grant):
+            res_grant = self.client.patch(
+                f'/api/persons/{person_consent.id}/',
+                data=json.dumps({'lgpd_consent': True}),
+                content_type='application/json',
+            )
+        self.assertEqual(res_grant.status_code, 200)
+        person_consent.refresh_from_db()
+        self.assertTrue(person_consent.lgpd_consent)
+        self.assertEqual(person_consent.lgpd_consent_at, t_grant)
+        self.assertIsNone(person_consent.lgpd_revoked_at)
+
+        with patch('core.views.timezone.now', return_value=t_revoke):
+            res_revoke = self.client.patch(
+                f'/api/persons/{person_consent.id}/',
+                data=json.dumps({'lgpd_consent': False}),
+                content_type='application/json',
+            )
+        self.assertEqual(res_revoke.status_code, 200)
+        person_consent.refresh_from_db()
+        self.assertFalse(person_consent.lgpd_consent)
+        self.assertEqual(person_consent.lgpd_consent_at, t_grant)
+        self.assertEqual(person_consent.lgpd_revoked_at, t_revoke)
+
+        with patch('core.views.timezone.now', return_value=t_regrant):
+            res_regrant = self.client.patch(
+                f'/api/persons/{person_consent.id}/',
+                data=json.dumps({'lgpd_consent': True}),
+                content_type='application/json',
+            )
+        self.assertEqual(res_regrant.status_code, 200)
+        person_consent.refresh_from_db()
+        self.assertTrue(person_consent.lgpd_consent)
+        self.assertGreater(person_consent.lgpd_consent_at, t_grant)
+        self.assertEqual(person_consent.lgpd_consent_at, t_regrant)
+        self.assertIsNone(person_consent.lgpd_revoked_at)
+        self.assertTrue(
+            SecurityAuditLog.objects.filter(
+                action='lgpd_consent_regranted',
+                target=f'Person #{person_consent.id}',
+            ).exists()
+        )
+
+    def test_m6_activity_is_today_uses_local_timezone(self):
+        from datetime import datetime, timezone as dt_timezone
+        from zoneinfo import ZoneInfo
+
+        sp_tz = ZoneInfo('America/Sao_Paulo')
+        fake_now_utc = datetime(2026, 12, 2, 1, 30, 0, tzinfo=dt_timezone.utc)  # 2026-12-01 22:30-03:00
+
+        task_today = Activity.objects.create(
+            title='Tarefa Fim da Noite SP',
+            due_date=datetime(2026, 12, 1, 23, 0, 0, tzinfo=sp_tz),  # 2026-12-02 02:00Z
+            assigned_to=self.agent_a,
+        )
+        task_tomorrow = Activity.objects.create(
+            title='Tarefa Dia Seguinte SP',
+            due_date=datetime(2026, 12, 2, 10, 0, 0, tzinfo=sp_tz),
+            assigned_to=self.agent_a,
+        )
+
+        with timezone.override(sp_tz), patch('django.utils.timezone.now', return_value=fake_now_utc):
+            self.assertTrue(task_today.is_today)
+            self.assertFalse(task_tomorrow.is_today)
+
+    def test_a22_key_custody_bound_to_active_visit(self):
+        from core.models import (
+            KeyCustodyConflictError,
+            return_property_key,
+            withdraw_property_key,
+        )
+
+        person = Person.objects.create(name='Cliente Chaves A22', phone='98984440011', assigned_agent=self.agent_a)
+        lead = PropertyLead.objects.create(
+            title='Lead Chaves A22',
+            client=person,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+        prop = Property.objects.create(
+            code='KEYA22',
+            title='Casa Chaves A22',
+            neighborhood='Calhau',
+            captured_by=self.agent_a,
+        )
+        visit_1 = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop,
+            agent=self.agent_a,
+            scheduled_date=timezone.now() + timedelta(hours=2),
+            status='confirmed',
+        )
+        visit_2 = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop,
+            agent=self.agent_a,
+            scheduled_date=timezone.now() + timedelta(days=1),
+            status='scheduled',
+        )
+
+        withdraw_property_key(prop, holder=self.agent_a, actor=self.agent_a, visit=visit_1)
+
+        with self.assertRaises(KeyCustodyConflictError):
+            return_property_key(prop, actor=self.agent_a, visit=visit_2)
+
+        # Devolução sem passar visita dá baixa em visit_1 automaticamente
+        return_property_key(prop, actor=self.agent_a, visit=None)
+        visit_1.refresh_from_db()
+        visit_2.refresh_from_db()
+        self.assertEqual(visit_1.key_status, 'returned')
+        self.assertNotEqual(visit_2.key_status, 'returned')
+
+        # Nova retirada em visit_1 e devolução informando visit=visit_1
+        withdraw_property_key(prop, holder=self.agent_a, actor=self.agent_a, visit=visit_1)
+        return_property_key(prop, actor=self.agent_a, visit=visit_1)
+        visit_1.refresh_from_db()
+        self.assertEqual(visit_1.key_status, 'returned')
+
+    def test_a13_m15_image_upload_guards_and_storage_rollback(self):
+        from io import BytesIO
+        from PIL import Image
+        from django.core.exceptions import ValidationError
+        from django.core.files.storage import default_storage
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from core.models import PropertyImage
+        from core.models.properties import validate_and_process_property_image
+
+        # 1. Arquivo > 10MB rejeita pelo atributo size sem ler stream
+        class OversizedStream:
+            name = 'gigante.jpg'
+            size = 11 * 1024 * 1024
+
+            def read(self, *args, **kwargs):
+                raise AssertionError('Stream > 10MB não deveria ser lido em memória.')
+
+            def chunks(self, *args, **kwargs):
+                raise AssertionError('Chunks de stream > 10MB não deveriam ser lidos em memória.')
+
+        with self.assertRaises(ValidationError):
+            validate_and_process_property_image(OversizedStream())
+
+        # 2. Cabeçalho acima de MAX_IMAGE_DIMENSION é rejeitado antes de Image.load()
+        png_buf = BytesIO()
+        Image.new('RGB', (120, 120), color=(20, 60, 180)).save(png_buf, format='PNG')
+        png_file = SimpleUploadedFile('grande_header.png', png_buf.getvalue(), content_type='image/png')
+        with (
+            patch('core.models.properties.MAX_IMAGE_DIMENSION', 100),
+            patch.object(Image.Image, 'load', side_effect=AssertionError('load() não deve ser chamado após rejeição no cabeçalho')),
+        ):
+            with self.assertRaises(ValidationError):
+                validate_and_process_property_image(png_file)
+
+        # 3. property_create_view com 1a foto válida + 2a inválida faz rollback e remove 1a foto do storage
+        jpg_buf = BytesIO()
+        Image.new('RGB', (64, 64), color=(15, 120, 90)).save(jpg_buf, format='JPEG')
+        valid_jpg = SimpleUploadedFile('foto1_valida.jpg', jpg_buf.getvalue(), content_type='image/jpeg')
+        invalid_file = SimpleUploadedFile('foto2_invalida.jpg', b'not-an-image', content_type='image/jpeg')
+
+        saved_paths = []
+        orig_save = default_storage.save
+
+        def _spy_save(name, content, max_length=None):
+            res_name = orig_save(name, content, max_length=max_length)
+            saved_paths.append(res_name)
+            return res_name
+
+        self.client.force_login(self.agent_a)
+        with patch.object(default_storage, 'save', side_effect=_spy_save):
+            res_create = self.client.post(
+                reverse('property_create'),
+                {
+                    'code': 'RBKIMG1',
+                    'title': 'Imovel Rollback Foto',
+                    'neighborhood': 'Calhau',
+                    'images': [valid_jpg, invalid_file],
+                },
+            )
+        self.assertEqual(res_create.status_code, 400)
+        self.assertFalse(Property.objects.filter(code='RBKIMG1').exists())
+        self.assertEqual(PropertyImage.objects.count(), 0)
+        self.assertEqual(len(saved_paths), 1)
+        self.assertFalse(default_storage.exists(saved_paths[0]))
+
+        # 4. Substituir imagem em PropertyImage existente remove o arquivo antigo no commit
+        prop_ok = Property.objects.create(
+            code='REPLIMG1',
+            title='Imovel Troca Foto',
+            neighborhood='Renascenca',
+            captured_by=self.agent_a,
+        )
+        buf_a = BytesIO()
+        Image.new('RGB', (50, 50), color=(200, 30, 30)).save(buf_a, format='JPEG')
+        pimg = PropertyImage.objects.create(
+            property=prop_ok,
+            image=SimpleUploadedFile('orig_a.jpg', buf_a.getvalue(), content_type='image/jpeg'),
+            is_featured=True,
+        )
+        old_name = pimg.image.name
+        self.assertTrue(pimg.image.storage.exists(old_name))
+
+        buf_b = BytesIO()
+        Image.new('RGB', (50, 50), color=(30, 200, 30)).save(buf_b, format='JPEG')
+        with self.captureOnCommitCallbacks(execute=True):
+            pimg.image = SimpleUploadedFile('nova_b.jpg', buf_b.getvalue(), content_type='image/jpeg')
+            pimg.save()
+
+        pimg.refresh_from_db()
+        self.assertNotEqual(pimg.image.name, old_name)
+        self.assertFalse(pimg.image.storage.exists(old_name))
+        self.assertTrue(pimg.image.storage.exists(pimg.image.name))
+
+    def test_m3_m5_m8_m11_m12_m14_a18_phase4b_ui_and_endpoint_hardening(self):
+        from datetime import datetime
+        from decimal import Decimal
+        from core.models import InteractionLog
+
+        person = Person.objects.create(
+            name='Cliente Integracao 4B',
+            phone='+55 98 98123-4567',
+            assigned_agent=self.agent_a,
+        )
+        person_intl = Person.objects.create(
+            name='Cliente Internacional 4B',
+            phone='+351 912 345 678',
+            assigned_agent=self.agent_a,
+        )
+        lead = PropertyLead.objects.create(
+            title='Lead Integracao 4B',
+            client=person,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+        prop = Property.objects.create(
+            code='INT4B01',
+            title='Apto Integracao 4B',
+            neighborhood='Calhau',
+            sale_price=500000,
+            captured_by=self.agent_a,
+        )
+        tpl = WhatsAppTemplate.objects.create(
+            title='Template 4B',
+            category='welcome',
+            content='Olá {nome_cliente}, contato {telefone_corretor}',
+            created_by=self.agent_a,
+        )
+
+        self.client.force_login(self.agent_a)
+
+        # [M3] GET em google_calendar_sync_now e lead_template_message -> 405
+        self.assertEqual(self.client.get(reverse('google_calendar_sync_now')).status_code, 405)
+        self.assertEqual(
+            self.client.get(reverse('lead_template_message', kwargs={'lead_id': lead.id, 'template_id': tpl.id})).status_code,
+            405,
+        )
+
+        # [M5] property_quick_create_view: falha de geração de código faz rollback do Person proprietário
+        with patch('core.views._generate_unique_property_code', return_value='INT4B01'):
+            res_quick = self.client.post(
+                reverse('property_quick_create'),
+                {
+                    'title': 'Imovel Quick Rollback',
+                    'transaction_type': 'sale',
+                    'property_type': 'apartment',
+                    'neighborhood': 'Calhau',
+                    'owner_name': 'Proprietario Rollback 4B',
+                    'owner_phone': '98987770099',
+                },
+            )
+        self.assertEqual(res_quick.status_code, 302)
+        self.assertFalse(Person.objects.filter(name='Proprietario Rollback 4B').exists())
+        self.assertFalse(Property.objects.filter(title='Imovel Quick Rollback').exists())
+
+        # [M5] IDs não numéricos retornam HTTP 400 (nunca 500)
+        self.client.force_login(self.manager)
+        self.assertEqual(self.client.get(reverse('visit_schedule') + '?agent=abc').status_code, 400)
+        self.assertEqual(
+            self.client.post(
+                reverse('visit_schedule_create'),
+                {
+                    'lead_id': 'abc',
+                    'property_id': str(prop.id),
+                    'scheduled_date_date': '2026-12-20',
+                    'scheduled_date_time': '10:00',
+                },
+            ).status_code,
+            400,
+        )
+        self.assertEqual(self.client.get(reverse('dashboard') + '?agent=abc').status_code, 400)
+        self.assertEqual(self.client.get(reverse('kanban') + '?agent_id=abc').status_code, 400)
+
+        # [M8] visit_update_status_view bloqueia segunda transição em visita finalizada e card expõe no_show
+        self.client.force_login(self.agent_a)
+        visit = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop,
+            agent=self.agent_a,
+            scheduled_date=timezone.now() + timedelta(days=1),
+            status='scheduled',
+        )
+        res_visits_html = self.client.get(reverse('visit_schedule'))
+        self.assertEqual(res_visits_html.status_code, 200)
+        self.assertContains(res_visits_html, 'name="action" value="no_show"')
+
+        res_complete = self.client.post(
+            reverse('visit_update_status', kwargs={'visit_id': visit.id}),
+            {'action': 'complete', 'client_rating': '5', 'feedback_notes': 'Excelente'},
+        )
+        self.assertEqual(res_complete.status_code, 302)
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, 'completed')
+        self.assertEqual(InteractionLog.objects.filter(lead=lead).count(), 1)
+
+        res_cancel_after = self.client.post(
+            reverse('visit_update_status', kwargs={'visit_id': visit.id}),
+            {'action': 'cancel'},
+            HTTP_ACCEPT='application/json',
+        )
+        self.assertEqual(res_cancel_after.status_code, 400)
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, 'completed')
+        self.assertEqual(InteractionLog.objects.filter(lead=lead).count(), 1)
+
+        # [M11] lead_drawer.html e client_preferences_save com min_bathrooms e opções unificadas
+        res_drawer = self.client.get(reverse('lead_detail_drawer', kwargs={'pk': lead.id}))
+        self.assertEqual(res_drawer.status_code, 200)
+        self.assertContains(res_drawer, 'value="exchange"')
+        self.assertContains(res_drawer, 'value="installments"')
+        self.assertContains(res_drawer, 'value="invest"')
+        self.assertContains(res_drawer, 'name="min_bathrooms"')
+
+        res_pref = self.client.post(
+            reverse('client_preferences_save', kwargs={'person_id': person.id}),
+            {
+                'transaction_type': 'invest',
+                'payment_method': 'exchange',
+                'min_bedrooms': '2',
+                'min_suites': '1',
+                'min_bathrooms': '3',
+                'min_parking_spaces': '2',
+            },
+        )
+        self.assertEqual(res_pref.status_code, 302)
+        pref = ClientPreference.objects.get(person=person)
+        self.assertEqual(pref.transaction_type, 'invest')
+        self.assertEqual(pref.payment_method, 'exchange')
+        self.assertEqual(pref.min_bathrooms, 3)
+
+        # [M12] contacts/detail.html preserva DDI sem prefixar 5555... e templates_whatsapp expõe telefone do corretor
+        res_det_br = self.client.get(reverse('contact_detail', kwargs={'pk': person.id}))
+        self.assertEqual(res_det_br.status_code, 200)
+        self.assertContains(res_det_br, 'https://wa.me/5598981234567')
+        self.assertNotContains(res_det_br, 'https://wa.me/555598981234567')
+
+        res_det_intl = self.client.get(reverse('contact_detail', kwargs={'pk': person_intl.id}))
+        self.assertEqual(res_det_intl.status_code, 200)
+        self.assertContains(res_det_intl, 'https://wa.me/351912345678')
+        self.assertNotContains(res_det_intl, 'https://wa.me/55351912345678')
+
+        res_tpl_list = self.client.get(reverse('whatsapp_template_list'))
+        self.assertEqual(res_tpl_list.status_code, 200)
+        self.assertContains(res_tpl_list, 'agentPhone')
+        self.assertContains(res_tpl_list, '{telefone_corretor}')
+
+        # [M14] reports_index dataset=contacts&transaction_type=both filtra corretamente contatos 'both'
+        person_both = Person.objects.create(
+            name='Contato Filtro Ambos 4B',
+            phone='98985550101',
+            assigned_agent=self.agent_a,
+        )
+        ClientPreference.objects.create(person=person_both, transaction_type='both')
+        person_buy = Person.objects.create(
+            name='Contato Filtro Compra 4B',
+            phone='98985550202',
+            assigned_agent=self.agent_a,
+        )
+        ClientPreference.objects.create(person=person_buy, transaction_type='buy')
+
+        res_rep = self.client.get(reverse('reports_index') + '?dataset=contacts&transaction_type=both')
+        self.assertEqual(res_rep.status_code, 200)
+        self.assertContains(res_rep, 'Contato Filtro Ambos 4B')
+        self.assertNotContains(res_rep, 'Contato Filtro Compra 4B')
+
+        # [A18] dashboard_view usa created_at (e não updated_at) para ganhos sem closed_at
+        now = timezone.now()
+        first_day_curr_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        prev_month_dt = first_day_curr_month - timedelta(days=5)
+        old_won_lead = PropertyLead.objects.create(
+            title='Ganho Mes Passado Sem ClosedAt',
+            client=person,
+            pipeline=self.pipeline,
+            stage=self.stage_won,
+            agent=self.agent_a,
+            budget=Decimal('400000.00'),
+            closed_value=Decimal('400000.00'),
+            commission_rate=Decimal('5.00'),
+            status='won',
+            closed_at=None,
+        )
+        PropertyLead.objects.filter(pk=old_won_lead.pk).update(created_at=prev_month_dt, updated_at=now)
+
+        res_dash = self.client.get(reverse('dashboard'))
+        self.assertEqual(res_dash.status_code, 200)
+        self.assertEqual(res_dash.context['vgv_fechado_mes'], Decimal('0.00'))
+        self.assertEqual(res_dash.context['comissao_realizada'], Decimal('0.00'))
+
+        # [A18] kanban.html expõe modal wonModalOpen com closed_value e commission_rate
+        res_kanban = self.client.get(reverse('kanban'))
+        self.assertEqual(res_kanban.status_code, 200)
+        self.assertContains(res_kanban, 'wonModalOpen')
+        self.assertContains(res_kanban, 'won-closed-value')
+        self.assertContains(res_kanban, 'won-commission-rate')
+        self.assertContains(res_kanban, 'closed_value')
+        self.assertContains(res_kanban, 'commission_rate')
+
 
 
 

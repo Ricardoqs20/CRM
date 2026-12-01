@@ -148,9 +148,21 @@ class WhatsAppTemplate(models.Model):
 
 class WebhookDelivery(models.Model):
     """Registro idempotente de entregas de webhooks de entrada"""
+    STATUS_CHOICES = [
+        ('processing', 'Em Processamento'),
+        ('processed', 'Processado'),
+    ]
+
     source = models.CharField(max_length=64, default='webhook', db_index=True, verbose_name='Origem / Canal')
     external_event_id = models.CharField(max_length=255, verbose_name='ID Externo / Idempotência')
     payload_hash = models.CharField(max_length=64, blank=True, default='', verbose_name='Hash do Payload')
+    status = models.CharField(
+        max_length=20,
+        choices=STATUS_CHOICES,
+        default='processing',
+        db_index=True,
+        verbose_name='Estado da Entrega',
+    )
     lead = models.ForeignKey(
         'core.PropertyLead',
         on_delete=models.SET_NULL,
@@ -158,6 +170,11 @@ class WebhookDelivery(models.Model):
         blank=True,
         related_name='webhook_deliveries',
         verbose_name='Lead Criado',
+    )
+    lead_id_snapshot = models.PositiveBigIntegerField(
+        null=True,
+        blank=True,
+        verbose_name='ID do Lead Criado (Snapshot)',
     )
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -171,6 +188,53 @@ class WebhookDelivery(models.Model):
 
     def __str__(self):
         return f"{self.source}:{self.external_event_id}"
+
+
+class PendingCalendarDeletion(models.Model):
+    """Pendência persistida para remoção posterior de evento no Google Calendar."""
+    REASON_CHOICES = [
+        ('lgpd_anonymization', 'Anonimização LGPD'),
+        ('agent_reassignment', 'Troca de Corretor'),
+        ('visit_canceled', 'Visita Cancelada / Excluída'),
+    ]
+
+    user = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name='pending_calendar_deletions',
+        verbose_name='Usuário',
+    )
+    visit = models.ForeignKey(
+        'core.PropertyVisit',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='pending_calendar_deletions',
+        verbose_name='Visita',
+    )
+    google_event_id = models.CharField(max_length=255, db_index=True, verbose_name='ID do Evento Google')
+    calendar_id = models.CharField(max_length=255, default='primary', verbose_name='ID do Calendário')
+    reason = models.CharField(
+        max_length=32,
+        choices=REASON_CHOICES,
+        default='agent_reassignment',
+        verbose_name='Motivo',
+    )
+    last_error = models.TextField(blank=True, default='', verbose_name='Último Erro')
+    attempts = models.PositiveIntegerField(default=1, verbose_name='Tentativas')
+    resolved = models.BooleanField(default=False, db_index=True, verbose_name='Resolvido')
+    resolved_at = models.DateTimeField(null=True, blank=True, verbose_name='Resolvido em')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Exclusão Pendente no Calendário'
+        verbose_name_plural = 'Exclusões Pendentes no Calendário'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        status_label = 'Resolvido' if self.resolved else 'Pendente'
+        return f"{self.user_id}:{self.google_event_id} ({self.reason} - {status_label})"
 
 
 class LeadRouterState(models.Model):

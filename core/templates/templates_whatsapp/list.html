@@ -245,6 +245,7 @@
         }
 
         const agentName = String(pageConfig.agentName || '');
+        const agentPhone = String(pageConfig.agentPhone || '');
         const templatesList = Array.isArray(pageConfig.templates) ? pageConfig.templates : [];
         const templateMap = {};
         templatesList.forEach(function (tpl) {
@@ -346,7 +347,8 @@
                     msg = msg.replace(/\{valor\}/gi, this.selectedPropertyValue);
                 }
                 msg = msg.replace(/\{corretor\}/gi, agentName)
-                         .replace(/\{nome_corretor\}/gi, agentName);
+                         .replace(/\{nome_corretor\}/gi, agentName)
+                         .replace(/\{telefone_corretor\}/gi, agentPhone);
                 return msg;
             },
 

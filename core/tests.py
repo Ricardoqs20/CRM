@@ -585,7 +585,7 @@ class DashboardAnalyticsTestCase(TestCase):
             status='sold',
         )
 
-        # Lead Ganho do Corretor 1 (R$ 600.000 com taxa de 5% do imóvel = R$ 30.000)
+        # Lead Ganho do Corretor 1 (R$ 600.000 realizado com taxa explícita de 5% = R$ 30.000)
         self.lead_won1 = PropertyLead.objects.create(
             title='Venda Apartamento Renascença',
             client=self.client1,
@@ -594,6 +594,8 @@ class DashboardAnalyticsTestCase(TestCase):
             agent=self.agent1,
             transaction_type='buy',
             budget=600000.00,
+            closed_value=Decimal('600000.00'),
+            commission_rate=Decimal('5.00'),
             origin='instagram_ads',
             status='won',
             closed_at=timezone.now()
@@ -615,7 +617,7 @@ class DashboardAnalyticsTestCase(TestCase):
             closed_at=timezone.now()
         )
 
-        # Lead Ganho do Corretor 2 (R$ 300.000 com taxa efetiva 4% = R$ 12.000)
+        # Lead Ganho do Corretor 2 sem closed_value explícito (estimado via budget R$ 300.000 * 4% = R$ 12.000)
         self.lead_won2 = PropertyLead.objects.create(
             title='Venda Casa Calhau',
             client=self.client3,
@@ -636,10 +638,14 @@ class DashboardAnalyticsTestCase(TestCase):
         response = self.client.get(reverse('dashboard'))
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.context['is_manager'])
-        # Deve somar VGV de todos os corretores (600k + 300k = 900k)
-        self.assertEqual(response.context['vgv_fechado_mes'], 900000.00)
-        # Comissão realizada real (5% de 600k + 4% de 300k = 42k)
-        self.assertEqual(response.context['comissao_realizada'], Decimal('42000.00'))
+        # Deve somar VGV de todos os corretores (600k realizado + 300k estimado = 900k)
+        self.assertEqual(response.context['vgv_realizado_mes'], Decimal('600000.00'))
+        self.assertEqual(response.context['vgv_estimado_ganhos_mes'], Decimal('300000.00'))
+        self.assertEqual(response.context['vgv_fechado_mes'], Decimal('900000.00'))
+        # Comissão realizada exige closed_value + commission_rate explícitos (5% de 600k = 30k);
+        # ganho sem closed_value entra separado em comissao_estimada_ganhos (4% de 300k = 12k)
+        self.assertEqual(response.context['comissao_realizada'], Decimal('30000.00'))
+        self.assertEqual(response.context['comissao_estimada_ganhos'], Decimal('12000.00'))
         # Ranking de corretores deve estar presente
         self.assertContains(response, 'Ranking & Produtividade da Equipe')
         self.assertContains(response, 'Lucas Corretor')
@@ -652,9 +658,10 @@ class DashboardAnalyticsTestCase(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertFalse(response.context['is_manager'])
         # Corretor 1 vê apenas os seus 600k (não os 900k globais)
-        self.assertEqual(response.context['vgv_fechado_mes'], 600000.00)
-        # Sua comissão pessoal pela taxa do imóvel (5% de 600k = 30k)
+        self.assertEqual(response.context['vgv_fechado_mes'], Decimal('600000.00'))
+        # Sua comissão realizada explícita (5% de 600k = 30k)
         self.assertEqual(response.context['comissao_realizada'], Decimal('30000.00'))
+        self.assertEqual(response.context['comissao_estimada_ganhos'], Decimal('0.00'))
         # Ranking da equipe não deve ser renderizado
         self.assertNotContains(response, '👑 Painel Exclusivo de Gestão')
 
@@ -2101,7 +2108,16 @@ class Phase1CAuditTestCase(TestCase):
         res_filled = self.client.get(reverse('dashboard'))
         self.assertEqual(res_filled.status_code, 200)
         self.assertEqual(res_filled.context['vgv_fechado_mes'], Decimal('450000.00'))
-        self.assertEqual(res_filled.context['comissao_realizada'], Decimal('18000.00'))
+        self.assertEqual(res_filled.context['comissao_realizada'], Decimal('0.00'))
+        self.assertEqual(res_filled.context['comissao_estimada_ganhos'], Decimal('18000.00'))
+
+        lead_won.commission_rate = Decimal('4.00')
+        lead_won.save(update_fields=['commission_rate', 'updated_at'])
+
+        res_realized = self.client.get(reverse('dashboard'))
+        self.assertEqual(res_realized.status_code, 200)
+        self.assertEqual(res_realized.context['comissao_realizada'], Decimal('18000.00'))
+        self.assertEqual(res_realized.context['comissao_estimada_ganhos'], Decimal('0.00'))
 
     def test_a19_atomic_stage_transition_rejects_cross_pipeline_and_preserves_closed_lead_on_visit(self):
         self.client.force_login(self.agent_a)

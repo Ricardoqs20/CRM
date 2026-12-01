@@ -21,32 +21,88 @@ MAX_IMAGE_PIXELS = 40_000_000
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 
+def _safe_delete_storage_file(storage, file_name):
+    """Remove o arquivo físico do storage tratando falhas de I/O sem interromper o fluxo."""
+    if not (storage and file_name):
+        return
+    try:
+        storage.delete(file_name)
+    except Exception as exc:
+        logger.warning('Falha ao remover arquivo de imagem %s do storage: %s', file_name, exc)
+
+
 def validate_and_process_property_image(uploaded_file):
     """Valida formato/dimensões/tamanho e normaliza imagem de imóvel para JPEG."""
     Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
+    file_size = getattr(uploaded_file, 'size', None)
+    if file_size is not None and file_size > MAX_IMAGE_FILE_SIZE:
+        raise ValidationError(
+            'Arquivo de imagem inválido ou maior que o limite permitido de 10 MB.'
+        )
+
     if hasattr(uploaded_file, 'seek'):
         uploaded_file.seek(0)
-    raw = uploaded_file.read()
+
+    buf = bytearray()
+    if hasattr(uploaded_file, 'chunks'):
+        for chunk in uploaded_file.chunks():
+            if not chunk:
+                continue
+            if len(buf) + len(chunk) > MAX_IMAGE_FILE_SIZE:
+                raise ValidationError(
+                    'Arquivo de imagem inválido ou maior que o limite permitido de 10 MB.'
+                )
+            buf.extend(chunk)
+    else:
+        while True:
+            chunk = uploaded_file.read(65536)
+            if not chunk:
+                break
+            if len(buf) + len(chunk) > MAX_IMAGE_FILE_SIZE:
+                raise ValidationError(
+                    'Arquivo de imagem inválido ou maior que o limite permitido de 10 MB.'
+                )
+            buf.extend(chunk)
+
+    raw = bytes(buf)
     if not raw or len(raw) > MAX_IMAGE_FILE_SIZE:
         raise ValidationError(
             'Arquivo de imagem inválido ou maior que o limite permitido de 10 MB.'
         )
 
     try:
-        with Image.open(BytesIO(raw)) as verify_img:
-            if verify_img.format not in ALLOWED_IMAGE_FORMATS:
+        with Image.open(BytesIO(raw)) as header_img:
+            if header_img.format not in ALLOWED_IMAGE_FORMATS:
                 raise ValidationError(
                     'Arquivo de imagem inválido ou corrompido. Envie JPEG, PNG ou WEBP válido.'
                 )
-            verify_img.verify()
+            w, h = header_img.size
+            if not (
+                1 <= w <= MAX_IMAGE_DIMENSION
+                and 1 <= h <= MAX_IMAGE_DIMENSION
+                and (w * h) <= MAX_IMAGE_PIXELS
+            ):
+                raise ValidationError(
+                    'Arquivo de imagem inválido ou corrompido. Envie JPEG, PNG ou WEBP válido.'
+                )
+            header_img.verify()
 
         with Image.open(BytesIO(raw)) as img:
-            img.load()
-            if not (1 <= img.width <= MAX_IMAGE_DIMENSION and 1 <= img.height <= MAX_IMAGE_DIMENSION):
+            if img.format not in ALLOWED_IMAGE_FORMATS:
                 raise ValidationError(
                     'Arquivo de imagem inválido ou corrompido. Envie JPEG, PNG ou WEBP válido.'
                 )
+            w, h = img.size
+            if not (
+                1 <= w <= MAX_IMAGE_DIMENSION
+                and 1 <= h <= MAX_IMAGE_DIMENSION
+                and (w * h) <= MAX_IMAGE_PIXELS
+            ):
+                raise ValidationError(
+                    'Arquivo de imagem inválido ou corrompido. Envie JPEG, PNG ou WEBP válido.'
+                )
+            img.load()
 
             if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
                 rgba = img.convert('RGBA')
@@ -218,10 +274,20 @@ class PropertyImage(models.Model):
             and self.image
             and (self._state.adding or not getattr(self.image, '_committed', True))
         )
+        old_image_name = None
+        old_storage = None
+        if should_process_image and not self._state.adding:
+            old_image_name = PropertyImage.objects.filter(pk=self.pk).values_list('image', flat=True).first()
+            old_storage = self.image.storage
+
         if should_process_image:
             normalized_name, processed_file = validate_and_process_property_image(self.image)
             self.image.save(normalized_name, processed_file, save=False)
+
         super().save(*args, **kwargs)
+
+        if old_image_name and old_image_name != self.image.name:
+            transaction.on_commit(lambda: _safe_delete_storage_file(old_storage, old_image_name))
 
 
 @receiver(post_delete, sender=PropertyImage)
@@ -232,11 +298,5 @@ def delete_property_image_file_on_commit(sender, instance, **kwargs):
     if not (file_name and storage):
         return
 
-    def _delete_file():
-        try:
-            storage.delete(file_name)
-        except Exception as exc:
-            logger.warning('Falha ao remover arquivo de imagem %s do storage: %s', file_name, exc)
-
-    transaction.on_commit(_delete_file)
+    transaction.on_commit(lambda: _safe_delete_storage_file(storage, file_name))
 

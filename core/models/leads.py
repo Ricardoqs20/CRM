@@ -143,21 +143,55 @@ class PropertyLead(models.Model):
         return delta.total_seconds() > (48 * 3600)
 
     @property
+    def realized_closed_value(self):
+        """Retorna exclusivamente o valor fechado real informado no negócio (ou None)."""
+        if self.closed_value is not None:
+            return self.closed_value
+        return None
+
+    @property
+    def realized_commission_rate(self):
+        """Retorna exclusivamente a taxa de comissão efetiva do lead, sem fallback estimado."""
+        if self.commission_rate is not None:
+            return self.commission_rate
+        return Decimal('0.00')
+
+    @property
+    def realized_commission_value(self):
+        """Retorna a comissão realizada quando valor fechado e taxa efetiva estão preenchidos."""
+        if self.closed_value is not None and self.commission_rate is not None:
+            return (self.closed_value * self.commission_rate / Decimal('100')).quantize(Decimal('0.01'))
+        return Decimal('0.00')
+
+    @property
     def effective_closed_value(self):
-        """Retorna o valor fechado real ou fallback para o orçamento previsto."""
+        """Retorna o valor fechado real ou fallback estimado para o orçamento previsto (compatibilidade legada)."""
         if self.closed_value is not None:
             return self.closed_value
         return self.budget or Decimal('0.00')
 
     @property
-    def effective_commission_rate(self):
-        """Retorna a comissão efetiva do lead ou a do primeiro imóvel vinculado."""
+    def estimated_commission_rate(self):
+        """Retorna a taxa efetiva do lead ou a primeira taxa acordada nos imóveis de interesse."""
         if self.commission_rate is not None:
             return self.commission_rate
         for prop in self.interested_properties.all():
             if prop.agreed_commission_rate is not None:
                 return prop.agreed_commission_rate
         return Decimal('0.00')
+
+    @property
+    def estimated_commission_value(self):
+        """Retorna o valor estimado da comissão com base no valor efetivo e taxa estimada."""
+        rate = self.estimated_commission_rate
+        if rate > 0:
+            return (self.effective_closed_value * rate / Decimal('100')).quantize(Decimal('0.01'))
+        return Decimal('0.00')
+
+    @property
+    def effective_commission_rate(self):
+        """Alias legado que delega para estimated_commission_rate para compatibilidade de callers/serializers."""
+        return self.estimated_commission_rate
 
     @property
     def agent_display_name(self):

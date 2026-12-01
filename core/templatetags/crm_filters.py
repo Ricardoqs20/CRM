@@ -1,7 +1,7 @@
 import re
 from decimal import Decimal
 from django import template
-from core.utils import format_brl, parse_brl_decimal
+from core.utils import format_brl, format_whatsapp_phone, parse_brl_decimal
 
 register = template.Library()
 
@@ -42,3 +42,9 @@ def brl_input_filter(value):
     if dec <= 0:
         return ''
     return format_brl(dec, force_cents=False)
+
+
+@register.filter(name='whatsapp_phone')
+def whatsapp_phone_filter(value):
+    """Formata telefone normalizado para link do WhatsApp."""
+    return format_whatsapp_phone(value)

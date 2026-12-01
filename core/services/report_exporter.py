@@ -442,9 +442,13 @@ def _build_filtered_querysets(user, filters):
         contacts_qs = contacts_qs.filter(client_type=status)
     if transaction_type:
         if transaction_type in ('sale', 'buy'):
-            contacts_qs = contacts_qs.filter(preferences__transaction_type='buy')
-        elif transaction_type in ('rent', 'invest'):
-            contacts_qs = contacts_qs.filter(preferences__transaction_type=transaction_type)
+            contacts_qs = contacts_qs.filter(preferences__transaction_type__in=['buy', 'both'])
+        elif transaction_type == 'rent':
+            contacts_qs = contacts_qs.filter(preferences__transaction_type__in=['rent', 'both'])
+        elif transaction_type == 'invest':
+            contacts_qs = contacts_qs.filter(preferences__transaction_type='invest')
+        elif transaction_type == 'both':
+            contacts_qs = contacts_qs.filter(preferences__transaction_type='both')
     if q:
         contacts_qs = contacts_qs.filter(
             Q(name__icontains=q)

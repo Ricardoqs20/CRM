@@ -16,6 +16,7 @@ from core.models import (
     InteractionLog,
     Person,
     Property,
+    PropertyKeyMovement,
     PropertyLead,
     PropertyVisit,
     SecurityAuditLog,
@@ -286,8 +287,17 @@ def anonymize_person_lgpd(person: Person, actor=None, request=None, ip_address: 
             if visit.key_notes:
                 visit.key_notes = None
                 updated_fields.append('key_notes')
+            if visit.meeting_point is not None:
+                visit.meeting_point = None
+                updated_fields.append('meeting_point')
+            if visit.rejection_reason is not None:
+                visit.rejection_reason = None
+                updated_fields.append('rejection_reason')
             if updated_fields:
                 visit.save(update_fields=updated_fields + ['updated_at'])
+
+        # Limpa observações em movimentações de chave vinculadas às visitas do titular
+        PropertyKeyMovement.objects.filter(visit__lead__client=person).exclude(notes='').update(notes='')
 
     # Limpeza externa no Google Calendar fora da transação local para não reverter anonimização local
     ext_status = anonymize_person_google_calendar_events(person)

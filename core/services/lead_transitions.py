@@ -13,6 +13,37 @@ class LeadTransitionError(ValueError):
         self.status_code = status_code
 
 
+def sync_lead_initial_stage_state(lead, *, user=None):
+    """Sincroniza e valida status, datas e motivo de perda conforme o estágio inicial do lead."""
+    stage = lead.stage
+    if stage is None or stage.pipeline_id != lead.pipeline_id:
+        raise LeadTransitionError(
+            'A etapa inicial não pertence ao funil selecionado.',
+            status_code=400,
+        )
+
+    if stage.stage_type == 'won':
+        lead.status = 'won'
+        if not lead.closed_at:
+            lead.closed_at = timezone.now()
+        lead.lost_reason = ''
+    elif stage.stage_type == 'lost':
+        reason = str(lead.lost_reason or '').strip()
+        if not reason:
+            raise LeadTransitionError('Informe o motivo da perda.', status_code=400)
+        lead.status = 'lost'
+        if not lead.closed_at:
+            lead.closed_at = timezone.now()
+        lead.lost_reason = reason[:255]
+    else:
+        lead.status = 'open'
+        lead.closed_at = None
+        lead.lost_reason = ''
+
+    lead.save()
+    return lead
+
+
 def transition_lead_stage(
     lead,
     new_stage,
@@ -70,7 +101,8 @@ def transition_lead_stage(
                 locked_lead.commission_rate = commission_rate
         elif new_stage.stage_type == 'lost':
             locked_lead.status = 'lost'
-            locked_lead.closed_at = timezone.now()
+            if old_stage_id != new_stage.id or not locked_lead.closed_at:
+                locked_lead.closed_at = timezone.now()
             locked_lead.lost_reason = full_lost_reason[:255]
         else:
             locked_lead.status = 'open'
@@ -80,7 +112,7 @@ def transition_lead_stage(
         locked_lead.last_contact_at = timezone.now()
         locked_lead.save()
 
-        if record_log:
+        if record_log and old_stage_id != new_stage.id:
             log_text = f"Movido de '{old_stage_name}' para '{new_stage.name}'"
             if new_stage.stage_type == 'lost' and locked_lead.lost_reason:
                 log_text += f'. Motivo da perda: {locked_lead.lost_reason}'

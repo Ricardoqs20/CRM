@@ -325,11 +325,21 @@ def return_property_key(
         if custody.status != 'with_agent':
             raise KeyCustodyConflictError('A chave deste imóvel não consta como retirada no momento.')
 
+        if visit is not None and custody.current_visit_id is not None and custody.current_visit_id != visit.id:
+            raise KeyCustodyConflictError(
+                'Esta chave foi retirada por outra visita ativa. Registre a devolução na visita correspondente à retirada.'
+            )
+
         if not allow_manager_override and custody.current_holder_id and actor and custody.current_holder_id != actor.id:
             raise KeyCustodyConflictError(
                 'Apenas o corretor em posse da chave ou um gestor pode registrar a devolução.'
             )
 
+        target_visit = (
+            visit
+            if (visit is not None and (custody.current_visit_id is None or custody.current_visit_id == visit.id))
+            else custody.current_visit
+        )
         prev_holder = custody.current_holder
         now = returned_at or timezone.now()
         custody.status = 'available'
@@ -343,16 +353,16 @@ def return_property_key(
         movement = PropertyKeyMovement.objects.create(
             custody=custody,
             property=prop,
-            visit=visit,
+            visit=target_visit,
             action='return',
             actor=actor or prev_holder,
             holder=prev_holder,
             notes=(notes or '')[:255],
         )
 
-        if visit is not None and sync_visit:
-            visit.key_status = 'returned'
-            visit.key_returned_at = now
-            visit.save(update_fields=['key_status', 'key_returned_at', 'updated_at'])
+        if sync_visit and target_visit is not None:
+            target_visit.key_status = 'returned'
+            target_visit.key_returned_at = now
+            target_visit.save(update_fields=['key_status', 'key_returned_at', 'updated_at'])
 
         return custody, movement

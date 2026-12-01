@@ -1,11 +1,12 @@
 import logging
 from datetime import timedelta
 from django.contrib.auth.models import User
+from django.db import transaction
 from django.utils import timezone
 from django.conf import settings
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
-from core.models import CalendarIntegration, PropertyVisit
+from core.models import CalendarIntegration, PendingCalendarDeletion, PropertyVisit
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +24,60 @@ def _get_http_error_status(exc) -> int | None:
         return int(status)
     except (TypeError, ValueError):
         return None
+
+
+def _build_deterministic_event_id(visit_id: int, agent_id: int) -> str:
+    """Gera ID determinístico em hexadecimal puro [0-9a-f] aceito pelo Google Calendar."""
+    return f'ab00{int(visit_id):012x}{int(agent_id):08x}'
+
+
+def _record_pending_calendar_deletion(
+    user,
+    google_event_id,
+    *,
+    visit=None,
+    calendar_id='primary',
+    reason='agent_reassignment',
+    error='',
+):
+    """Registra ou incrementa pendência idempotente de remoção de evento no Google Calendar."""
+    if not user or not google_event_id:
+        return None
+
+    cal_id = calendar_id or 'primary'
+    err_text = str(error or '')
+
+    with transaction.atomic():
+        existing = (
+            PendingCalendarDeletion.objects.select_for_update()
+            .filter(
+                user=user,
+                google_event_id=google_event_id,
+                reason=reason,
+                resolved=False,
+            )
+            .first()
+        )
+        if existing:
+            existing.attempts += 1
+            existing.calendar_id = cal_id
+            if visit is not None:
+                existing.visit = visit
+            if err_text:
+                existing.last_error = err_text
+            existing.save(update_fields=['attempts', 'calendar_id', 'visit', 'last_error', 'updated_at'])
+            return existing
+
+        return PendingCalendarDeletion.objects.create(
+            user=user,
+            visit=visit,
+            google_event_id=google_event_id,
+            calendar_id=cal_id,
+            reason=reason,
+            last_error=err_text,
+            attempts=1,
+            resolved=False,
+        )
 
 
 def get_calendar_service_for_user(user):
@@ -99,102 +154,206 @@ def sync_visit_to_google(visit_id, previous_agent_id=None, previous_event_id=Non
     Sincroniza uma visita específica com o Google Calendar do corretor responsável.
     Insere, atualiza (patch) ou remove (delete) conforme o status e google_event_id.
     """
-    try:
-        visit = PropertyVisit.objects.select_related('agent', 'visit_property', 'lead', 'lead__client').filter(pk=visit_id).first()
-        if not visit:
-            return None
+    with transaction.atomic():
+        try:
+            visit = (
+                PropertyVisit.objects.select_for_update()
+                .select_related('agent', 'visit_property', 'lead', 'lead__client')
+                .filter(pk=visit_id)
+                .first()
+            )
+            if not visit:
+                return None
 
-        if previous_agent_id and previous_event_id and previous_agent_id != visit.agent_id:
-            prev_agent = User.objects.filter(pk=previous_agent_id).first()
-            if prev_agent:
-                delete_visit_from_google(prev_agent, previous_event_id)
-            if visit.google_event_id == previous_event_id:
-                visit.google_event_id = None
-                PropertyVisit.objects.filter(pk=visit.pk, google_event_id=previous_event_id).update(google_event_id=None)
+            if previous_agent_id and previous_event_id and previous_agent_id != visit.agent_id:
+                prev_agent = User.objects.filter(pk=previous_agent_id).first()
+                if prev_agent:
+                    delete_visit_from_google(
+                        prev_agent,
+                        previous_event_id,
+                        visit=visit,
+                        reason='agent_reassignment',
+                    )
+                if visit.google_event_id == previous_event_id:
+                    visit.google_event_id = None
+                    PropertyVisit.objects.filter(pk=visit.pk, google_event_id=previous_event_id).update(
+                        google_event_id=None
+                    )
 
-        if not visit.agent:
-            return None
+            if not visit.agent:
+                return None
 
-        service, integration = get_calendar_service_for_user(visit.agent)
-        if not service or not integration:
-            return None
+            service, integration = get_calendar_service_for_user(visit.agent)
+            if not service or not integration:
+                return None
 
-        calendar_id = integration.google_calendar_id or 'primary'
+            calendar_id = integration.google_calendar_id or 'primary'
 
-        # Se visita foi cancelada e possui evento no Google, removemos o evento
-        if visit.status == 'canceled':
+            # Se visita foi cancelada e possui evento no Google, removemos o evento
+            if visit.status == 'canceled':
+                if visit.google_event_id:
+                    removed = delete_visit_from_google(
+                        visit.agent,
+                        visit.google_event_id,
+                        calendar_id=calendar_id,
+                        visit=visit,
+                        reason='visit_canceled',
+                    )
+                    if removed:
+                        visit.google_event_id = None
+                        PropertyVisit.objects.filter(pk=visit.pk).update(google_event_id=None)
+                return None
+
+            event_body = format_visit_event_body(visit)
+
             if visit.google_event_id:
                 try:
-                    service.events().delete(calendarId=calendar_id, eventId=visit.google_event_id).execute()
-                    visit.google_event_id = None
-                    PropertyVisit.objects.filter(pk=visit.pk).update(google_event_id=None)
+                    updated_event = service.events().patch(
+                        calendarId=calendar_id,
+                        eventId=visit.google_event_id,
+                        body=event_body,
+                    ).execute()
+                    return updated_event.get('id')
                 except Exception as e:
-                    logger.warning(f"Erro ao remover evento cancelado no Google Calendar ({visit.google_event_id}): {e}")
+                    status_code = _get_http_error_status(e)
+                    if status_code in (404, 410):
+                        logger.warning(
+                            f"Evento {visit.google_event_id} não encontrado no Google Calendar (HTTP {status_code}), recriando: {e}"
+                        )
+                        visit.google_event_id = None
+                        PropertyVisit.objects.filter(pk=visit.pk).update(google_event_id=None)
+                    else:
+                        logger.warning(
+                            f"Erro ao atualizar evento {visit.google_event_id} no Google Calendar (status={status_code}), mantendo ID sem recriar: {e}"
+                        )
+                        return None
+
+            if not visit.google_event_id:
+                deterministic_id = _build_deterministic_event_id(visit.pk, visit.agent_id)
+                insert_body = {**event_body, 'id': deterministic_id}
+                try:
+                    created_event = service.events().insert(
+                        calendarId=calendar_id,
+                        body=insert_body,
+                    ).execute()
+                except Exception as exc:
+                    if _get_http_error_status(exc) == 409:
+                        created_event = service.events().patch(
+                            calendarId=calendar_id,
+                            eventId=deterministic_id,
+                            body=event_body,
+                        ).execute()
+                    else:
+                        raise
+                new_id = created_event.get('id') or deterministic_id
+                if new_id:
+                    visit.google_event_id = new_id
+                    PropertyVisit.objects.filter(pk=visit.pk).update(google_event_id=new_id)
+                return new_id
+
+        except Exception as e:
+            logger.error(f"Erro ao sincronizar visita {visit_id} com Google Calendar: {e}", exc_info=True)
             return None
 
-        event_body = format_visit_event_body(visit)
 
-        if visit.google_event_id:
-            try:
-                updated_event = service.events().patch(
-                    calendarId=calendar_id,
-                    eventId=visit.google_event_id,
-                    body=event_body
-                ).execute()
-                return updated_event.get('id')
-            except Exception as e:
-                status_code = _get_http_error_status(e)
-                if status_code in (404, 410):
-                    logger.warning(
-                        f"Evento {visit.google_event_id} não encontrado no Google Calendar (HTTP {status_code}), recriando: {e}"
-                    )
-                    visit.google_event_id = None
-                    PropertyVisit.objects.filter(pk=visit.pk).update(google_event_id=None)
-                else:
-                    logger.warning(
-                        f"Erro ao atualizar evento {visit.google_event_id} no Google Calendar (status={status_code}), mantendo ID sem recriar: {e}"
-                    )
-                    return None
-
-        if not visit.google_event_id:
-            created_event = service.events().insert(
-                calendarId=calendar_id,
-                body=event_body
-            ).execute()
-            new_id = created_event.get('id')
-            if new_id:
-                visit.google_event_id = new_id
-                PropertyVisit.objects.filter(pk=visit.pk).update(google_event_id=new_id)
-            return new_id
-
-    except Exception as e:
-        logger.error(f"Erro ao sincronizar visita {visit_id} com Google Calendar: {e}", exc_info=True)
-        return None
-
-
-def delete_visit_from_google(agent, google_event_id, calendar_id='primary'):
-    """Remove o evento do Google Calendar quando uma visita é excluída do CRM"""
+def delete_visit_from_google(
+    agent,
+    google_event_id,
+    calendar_id='primary',
+    *,
+    visit=None,
+    reason='visit_canceled',
+) -> bool:
+    """Remove o evento do Google Calendar e registra pendência em caso de falha ou falta de integração."""
     if not agent or not google_event_id:
-        return
+        return False
 
     try:
         service, integration = get_calendar_service_for_user(agent)
         if not service or not integration:
-            return
+            _record_pending_calendar_deletion(
+                agent,
+                google_event_id,
+                visit=visit,
+                calendar_id=calendar_id,
+                reason=reason,
+                error='google_calendar_unavailable',
+            )
+            return False
         cal_id = integration.google_calendar_id or calendar_id or 'primary'
         service.events().delete(calendarId=cal_id, eventId=google_event_id).execute()
+        return True
     except Exception as e:
+        status_code = _get_http_error_status(e)
+        if status_code in (404, 410):
+            return True
         logger.warning(f"Falha ao deletar evento {google_event_id} do Google Calendar: {e}")
+        _record_pending_calendar_deletion(
+            agent,
+            google_event_id,
+            visit=visit,
+            calendar_id=calendar_id,
+            reason=reason,
+            error=str(e),
+        )
+        return False
+
+
+def resolve_pending_calendar_deletions(user=None) -> int:
+    """
+    Reprocessa exclusões pendentes de eventos no Google Calendar.
+    Retorna a quantidade de pendências resolvidas.
+    """
+    qs = PendingCalendarDeletion.objects.filter(resolved=False).select_related('user', 'visit')
+    if user is not None:
+        qs = qs.filter(user=user)
+
+    resolved_count = 0
+    service_cache: dict[int, tuple] = {}
+
+    for item in qs:
+        uid = item.user_id
+        if uid not in service_cache:
+            service_cache[uid] = get_calendar_service_for_user(item.user)
+        service, integration = service_cache[uid]
+        if not service or not integration:
+            continue
+
+        cal_id = item.calendar_id or integration.google_calendar_id or 'primary'
+        try:
+            service.events().delete(calendarId=cal_id, eventId=item.google_event_id).execute()
+        except Exception as exc:
+            status_code = _get_http_error_status(exc)
+            if status_code not in (404, 410):
+                item.attempts += 1
+                item.last_error = str(exc)
+                item.save(update_fields=['attempts', 'last_error', 'updated_at'])
+                continue
+
+        item.resolved = True
+        item.resolved_at = timezone.now()
+        item.save(update_fields=['resolved', 'resolved_at', 'updated_at'])
+        if item.visit_id and item.visit and item.visit.google_event_id == item.google_event_id:
+            PropertyVisit.objects.filter(
+                pk=item.visit_id,
+                google_event_id=item.google_event_id,
+            ).update(google_event_id=None)
+        resolved_count += 1
+
+    return resolved_count
 
 
 def initial_sync_future_visits(user):
     """
     Executa a carga inicial enviando todas as visitas futuras do usuário para o Google Calendar.
+    Também tenta resolver pendências de exclusão de eventos do usuário.
     Retorna o total de visitas sincronizadas.
     """
     service, integration = get_calendar_service_for_user(user)
     if not service or not integration:
         return 0
+
+    resolve_pending_calendar_deletions(user=user)
 
     now = timezone.now()
     future_visits = PropertyVisit.objects.filter(
@@ -233,6 +392,13 @@ def anonymize_person_google_calendar_events(person) -> dict:
         event_id = visit.google_event_id
 
         if not visit.agent:
+            _record_pending_calendar_deletion(
+                visit.agent,
+                event_id,
+                visit=visit,
+                reason='lgpd_anonymization',
+                error='google_calendar_unavailable',
+            )
             pending.append({
                 'visit_id': visit.id,
                 'google_event_id': event_id,
@@ -242,6 +408,13 @@ def anonymize_person_google_calendar_events(person) -> dict:
 
         service, integration = get_calendar_service_for_user(visit.agent)
         if not service or not integration:
+            _record_pending_calendar_deletion(
+                visit.agent,
+                event_id,
+                visit=visit,
+                reason='lgpd_anonymization',
+                error='google_calendar_unavailable',
+            )
             pending.append({
                 'visit_id': visit.id,
                 'google_event_id': event_id,
@@ -255,11 +428,24 @@ def anonymize_person_google_calendar_events(person) -> dict:
             PropertyVisit.objects.filter(pk=visit.pk).update(google_event_id=None)
             removed += 1
         except Exception as exc:
+            status_code = _get_http_error_status(exc)
+            if status_code in (404, 410):
+                PropertyVisit.objects.filter(pk=visit.pk).update(google_event_id=None)
+                removed += 1
+                continue
             logger.warning(
                 'Falha ao remover evento Google Calendar na anonimização LGPD (visit_id=%s, event_id=%s): %s',
                 visit.id,
                 event_id,
                 exc,
+            )
+            _record_pending_calendar_deletion(
+                visit.agent,
+                event_id,
+                visit=visit,
+                calendar_id=calendar_id,
+                reason='lgpd_anonymization',
+                error=str(exc),
             )
             pending.append({
                 'visit_id': visit.id,

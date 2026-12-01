@@ -10,7 +10,7 @@ from .models import (
     Pipeline, Stage, PropertyLead,
     Activity, InteractionLog,
     PropertyVisit, WhatsAppTemplate, CalendarIntegration,
-    SecurityAuditLog,
+    PendingCalendarDeletion, SecurityAuditLog,
 )
 from .security import (
     anonymize_person_lgpd,
@@ -61,16 +61,49 @@ class ClientPreferenceInline(admin.StackedInline):
     can_delete = False
 
 
+def _get_pending_calendar_events_count(person) -> int:
+    """Retorna quantidade de eventos pendentes de remoção externa após anonimização LGPD."""
+    ext_status = getattr(person, '_lgpd_external_status', None)
+    if not ext_status:
+        return 0
+    pending_items = ext_status.get('pending')
+    if ext_status.get('status') == 'pending_external_cleanup' or pending_items:
+        if isinstance(pending_items, (list, tuple, set)):
+            return len(pending_items) or 1
+        if isinstance(pending_items, int) and pending_items > 0:
+            return pending_items
+        return 1
+    return 0
+
+
+def _notify_anonymization_result(request, total_count: int, pending_persons: int, pending_events: int, subject_label: str):
+    if pending_persons:
+        messages.warning(
+            request,
+            f'{total_count} {subject_label} anonimizado(s) localmente conforme a LGPD, '
+            f'com pendência de exclusão no Google Calendar para {pending_persons} titular(es) '
+            f'({pending_events} evento(s) pendente(s)).',
+        )
+    else:
+        messages.success(request, f'{total_count} {subject_label} anonimizado(s) em conformidade com a LGPD.')
+
+
 @admin.action(description='Anonimizar Titular (LGPD)')
 def admin_anonymize_persons(modeladmin, request, queryset):
     if not is_user_manager(request.user):
         messages.error(request, 'Apenas administradores/gestores podem anonimizar titulares.')
         return
     count = 0
+    pending_persons = 0
+    pending_events = 0
     for person in queryset:
         anonymize_person_lgpd(person, actor=request.user, request=request)
         count += 1
-    messages.success(request, f'{count} titular(es) anonimizado(s) em conformidade com a LGPD.')
+        pending_count = _get_pending_calendar_events_count(person)
+        if pending_count:
+            pending_persons += 1
+            pending_events += pending_count
+    _notify_anonymization_result(request, count, pending_persons, pending_events, 'titular(es)')
 
 
 @admin.register(Person)
@@ -331,11 +364,17 @@ def admin_anonymize_lead_clients(modeladmin, request, queryset):
         messages.error(request, 'Apenas administradores/gestores podem anonimizar titulares.')
         return
     seen_ids = set()
+    pending_persons = 0
+    pending_events = 0
     for lead in queryset.select_related('client'):
         if lead.client_id and lead.client_id not in seen_ids:
             anonymize_person_lgpd(lead.client, actor=request.user, request=request)
             seen_ids.add(lead.client_id)
-    messages.success(request, f'{len(seen_ids)} titular(es) vinculado(s) anonimizado(s) com sucesso.')
+            pending_count = _get_pending_calendar_events_count(lead.client)
+            if pending_count:
+                pending_persons += 1
+                pending_events += pending_count
+    _notify_anonymization_result(request, len(seen_ids), pending_persons, pending_events, 'titular(es) vinculado(s)')
 
 
 @admin.register(PropertyLead)
@@ -623,6 +662,13 @@ class CalendarIntegrationAdmin(admin.ModelAdmin):
         if not is_user_manager(request.user):
             actions.pop('delete_selected', None)
         return actions
+
+
+@admin.register(PendingCalendarDeletion)
+class PendingCalendarDeletionAdmin(ManagerOnlyAdminMixin, admin.ModelAdmin):
+    list_display = ['google_event_id', 'user', 'reason', 'resolved', 'attempts', 'updated_at']
+    list_filter = ['resolved', 'reason']
+    search_fields = ['google_event_id', 'last_error', 'user__username']
 
 
 @admin.register(SecurityAuditLog)

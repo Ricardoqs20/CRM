@@ -62,7 +62,7 @@ class Activity(models.Model):
     @property
     def is_today(self):
         """Retorna True se o prazo é hoje"""
-        return self.due_date.date() == timezone.now().date()
+        return timezone.localdate(self.due_date) == timezone.localdate()
 
     @property
     def is_upcoming(self):

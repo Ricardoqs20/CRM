@@ -80,6 +80,16 @@
 
             <form method="POST" action="{% url 'visit_update_status' visit.id %}" class="inline">
                 {% csrf_token %}
+                <input type="hidden" name="action" value="no_show">
+                <button type="submit"
+                        class="bg-white hover:bg-amber-50 text-amber-700 border border-amber-200 px-2 py-1 rounded-md text-[10px] font-bold inline-flex items-center gap-1 transition whitespace-nowrap">
+                    <i data-lucide="user-x" class="w-3 h-3"></i>
+                    <span>Não Compareceu</span>
+                </button>
+            </form>
+
+            <form method="POST" action="{% url 'visit_update_status' visit.id %}" class="inline">
+                {% csrf_token %}
                 <input type="hidden" name="action" value="cancel">
                 <button type="submit"
                         class="bg-white hover:bg-red-50 text-red-600 border border-red-200 px-2 py-1 rounded-md text-[10px] font-bold inline-flex items-center gap-1 transition whitespace-nowrap">
