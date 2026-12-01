@@ -1,0 +1,28 @@
+{% load crm_filters %}
+{% if linked_properties %}
+<div id="lead-linked-properties-section"{% if oob %} hx-swap-oob="outerHTML"{% endif %} class="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
+    <h3 class="text-xs font-extrabold text-slate-800 uppercase tracking-wider mb-2 flex items-center gap-1.5">
+        <i data-lucide="building" class="w-4 h-4 text-teal-600"></i>
+        <span>Imóveis Vinculados ao Lead ({{ linked_properties|length }})</span>
+    </h3>
+    <div class="space-y-2">
+        {% for prop in linked_properties %}
+        <a href="{% url 'property_detail' prop.id %}" target="_blank"
+           class="flex items-center justify-between gap-3 p-2.5 rounded-lg border border-slate-200 hover:border-emerald-500 hover:bg-slate-50 transition text-xs">
+            <div class="min-w-0">
+                <div class="flex items-center gap-1.5 truncate">
+                    <span class="font-mono font-bold text-indigo-900 shrink-0">[{{ prop.code }}]</span>
+                    <span class="font-semibold text-slate-700 truncate">{{ prop.title|truncatechars:35 }}</span>
+                </div>
+                {% if prop.neighborhood %}
+                <p class="text-[11px] text-slate-500 mt-0.5 truncate">{{ prop.neighborhood }}</p>
+                {% endif %}
+            </div>
+            <span class="font-bold text-emerald-700 tabular-nums shrink-0">R$ {{ prop.sale_price|brl }}</span>
+        </a>
+        {% endfor %}
+    </div>
+</div>
+{% else %}
+<div id="lead-linked-properties-section"{% if oob %} hx-swap-oob="outerHTML"{% endif %} class="hidden"></div>
+{% endif %}

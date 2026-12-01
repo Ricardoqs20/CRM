@@ -1,3 +1,4 @@
+{% load crm_filters %}
 {% if contacts %}
 <div class="overflow-x-auto">
   <table class="w-full text-sm">
@@ -21,11 +22,25 @@
           <p class="text-xs text-slate-400 sm:hidden mt-0.5">{{ c.phone }}</p>
         </td>
         <td class="px-4 py-3 text-slate-600 hidden sm:table-cell">
-          <a href="https://wa.me/55{{ c.phone|cut:' '|cut:'-'|cut:'('|cut:')' }}" target="_blank"
-             class="inline-flex items-center gap-1.5 hover:text-emerald-700 transition text-xs">
-            <i data-lucide="message-circle" class="w-3.5 h-3.5"></i>
-            {{ c.phone }}
-          </a>
+          {% if c.phone %}
+          <div class="inline-flex items-center gap-2 text-xs">
+            <span class="inline-flex items-center gap-1.5 text-slate-700 tabular-nums">
+              <i data-lucide="phone" class="w-3.5 h-3.5 text-slate-500 shrink-0"></i>
+              <span>{{ c.phone }}</span>
+            </span>
+            {% with wa_phone=c.phone|whatsapp_phone %}
+            {% if wa_phone %}
+            <a href="https://wa.me/{{ wa_phone }}" target="_blank" rel="noopener noreferrer"
+               class="inline-flex items-center justify-center p-1 rounded-md text-emerald-600 hover:text-emerald-700 hover:bg-emerald-50 transition"
+               title="Abrir no WhatsApp" aria-label="WhatsApp de {{ c.name }}">
+              <i data-lucide="message-circle" class="w-3.5 h-3.5"></i>
+            </a>
+            {% endif %}
+            {% endwith %}
+          </div>
+          {% else %}
+          <span class="text-xs text-slate-400">—</span>
+          {% endif %}
         </td>
         <td class="px-4 py-3 text-slate-500 hidden md:table-cell truncate max-w-[180px] text-xs">
           {{ c.email|default:"—" }}

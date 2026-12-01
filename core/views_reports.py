@@ -13,6 +13,7 @@ from core.services.report_exporter import (
     DEFAULT_REPORT_PAGE_SIZE,
     MAX_PDF_EXPORT_ROWS,
     MAX_XLSX_EXPORT_ROWS,
+    PROPERTY_SORT_OPTIONS,
     build_report_data,
     export_report_pdf,
     export_report_xlsx,
@@ -54,6 +55,9 @@ def reports_index_view(request):
     status_groups = DATASET_STATUS_GROUPS[dataset]
     valid_statuses = {val for _, items in status_groups for val, _ in items}
     raw_status = request.GET.get('status', '').strip()
+    valid_sorts = {val for val, _ in PROPERTY_SORT_OPTIONS}
+    raw_sort = (request.GET.get('sort') or request.GET.get('price_order') or '').strip()
+    current_sort = raw_sort if ('sort' in supported and raw_sort in valid_sorts) else ''
 
     page_obj = report['page_obj']
 
@@ -69,6 +73,12 @@ def reports_index_view(request):
         query_params.pop('property_type', None)
     if 'neighborhood' not in supported:
         query_params.pop('neighborhood', None)
+    if 'sort' not in supported or not current_sort:
+        query_params.pop('sort', None)
+        query_params.pop('price_order', None)
+    else:
+        query_params.pop('price_order', None)
+        query_params['sort'] = current_sort
     if not is_manager or 'agent' not in supported:
         query_params.pop('agent_id', None)
     if 'date' not in supported:
@@ -117,6 +127,7 @@ def reports_index_view(request):
         'dataset_choices': DATASET_CHOICES,
         'transaction_choices': TRANSACTION_TYPE_OPTIONS,
         'property_type_choices': PROPERTY_TYPE_OPTIONS,
+        'property_sort_options': PROPERTY_SORT_OPTIONS,
         'status_option_groups': status_groups,
         'neighborhoods': neighborhoods,
         'stages': stages,
@@ -130,6 +141,7 @@ def reports_index_view(request):
         'current_trans': request.GET.get('transaction_type', '').strip() if 'transaction_type' in supported else '',
         'current_prop_type': request.GET.get('property_type', '').strip() if 'property_type' in supported else '',
         'current_neighborhood': request.GET.get('neighborhood', '').strip() if 'neighborhood' in supported else '',
+        'current_sort': current_sort,
         'q': request.GET.get('q', '').strip() if 'q' in supported else '',
     }
     return render(request, 'reports/index.html', context)

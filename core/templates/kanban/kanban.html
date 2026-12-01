@@ -367,6 +367,12 @@
         const selectEl = form ? form.querySelector('select[name="stage_id"]') : null;
         if (!selectEl || !selectEl.value) return;
 
+        const errorEl = document.getElementById('drawer-stage-error');
+        if (errorEl) {
+            errorEl.textContent = '';
+            errorEl.classList.add('hidden');
+        }
+
         const newStageId = selectEl.value;
         const selectedOption = selectEl.options[selectEl.selectedIndex];
         const stageType = selectedOption ? selectedOption.dataset.stageType : 'open';
@@ -387,7 +393,12 @@
             return;
         }
 
-        executeMoveStage(leadId, newStageId, null).catch(() => {});
+        executeMoveStage(leadId, newStageId, null).catch((err) => {
+            if (errorEl) {
+                errorEl.textContent = err && err.message ? err.message : 'Erro ao mover estágio do lead.';
+                errorEl.classList.remove('hidden');
+            }
+        });
     }
 
     function handleDrawerOriginSubmit(ev, leadId) {
@@ -550,9 +561,12 @@
             updateColumnSummaries(data.columns);
             if (window.htmx) {
                 htmx.trigger(document.body, 'refreshKanban');
+            }
+            if (data.success === true) {
                 const alpineData = getKanbanAlpine();
                 if (alpineData && alpineData.leadDrawerOpen && String(alpineData.selectedLeadId) === String(leadId)) {
-                    htmx.ajax('GET', `/leads/${leadId}/drawer/`, '#lead-drawer-container');
+                    alpineData.leadDrawerOpen = false;
+                    alpineData.selectedLeadId = null;
                 }
             }
             return data;

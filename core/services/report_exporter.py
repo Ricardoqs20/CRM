@@ -6,7 +6,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 from django.contrib.auth.models import User
 from django.core.paginator import Paginator
-from django.db.models import Avg, Count, Exists, OuterRef, Q, Sum
+from django.db.models import Avg, Case, Count, DecimalField, Exists, OuterRef, Q, Sum, Value, When
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
@@ -15,12 +15,12 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from core.crypto import mask_document
 from core.models import (
     Activity,
     Person,
@@ -49,10 +49,17 @@ DEFAULT_REPORT_PAGE_SIZE = 25
 MAX_XLSX_EXPORT_ROWS = 5000
 MAX_PDF_EXPORT_ROWS = 500
 
+PROPERTY_SORT_OPTIONS = [
+    ('', 'Padrão (mais recentes)'),
+    ('price_desc', 'Mais caro para o mais barato'),
+    ('price_asc', 'Mais barato para o mais caro'),
+]
+PROPERTY_SORT_MAP = dict(PROPERTY_SORT_OPTIONS)
+
 DATASET_SUPPORTED_FILTERS = {
     'overview': {'date', 'agent', 'stage', 'status', 'transaction_type', 'property_type', 'neighborhood', 'q'},
     'leads': {'date', 'agent', 'stage', 'status', 'transaction_type', 'property_type', 'neighborhood', 'q'},
-    'properties': {'date', 'agent', 'status', 'transaction_type', 'property_type', 'neighborhood', 'q'},
+    'properties': {'date', 'agent', 'status', 'transaction_type', 'property_type', 'neighborhood', 'q', 'sort'},
     'contacts': {'date', 'agent', 'status', 'transaction_type', 'q'},
     'visits': {'date', 'agent', 'stage', 'status', 'transaction_type', 'property_type', 'neighborhood', 'q'},
     'tasks': {'date', 'agent', 'stage', 'status', 'neighborhood', 'q'},
@@ -548,7 +555,7 @@ def _build_filter_summary(user, filters):
     summary.append(f"Ref. de data: {DATASET_DATE_REF_LABELS[dataset]}")
 
     if not filters['is_manager']:
-        summary.append(f"Corretor: {_user_display(user)} (Minha Carteira)")
+        summary.append(f"Corretor: {_user_display(user)}")
     elif filters['agent_id'] is not None:
         agent_obj = User.objects.filter(pk=filters['agent_id']).first()
         agent_name = _user_display(agent_obj) if agent_obj else f"ID #{filters['agent_id']}"
@@ -588,6 +595,11 @@ def _build_filter_summary(user, filters):
 
     if filters['q']:
         summary.append(f"Busca: {filters['q']}")
+
+    if dataset == 'properties':
+        sort_val = filters.get('sort', '')
+        if sort_val and sort_val in PROPERTY_SORT_MAP:
+            summary.append(f"Ordenação: {PROPERTY_SORT_MAP[sort_val]}")
 
     return summary
 
@@ -916,6 +928,7 @@ def _build_properties_dataset(
     props_qs,
     user,
     *,
+    sort='',
     page=None,
     page_size=DEFAULT_REPORT_PAGE_SIZE,
     max_rows=None,
@@ -957,12 +970,11 @@ def _build_properties_dataset(
         'Vagas',
         'Captador',
         'Proprietário',
-        'Doc. Proprietário (LGPD)',
-        'Cadastrado em',
+        'Cadastrado',
     ]
     col_types = [
         'text', 'text', 'text', 'text', 'text', 'text', 'text',
-        'currency', 'currency', 'decimal', 'int', 'int', 'text', 'text', 'text', 'date',
+        'currency', 'currency', 'decimal', 'int', 'int', 'text', 'text', 'date',
     ]
 
     def _map_property(prop):
@@ -975,13 +987,10 @@ def _build_properties_dataset(
         if prop.owner:
             if prop.can_view_owner(user):
                 owner_name = prop.owner.name
-                owner_doc = mask_document(prop.owner.document) or mask_document(prop.owner.cpf) or '-'
             else:
                 owner_name = 'Restrito'
-                owner_doc = 'Restrito'
         else:
             owner_name = '-'
-            owner_doc = '-'
 
         row = [
             prop.code,
@@ -998,7 +1007,6 @@ def _build_properties_dataset(
             str(prop.parking_spaces),
             _user_display(prop.captured_by),
             owner_name,
-            owner_doc,
             created_str,
         ]
         excel_row = [
@@ -1016,13 +1024,25 @@ def _build_properties_dataset(
             int(prop.parking_spaces),
             _user_display(prop.captured_by),
             owner_name,
-            owner_doc,
             _to_excel_dt(prop.created_at, with_time=False),
         ]
         return row, excel_row
 
+    effective_price_expr = Case(
+        When(sale_price__gt=0, then='sale_price'),
+        When(rental_price__gt=0, then='rental_price'),
+        default=Value(Decimal('0.00')),
+        output_field=DecimalField(max_digits=12, decimal_places=2),
+    )
+    if sort == 'price_desc':
+        ordered_qs = props_qs.annotate(_effective_price=effective_price_expr).order_by('-_effective_price', '-id')
+    elif sort == 'price_asc':
+        ordered_qs = props_qs.annotate(_effective_price=effective_price_expr).order_by('_effective_price', '-id')
+    else:
+        ordered_qs = props_qs.order_by('-created_at', '-id')
+
     rows, excel_rows, mapped_page_obj, truncated = _materialize_dataset_rows(
-        props_qs.order_by('-created_at', '-id'),
+        ordered_qs,
         total_count,
         _map_property,
         page=page,
@@ -1065,16 +1085,14 @@ def _build_contacts_dataset(
         'Tipo',
         'Telefone',
         'E-mail',
-        'CPF / CNPJ (LGPD)',
         'Corretor',
         'Consentimento LGPD',
         'Origem LGPD',
-        'Cadastrado em',
+        'Cadastrado',
     ]
-    col_types = ['int', 'text', 'text', 'text', 'text', 'text', 'text', 'text', 'text', 'date']
+    col_types = ['int', 'text', 'text', 'text', 'text', 'text', 'text', 'text', 'date']
 
     def _map_person(person):
-        masked_doc = mask_document(person.document) or mask_document(person.cpf) or '-'
         consent_str = 'Sim' if person.lgpd_consent else 'Não'
         created_str = _format_dt(person.created_at, with_time=False)
         row = [
@@ -1083,7 +1101,6 @@ def _build_contacts_dataset(
             person.get_client_type_display(),
             person.phone or '-',
             person.email or '-',
-            masked_doc,
             _user_display(person.assigned_agent),
             consent_str,
             person.lgpd_origin or '-',
@@ -1095,7 +1112,6 @@ def _build_contacts_dataset(
             person.get_client_type_display(),
             person.phone or '-',
             person.email or '-',
-            masked_doc,
             _user_display(person.assigned_agent),
             consent_str,
             person.lgpd_origin or '-',
@@ -1326,6 +1342,8 @@ def build_report_data(
         for val, _ in items
     }
     raw_status = str(params.get('status') or '').strip()
+    raw_sort = str(params.get('sort') or params.get('price_order') or '').strip()
+    sort_val = raw_sort if ('sort' in supported and raw_sort in PROPERTY_SORT_MAP) else ''
 
     filters = {
         'dataset': dataset,
@@ -1351,6 +1369,7 @@ def build_report_data(
             else ''
         ),
         'q': str(params.get('q') or '').strip() if 'q' in supported else '',
+        'sort': sort_val,
     }
 
     qsets = _build_filtered_querysets(user, filters)
@@ -1369,7 +1388,7 @@ def build_report_data(
         )
     elif dataset == 'properties':
         summary_cards, columns, col_types, rows, excel_rows, total_count, page_obj, truncated = _build_properties_dataset(
-            qsets['properties'], user, **builder_kwargs
+            qsets['properties'], user, sort=filters['sort'], **builder_kwargs
         )
     elif dataset == 'contacts':
         summary_cards, columns, col_types, rows, excel_rows, total_count, page_obj, truncated = _build_contacts_dataset(
@@ -1528,9 +1547,7 @@ def export_report_xlsx(report_data: dict, generated_by) -> bytes:
         hcell.fill = navy_fill
         hcell.font = Font(name='Calibri', size=10, bold=True, color='FFFFFF')
         hcell.border = cell_border
-        ctype = col_types[col_idx - 1] if col_idx - 1 < len(col_types) else 'text'
-        horiz = 'right' if ctype in ('currency', 'int', 'decimal') else 'left'
-        hcell.alignment = Alignment(horizontal=horiz, vertical='center', wrap_text=True)
+        hcell.alignment = Alignment(horizontal='left', vertical='center', wrap_text=True)
 
     # Linhas de dados
     for r_idx, row_values in enumerate(excel_rows):
@@ -1549,7 +1566,7 @@ def export_report_xlsx(report_data: dict, generated_by) -> bytes:
                 try:
                     cell.value = float(raw_val)
                     cell.number_format = 'R$ #,##0.00'
-                    cell.alignment = Alignment(horizontal='right', vertical='center')
+                    cell.alignment = Alignment(horizontal='left', vertical='center')
                     continue
                 except (TypeError, ValueError):
                     pass
@@ -1557,7 +1574,7 @@ def export_report_xlsx(report_data: dict, generated_by) -> bytes:
                 try:
                     cell.value = int(raw_val)
                     cell.number_format = '#,##0'
-                    cell.alignment = Alignment(horizontal='right', vertical='center')
+                    cell.alignment = Alignment(horizontal='left', vertical='center')
                     continue
                 except (TypeError, ValueError):
                     pass
@@ -1565,7 +1582,7 @@ def export_report_xlsx(report_data: dict, generated_by) -> bytes:
                 try:
                     cell.value = float(raw_val)
                     cell.number_format = '#,##0.00'
-                    cell.alignment = Alignment(horizontal='right', vertical='center')
+                    cell.alignment = Alignment(horizontal='left', vertical='center')
                     continue
                 except (TypeError, ValueError):
                     pass
@@ -1596,7 +1613,7 @@ def export_report_xlsx(report_data: dict, generated_by) -> bytes:
         ecell.value = 'Nenhum registro encontrado para os filtros selecionados.'
         ecell.data_type = 's'
         ecell.font = Font(name='Calibri', size=10, italic=True, color=MUTED_HEX)
-        ecell.alignment = Alignment(horizontal='center', vertical='center')
+        ecell.alignment = Alignment(horizontal='left', vertical='center')
         ws.row_dimensions[empty_row_idx].height = 24
 
     if columns:
@@ -1633,6 +1650,24 @@ def _compute_pdf_col_widths(columns, rows, available_width):
 
     total_weight = sum(weights) or len(columns)
     return [(w / total_weight) * available_width for w in weights]
+
+
+def _format_pdf_filter_summary(filter_summary) -> str:
+    """Formata a linha de filtros do PDF sem Conjunto: e sem sufixo (Minha Carteira)."""
+    cleaned = []
+    for entry in (filter_summary or []):
+        text = str(entry or '').strip()
+        if not text:
+            continue
+        if text.lower().startswith('conjunto:'):
+            continue
+        if text.lower().startswith('corretor:'):
+            text = re.sub(r'\s*\(minha\s+carteira\)', '', text, flags=re.IGNORECASE).strip()
+        if text:
+            cleaned.append(text)
+    if not cleaned:
+        return '<b>Filtros aplicados:</b> Todos os registros'
+    return f"<b>Filtros aplicados:</b> {xml_escape(' | '.join(cleaned))}"
 
 
 def export_report_pdf(report_data: dict, generated_by) -> bytes:
@@ -1684,6 +1719,7 @@ def export_report_pdf(report_data: dict, generated_by) -> bytes:
         fontSize=8,
         leading=11,
         textColor=muted_color,
+        alignment=TA_CENTER,
     )
     card_label_style = ParagraphStyle(
         'CardLabel',
@@ -1758,10 +1794,9 @@ def export_report_pdf(report_data: dict, generated_by) -> bytes:
 
     # Filtros aplicados
     filter_summary = report_data.get('filter_summary') or []
-    if filter_summary:
-        filters_html = f"<b>Filtros aplicados:</b> {xml_escape(' | '.join(filter_summary))}"
-        elements.append(Paragraph(filters_html, filter_style))
-        elements.append(Spacer(1, 2.5 * mm))
+    filters_html = _format_pdf_filter_summary(filter_summary)
+    elements.append(Paragraph(filters_html, filter_style))
+    elements.append(Spacer(1, 2.5 * mm))
 
     if pdf_truncated:
         total_records = report_data.get('total_count', len(raw_rows))

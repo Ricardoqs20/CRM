@@ -1297,7 +1297,7 @@ class Phase2ALGPDComplianceTests(TestCase):
         res_edit_form = self.client.get(reverse('contact_edit', kwargs={'pk': person.id}))
         self.assertEqual(res_edit_form.status_code, 200)
         self.assertNotContains(res_edit_form, '123.456.789-00')
-        self.assertContains(res_edit_form, 'cpf_masked_present')
+        self.assertContains(res_edit_form, 'document_masked_present')
 
         # API DRF retorna masked_cpf e omite cpf em claro
         res_api = self.client.get(f'/api/persons/{person.id}/')

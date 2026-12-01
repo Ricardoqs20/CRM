@@ -3326,6 +3326,741 @@ class PropertyProductEnhancementsTests(TestCase):
         )
 
 
+class Wave3ProductAndReportsAcceptanceTests(TestCase):
+    """Testes objetivos de aceite da Onda 3: Contatos, Relatórios HTML/XLSX/PDF e Kanban/Match."""
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        self.client = Client()
+
+        self.manager = User.objects.create_user(
+            username='w3_manager', password='123', first_name='Gestor', last_name='Onda3'
+        )
+        UserProfile.objects.create(user=self.manager, role='manager', is_approved=True)
+
+        self.agent_a = User.objects.create_user(
+            username='w3_agent_a', password='123', first_name='Corretor', last_name='Alfa'
+        )
+        UserProfile.objects.create(user=self.agent_a, role='agent', is_approved=True)
+
+        self.agent_b = User.objects.create_user(
+            username='w3_agent_b', password='123', first_name='Corretor', last_name='Beta'
+        )
+        UserProfile.objects.create(user=self.agent_b, role='agent', is_approved=True)
+
+        self.pipeline = Pipeline.objects.create(name='Funil Onda 3', is_default=True)
+        self.stage_open = Stage.objects.create(
+            pipeline=self.pipeline, name='Novo Lead', order=1, stage_type='open'
+        )
+        self.stage_next = Stage.objects.create(
+            pipeline=self.pipeline, name='Em Atendimento', order=2, stage_type='open'
+        )
+
+    def tearDown(self):
+        from django.core.cache import cache
+
+        cache.clear()
+
+    def test_contacts_form_fields_required_optional_labels_and_js_mask(self):
+        import re
+
+        existing = Person.objects.create(
+            name='Contato Edição Form',
+            phone='(98) 98888-1234',
+            document='123.456.789-00',
+            cpf='123.456.789-00',
+            assigned_agent=self.agent_a,
+        )
+
+        def assert_form_contract(html_text, expect_manager_field=False):
+            form_match = re.search(
+                r'<form\b[^>]*>.*?id="contact-document".*?</form>',
+                html_text,
+                re.IGNORECASE | re.DOTALL,
+            )
+            self.assertIsNotNone(form_match, 'Formulário principal de contato não encontrado no HTML.')
+            form_html = form_match.group(0)
+
+            self.assertNotIn('name="secondary_phone"', form_html)
+            self.assertNotIn('name="cpf"', form_html)
+            self.assertIn('name="document"', form_html)
+            self.assertIn('function formatCpfCnpj(', html_text)
+
+            required_names = []
+            for tag_match in re.finditer(r'<(?:input|select|textarea)\b[^>]*>', form_html, re.IGNORECASE):
+                tag = tag_match.group(0)
+                if re.search(r'\brequired\b', tag, re.IGNORECASE):
+                    name_m = re.search(r'\bname="([^"]+)"', tag)
+                    if name_m:
+                        required_names.append(name_m.group(1))
+            self.assertEqual(set(required_names), {'name', 'phone'})
+
+            expected_optional_labels = [
+                'E-mail (Opcional)',
+                'CPF/CNPJ (Opcional)',
+                'Profissão (Opcional)',
+                'Data de nascimento (Opcional)',
+                'Tipo de contato (Opcional)',
+                'Observações (Opcional)',
+                'Base Legal LGPD (Opcional)',
+                'Origem do Contato / Canal do Consentimento (Opcional)',
+            ]
+            if expect_manager_field:
+                expected_optional_labels.append('Corretor responsável (Opcional)')
+            for lbl in expected_optional_labels:
+                self.assertIn(lbl, form_html)
+
+        self.client.force_login(self.agent_a)
+        res_agent_new = self.client.get(reverse('contact_create'))
+        self.assertEqual(res_agent_new.status_code, 200)
+        assert_form_contract(res_agent_new.content.decode('utf-8'), expect_manager_field=False)
+
+        res_agent_edit = self.client.get(reverse('contact_edit', kwargs={'pk': existing.id}))
+        self.assertEqual(res_agent_edit.status_code, 200)
+        edit_html = res_agent_edit.content.decode('utf-8')
+        assert_form_contract(edit_html, expect_manager_field=False)
+        self.assertIn('name="document_masked_present"', edit_html)
+        self.assertNotIn('123.456.789-00', edit_html)
+
+        self.client.force_login(self.manager)
+        res_mgr_new = self.client.get(reverse('contact_create'))
+        self.assertEqual(res_mgr_new.status_code, 200)
+        assert_form_contract(res_mgr_new.content.decode('utf-8'), expect_manager_field=True)
+
+        res_mgr_edit = self.client.get(reverse('contact_edit', kwargs={'pk': existing.id}))
+        self.assertEqual(res_mgr_edit.status_code, 200)
+        assert_form_contract(res_mgr_edit.content.decode('utf-8'), expect_manager_field=True)
+
+    def test_contacts_minimal_creation_and_required_validation(self):
+        self.client.force_login(self.agent_a)
+
+        res_ok = self.client.post(reverse('contact_create'), {
+            'name': 'Contato Somente Nome Telefone',
+            'phone': '(98) 99111-2233',
+        })
+        self.assertEqual(res_ok.status_code, 302)
+        person = Person.objects.get(name='Contato Somente Nome Telefone')
+        self.assertEqual(person.phone, '(98) 99111-2233')
+
+        res_no_name = self.client.post(reverse('contact_create'), {
+            'name': '   ',
+            'phone': '(98) 99111-4455',
+        })
+        self.assertEqual(res_no_name.status_code, 302)
+        self.assertFalse(Person.objects.filter(phone='(98) 99111-4455').exists())
+
+        res_no_phone = self.client.post(reverse('contact_create'), {
+            'name': 'Contato Sem Telefone',
+            'phone': '',
+        })
+        self.assertEqual(res_no_phone.status_code, 302)
+        self.assertFalse(Person.objects.filter(name='Contato Sem Telefone').exists())
+
+        res_edit_no_name = self.client.post(reverse('contact_edit', kwargs={'pk': person.id}), {
+            'name': '',
+            'phone': '(98) 99111-9999',
+        })
+        self.assertEqual(res_edit_no_name.status_code, 302)
+        person.refresh_from_db()
+        self.assertEqual(person.name, 'Contato Somente Nome Telefone')
+        self.assertEqual(person.phone, '(98) 99111-2233')
+
+        res_edit_no_phone = self.client.post(reverse('contact_edit', kwargs={'pk': person.id}), {
+            'name': 'Nome Alterado Inválido',
+            'phone': '  ',
+        })
+        self.assertEqual(res_edit_no_phone.status_code, 302)
+        person.refresh_from_db()
+        self.assertEqual(person.name, 'Contato Somente Nome Telefone')
+        self.assertEqual(person.phone, '(98) 99111-2233')
+
+    def test_contacts_document_cpf_cnpj_encryption_mask_blind_index_and_secondary_phone_preservation(self):
+        from django.db import connection
+        from core.crypto import compute_blind_index, decrypt_value as orig_decrypt
+
+        self.client.force_login(self.agent_a)
+
+        # Comprimento inválido rejeitado na criação
+        res_invalid = self.client.post(reverse('contact_create'), {
+            'name': 'Doc Invalido',
+            'phone': '98988880001',
+            'document': '12345',
+        })
+        self.assertEqual(res_invalid.status_code, 302)
+        self.assertFalse(Person.objects.filter(name='Doc Invalido').exists())
+
+        # CPF (11 dígitos) -> normalizado, cifrado em repouso e mascarado na ficha
+        res_cpf = self.client.post(reverse('contact_create'), {
+            'name': 'Pessoa CPF Unico',
+            'phone': '98988880002',
+            'document': '12345678900',
+        })
+        self.assertEqual(res_cpf.status_code, 302)
+        p_cpf = Person.objects.get(name='Pessoa CPF Unico')
+        self.assertEqual(p_cpf.document, '123.456.789-00')
+        self.assertEqual(p_cpf.cpf, '123.456.789-00')
+        self.assertEqual(p_cpf.document_hash, compute_blind_index('12345678900'))
+
+        with connection.cursor() as cur:
+            cur.execute('SELECT document, cpf FROM core_person WHERE id = %s', [p_cpf.id])
+            raw_doc_cpf, raw_cpf = cur.fetchone()
+        self.assertTrue(raw_doc_cpf.startswith('enc::'))
+        self.assertTrue(raw_cpf.startswith('enc::'))
+        self.assertNotIn('123.456.789-00', raw_doc_cpf)
+
+        res_det_cpf = self.client.get(reverse('contact_detail', kwargs={'pk': p_cpf.id}))
+        self.assertEqual(res_det_cpf.status_code, 200)
+        self.assertContains(res_det_cpf, '***.456.789-**')
+        self.assertNotContains(res_det_cpf, '123.456.789-00')
+
+        # CNPJ (14 dígitos) -> normalizado, cifrado em repouso e mascarado na ficha
+        res_cnpj = self.client.post(reverse('contact_create'), {
+            'name': 'Empresa CNPJ Unico',
+            'phone': '98988880003',
+            'document': '12345678000199',
+        })
+        self.assertEqual(res_cnpj.status_code, 302)
+        p_cnpj = Person.objects.get(name='Empresa CNPJ Unico')
+        self.assertEqual(p_cnpj.document, '12.345.678/0001-99')
+        self.assertIsNone(p_cnpj.cpf)
+        self.assertEqual(p_cnpj.document_hash, compute_blind_index('12345678000199'))
+
+        with connection.cursor() as cur:
+            cur.execute('SELECT document FROM core_person WHERE id = %s', [p_cnpj.id])
+            raw_doc_cnpj = cur.fetchone()[0]
+        self.assertTrue(raw_doc_cnpj.startswith('enc::'))
+        self.assertNotIn('12.345.678/0001-99', raw_doc_cnpj)
+
+        res_det_cnpj = self.client.get(reverse('contact_detail', kwargs={'pk': p_cnpj.id}))
+        self.assertEqual(res_det_cnpj.status_code, 200)
+        self.assertContains(res_det_cnpj, '**.345.678/0001-**')
+        self.assertNotContains(res_det_cnpj, '12.345.678/0001-99')
+
+        # Comprimento inválido rejeitado na edição sem sobrescrever documento existente
+        res_edit_bad = self.client.post(reverse('contact_edit', kwargs={'pk': p_cnpj.id}), {
+            'name': 'Empresa CNPJ Unico',
+            'phone': '98988880003',
+            'document': '12345',
+        })
+        self.assertEqual(res_edit_bad.status_code, 302)
+        p_cnpj.refresh_from_db()
+        self.assertEqual(p_cnpj.document, '12.345.678/0001-99')
+
+        # Busca via blind index HMAC para CPF e CNPJ sem decifrar registros não correspondentes
+        for i in range(5):
+            Person.objects.create(
+                name=f'Contato Ruido {i}',
+                phone=f'989877700{i:02d}',
+                document=f'999.888.777-{i:02d}',
+                assigned_agent=self.agent_a,
+            )
+
+        with patch('core.crypto.decrypt_value', wraps=orig_decrypt) as spy_cpf:
+            res_search_cpf = self.client.get(reverse('contact_list'), {'q': '12345678900'})
+        self.assertEqual(res_search_cpf.status_code, 200)
+        self.assertContains(res_search_cpf, 'Pessoa CPF Unico')
+        self.assertNotContains(res_search_cpf, 'Empresa CNPJ Unico')
+        self.assertLessEqual(spy_cpf.call_count, 2)
+
+        with patch('core.crypto.decrypt_value', wraps=orig_decrypt) as spy_cnpj:
+            res_search_cnpj = self.client.get(reverse('contact_list'), {'q': '12.345.678/0001-99'})
+        self.assertEqual(res_search_cnpj.status_code, 200)
+        self.assertContains(res_search_cnpj, 'Empresa CNPJ Unico')
+        self.assertNotContains(res_search_cnpj, 'Pessoa CPF Unico')
+        self.assertLessEqual(spy_cnpj.call_count, 2)
+
+        # Preserva secondary_phone histórico no banco ao editar pelo formulário
+        p_legacy = Person.objects.create(
+            name='Legado Telefone Secundário',
+            phone='98988880004',
+            secondary_phone='(98) 3222-1100',
+            assigned_agent=self.agent_a,
+        )
+        res_edit_legacy = self.client.post(reverse('contact_edit', kwargs={'pk': p_legacy.id}), {
+            'name': 'Legado Atualizado',
+            'phone': '98988880099',
+            'secondary_phone': '',
+        })
+        self.assertEqual(res_edit_legacy.status_code, 302)
+        p_legacy.refresh_from_db()
+        self.assertEqual(p_legacy.name, 'Legado Atualizado')
+        self.assertEqual(p_legacy.secondary_phone, '(98) 3222-1100')
+
+    def test_contacts_list_and_detail_phone_icon_and_whatsapp_button(self):
+        import re
+
+        self.client.force_login(self.agent_a)
+        person = Person.objects.create(
+            name='Contato Ícones UI',
+            phone='(98) 99123-4567',
+            assigned_agent=self.agent_a,
+        )
+
+        for res in (
+            self.client.get(reverse('contact_list')),
+            self.client.get(reverse('contact_list'), HTTP_HX_REQUEST='true'),
+        ):
+            self.assertEqual(res.status_code, 200)
+            html = res.content.decode('utf-8')
+            self.assertIsNotNone(
+                re.search(
+                    r'<i[^>]*data-lucide="phone"[^>]*>.*?</i>\s*<span>\(98\) 99123-4567</span>',
+                    html,
+                    re.DOTALL,
+                ),
+                'Listagem de contatos deve exibir ícone data-lucide="phone" ao lado do telefone',
+            )
+            self.assertIsNotNone(
+                re.search(
+                    r'<a[^>]*href="https://wa\.me/5598991234567"[^>]*>.*?<i[^>]*data-lucide="message-circle"',
+                    html,
+                    re.DOTALL,
+                ),
+                'Listagem de contatos deve exibir botão/ícone distinto para WhatsApp',
+            )
+
+        res_detail = self.client.get(reverse('contact_detail', kwargs={'pk': person.id}))
+        self.assertEqual(res_detail.status_code, 200)
+        detail_html = res_detail.content.decode('utf-8')
+        self.assertIsNotNone(
+            re.search(
+                r'<i[^>]*data-lucide="phone"[^>]*>.*?</i>\s*<span>\(98\) 99123-4567</span>',
+                detail_html,
+                re.DOTALL,
+            )
+        )
+        self.assertIsNotNone(
+            re.search(
+                r'<a[^>]*href="https://wa\.me/5598991234567"[^>]*>.*?<i[^>]*data-lucide="message-circle"',
+                detail_html,
+                re.DOTALL,
+            )
+        )
+
+    def test_reports_properties_price_sorting_and_headers_across_html_xlsx_pdf(self):
+        from io import BytesIO
+        import openpyxl
+        from reportlab.platypus import SimpleDocTemplate, Table
+        from core.services.report_exporter import build_report_data
+
+        owner = Person.objects.create(
+            name='Proprietário Relatório W3',
+            phone='98991230000',
+            document='111.222.333-44',
+            client_type='owner',
+            assigned_agent=self.agent_a,
+        )
+        Property.objects.create(
+            code='W3P01',
+            title='Apartamento Compacto',
+            property_type='apartment',
+            transaction_type='sale',
+            sale_price=Decimal('300000.00'),
+            rental_price=Decimal('0.00'),
+            neighborhood='Calhau',
+            owner=owner,
+            captured_by=self.agent_a,
+            status='available',
+        )
+        Property.objects.create(
+            code='W3P02',
+            title='Cobertura Alto Padrão',
+            property_type='penthouse',
+            transaction_type='sale',
+            sale_price=Decimal('1200000.00'),
+            rental_price=Decimal('0.00'),
+            neighborhood='Ponta d Areia',
+            owner=owner,
+            captured_by=self.agent_a,
+            status='available',
+        )
+        Property.objects.create(
+            code='W3P03',
+            title='Sala Comercial Locação',
+            property_type='commercial',
+            transaction_type='rent',
+            sale_price=Decimal('0.00'),
+            rental_price=Decimal('4500.00'),
+            neighborhood='Renascença',
+            owner=owner,
+            captured_by=self.agent_a,
+            status='available',
+        )
+        Property.objects.create(
+            code='W3P04',
+            title='Casa Condomínio',
+            property_type='house',
+            transaction_type='sale',
+            sale_price=Decimal('750000.00'),
+            rental_price=Decimal('0.00'),
+            neighborhood='Olho d Agua',
+            owner=owner,
+            captured_by=self.agent_a,
+            status='available',
+        )
+
+        self.client.force_login(self.manager)
+
+        expected_orders = {
+            'price_desc': ['W3P02', 'W3P04', 'W3P01', 'W3P03'],
+            'price_asc': ['W3P03', 'W3P01', 'W3P04', 'W3P02'],
+        }
+
+        orig_build = SimpleDocTemplate.build
+
+        def cell_plain_text(cell):
+            if hasattr(cell, 'getPlainText'):
+                return cell.getPlainText()
+            if hasattr(cell, 'text'):
+                return cell.text
+            if isinstance(cell, (list, tuple)):
+                return ' '.join(cell_plain_text(item) for item in cell).strip()
+            return str(cell)
+
+        def capture_pdf_elements(get_response_fn):
+            captured = {'flowables': [], 'tables': []}
+
+            def spy_build(doc_self, flowables, *args, **kwargs):
+                for el in flowables:
+                    captured['flowables'].append(el)
+                    if isinstance(el, Table):
+                        captured['tables'].append([
+                            [cell_plain_text(cell) for cell in row]
+                            for row in el._cellvalues
+                        ])
+                return orig_build(doc_self, flowables, *args, **kwargs)
+
+            with patch.object(SimpleDocTemplate, 'build', autospec=True, side_effect=spy_build):
+                res = get_response_fn()
+            return res, captured
+
+        for sort_key, expected_codes in expected_orders.items():
+            # 1. build_report_data
+            rdata = build_report_data(self.manager, {'dataset': 'properties', 'sort': sort_key})
+            self.assertEqual([r[0] for r in rdata['rows']], expected_codes)
+
+            # 2. HTML
+            res_html = self.client.get(reverse('reports_index'), {'dataset': 'properties', 'sort': sort_key})
+            self.assertEqual(res_html.status_code, 200)
+            html = res_html.content.decode('utf-8')
+            tbody_start = html.find('<tbody')
+            tbody_html = html[tbody_start:] if tbody_start != -1 else html
+            positions = [tbody_html.index(code) for code in expected_codes]
+            self.assertEqual(positions, sorted(positions), f'Ordenação HTML incorreta para {sort_key}')
+
+            # 3. XLSX
+            res_xlsx = self.client.get(reverse('reports_export_excel'), {'dataset': 'properties', 'sort': sort_key})
+            self.assertEqual(res_xlsx.status_code, 200)
+            wb = openpyxl.load_workbook(BytesIO(res_xlsx.content), data_only=False)
+            ws = wb.active
+            header_row_idx = next(
+                r_idx
+                for r_idx in range(1, ws.max_row + 1)
+                if [ws.cell(row=r_idx, column=c).value for c in range(1, len(rdata['columns']) + 1)] == rdata['columns']
+            )
+            xlsx_codes = [
+                ws.cell(row=header_row_idx + 1 + idx, column=1).value
+                for idx in range(len(expected_codes))
+            ]
+            self.assertEqual(xlsx_codes, expected_codes, f'Ordenação XLSX incorreta para {sort_key}')
+
+            # 4. PDF
+            res_pdf, pdf_captured = capture_pdf_elements(
+                lambda sk=sort_key: self.client.get(reverse('reports_export_pdf'), {'dataset': 'properties', 'sort': sk})
+            )
+            self.assertEqual(res_pdf.status_code, 200)
+            self.assertTrue(res_pdf.content.startswith(b'%PDF'))
+            data_tables = [tbl for tbl in pdf_captured['tables'] if len(tbl) == len(expected_codes) + 1]
+            self.assertTrue(data_tables, 'Tabela de dados não encontrada no PDF de imóveis')
+            pdf_table_rows = data_tables[-1]
+            pdf_codes = [row[0] for row in pdf_table_rows[1:]]
+            self.assertEqual(pdf_codes, expected_codes, f'Ordenação PDF incorreta para {sort_key}')
+
+        # Colunas LGPD removidas e cabeçalho "Cadastrado" (nunca "Cadastrado em") em imóveis e contatos
+        for ds in ('properties', 'contacts'):
+            rdata = build_report_data(self.manager, {'dataset': ds})
+            self.assertIn('Cadastrado', rdata['columns'])
+            self.assertNotIn('Cadastrado em', rdata['columns'])
+            self.assertNotIn('Doc. Proprietário (LGPD)', rdata['columns'])
+            self.assertNotIn('CPF / CNPJ (LGPD)', rdata['columns'])
+
+            res_html = self.client.get(reverse('reports_index'), {'dataset': ds})
+            self.assertEqual(res_html.status_code, 200)
+            self.assertContains(res_html, 'Cadastrado')
+            self.assertNotContains(res_html, 'Cadastrado em')
+            self.assertNotContains(res_html, 'Doc. Proprietário')
+            self.assertNotContains(res_html, 'CPF / CNPJ (LGPD)')
+
+            res_xlsx = self.client.get(reverse('reports_export_excel'), {'dataset': ds})
+            wb = openpyxl.load_workbook(BytesIO(res_xlsx.content), data_only=False)
+            ws = wb.active
+            sheet_values = [
+                str(cell.value)
+                for row in ws.iter_rows()
+                for cell in row
+                if cell.value is not None
+            ]
+            self.assertIn('Cadastrado', sheet_values)
+            self.assertNotIn('Cadastrado em', sheet_values)
+            self.assertFalse(any('Doc. Proprietário' in v or 'CPF / CNPJ (LGPD)' in v for v in sheet_values))
+
+            res_pdf, pdf_captured = capture_pdf_elements(
+                lambda d=ds: self.client.get(reverse('reports_export_pdf'), {'dataset': d})
+            )
+            self.assertTrue(res_pdf.content.startswith(b'%PDF'))
+            data_tables = [tbl for tbl in pdf_captured['tables'] if len(tbl) >= 2]
+            pdf_header = data_tables[-1][0]
+            self.assertIn('Cadastrado', pdf_header)
+            self.assertNotIn('Cadastrado em', pdf_header)
+            self.assertNotIn('Doc. Proprietário (LGPD)', pdf_header)
+            self.assertNotIn('CPF / CNPJ (LGPD)', pdf_header)
+
+    def test_reports_xlsx_left_alignment_preserving_a12_b6_and_pdf_filter_summary(self):
+        from datetime import date, datetime
+        from io import BytesIO
+        import openpyxl
+        from reportlab.lib.enums import TA_CENTER
+        from reportlab.platypus import Paragraph, SimpleDocTemplate
+        from core.services.report_exporter import (
+            _format_pdf_filter_summary,
+            build_report_data,
+            export_report_xlsx,
+        )
+
+        now = timezone.now()
+        person_formula = Person.objects.create(
+            name='=SUM(A1:A2)',
+            phone='98991110001',
+            assigned_agent=self.agent_a,
+        )
+        prop = Property.objects.create(
+            code='ALIGN01',
+            title='Imóvel Alinhamento XLSX',
+            property_type='apartment',
+            transaction_type='sale',
+            sale_price=Decimal('550000.00'),
+            rental_price=Decimal('2500.00'),
+            usable_area=Decimal('95.50'),
+            bedrooms=3,
+            parking_spaces=2,
+            neighborhood='Calhau',
+            owner=person_formula,
+            captured_by=self.agent_a,
+            status='available',
+        )
+        lead = PropertyLead.objects.create(
+            title='Lead Alinhamento XLSX',
+            client=person_formula,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+            budget=Decimal('550000.00'),
+            status='open',
+        )
+        PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop,
+            agent=self.agent_a,
+            scheduled_date=now + timedelta(days=1),
+            status='scheduled',
+        )
+        Activity.objects.create(
+            title='Tarefa Alinhamento XLSX',
+            task_type='call',
+            priority='high',
+            due_date=now + timedelta(days=2),
+            assigned_to=self.agent_a,
+            lead=lead,
+            related_property=prop,
+            is_completed=False,
+        )
+
+        saw_formula_sanitized = False
+        saw_native_date = False
+        observed_col_types = set()
+
+        for ds in ('overview', 'leads', 'properties', 'contacts', 'visits', 'tasks'):
+            report_data = build_report_data(self.manager, {'dataset': ds})
+            xlsx_bytes = export_report_xlsx(report_data, self.manager)
+            wb = openpyxl.load_workbook(BytesIO(xlsx_bytes), data_only=False)
+            ws = wb.active
+
+            columns = report_data['columns']
+            col_types = report_data['col_types']
+            excel_rows = report_data['excel_rows']
+            self.assertGreater(len(excel_rows), 0)
+
+            header_row_idx = next(
+                r_idx
+                for r_idx in range(1, ws.max_row + 1)
+                if [ws.cell(row=r_idx, column=c).value for c in range(1, len(columns) + 1)] == columns
+            )
+
+            for c_idx in range(1, len(columns) + 1):
+                hcell = ws.cell(row=header_row_idx, column=c_idx)
+                self.assertEqual(hcell.alignment.horizontal, 'left', f'{ds}: cabeçalho {c_idx} deve ser left')
+
+            for r_offset in range(len(excel_rows)):
+                excel_r = header_row_idx + 1 + r_offset
+                for c_idx, ctype in enumerate(col_types, start=1):
+                    observed_col_types.add(ctype)
+                    cell = ws.cell(row=excel_r, column=c_idx)
+                    self.assertEqual(
+                        cell.alignment.horizontal,
+                        'left',
+                        f'{ds}: célula ({excel_r}, {c_idx}) tipo {ctype} deve ter alinhamento left',
+                    )
+                    if isinstance(cell.value, str):
+                        self.assertFalse(cell.value.startswith('='))
+                        if cell.value == "'=SUM(A1:A2)":
+                            self.assertEqual(cell.data_type, 's')
+                            saw_formula_sanitized = True
+                    if ctype in ('date', 'datetime') and isinstance(cell.value, (date, datetime)):
+                        self.assertEqual(cell.data_type, 'd')
+                        saw_native_date = True
+
+        self.assertEqual(observed_col_types, {'currency', 'int', 'decimal', 'date', 'datetime', 'text'})
+        self.assertTrue(saw_formula_sanitized)
+        self.assertTrue(saw_native_date)
+
+        # PDF: _format_pdf_filter_summary + build_report_data + export_report_pdf para corretor
+        formatted_summary = _format_pdf_filter_summary([
+            'Conjunto: Imóveis',
+            'Corretor: Corretor Alfa (Minha Carteira)',
+            'Período: Todo o histórico',
+        ])
+        self.assertNotIn('Conjunto:', formatted_summary)
+        self.assertNotIn('(Minha Carteira)', formatted_summary)
+        self.assertNotIn('(Minha carteira)', formatted_summary)
+        self.assertIn('Corretor: Corretor Alfa', formatted_summary)
+
+        agent_report = build_report_data(self.agent_a, {'dataset': 'properties'})
+        self.assertFalse(
+            any('(minha carteira)' in item.lower() for item in agent_report['filter_summary'])
+        )
+
+        orig_build = SimpleDocTemplate.build
+        captured_flowables = []
+
+        def spy_build(doc_self, flowables, *args, **kwargs):
+            captured_flowables.extend(flowables)
+            return orig_build(doc_self, flowables, *args, **kwargs)
+
+        self.client.force_login(self.agent_a)
+        with patch.object(SimpleDocTemplate, 'build', autospec=True, side_effect=spy_build):
+            res_pdf = self.client.get(reverse('reports_export_pdf'), {'dataset': 'properties'})
+
+        self.assertEqual(res_pdf.status_code, 200)
+        self.assertTrue(res_pdf.content.startswith(b'%PDF'))
+
+        filter_paragraphs = [
+            el for el in captured_flowables
+            if isinstance(el, Paragraph) and 'Filtros aplicados:' in el.text
+        ]
+        self.assertEqual(len(filter_paragraphs), 1)
+        filter_p = filter_paragraphs[0]
+        self.assertEqual(filter_p.style.alignment, TA_CENTER)
+        self.assertNotIn('Conjunto:', filter_p.text)
+        self.assertNotIn('(Minha Carteira)', filter_p.text)
+        self.assertNotIn('(Minha carteira)', filter_p.text)
+        self.assertIn('Corretor Alfa', filter_p.text)
+
+    def test_kanban_move_stage_closes_drawer_and_toggle_link_oob_sync(self):
+        import re
+        from pathlib import Path
+        from django.conf import settings as django_settings
+
+        client_person = Person.objects.create(
+            name='Cliente Match Kanban',
+            phone='98991231234',
+            assigned_agent=self.agent_a,
+        )
+        prop = Property.objects.create(
+            code='KNB99',
+            title='Apartamento Vista Mar Kanban',
+            property_type='apartment',
+            transaction_type='sale',
+            sale_price=Decimal('500000.00'),
+            neighborhood='Calhau',
+            bedrooms=3,
+            usable_area=100,
+            captured_by=self.agent_a,
+            status='available',
+        )
+        lead = PropertyLead.objects.create(
+            title='Lead Kanban Onda 3',
+            client=client_person,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+            transaction_type='buy',
+            property_type='apartment',
+            budget=Decimal('550000.00'),
+            preferred_location='Calhau',
+        )
+
+        self.client.force_login(self.agent_a)
+
+        # Item 11: move_stage retorna close_drawer=True e executeMoveStage fecha o drawer sem GET .../drawer/
+        res_move = self.client.post(
+            reverse('lead_move_stage', kwargs={'pk': lead.id}),
+            data=json.dumps({'stage_id': self.stage_next.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_move.status_code, 200)
+        move_json = res_move.json()
+        self.assertIs(move_json['success'], True)
+        self.assertIs(move_json['close_drawer'], True)
+
+        kanban_tpl = (Path(django_settings.BASE_DIR) / 'core' / 'templates' / 'kanban' / 'kanban.html').read_text(
+            encoding='utf-8'
+        )
+        fn_match = re.search(
+            r'function executeMoveStage\b.*?(?=</script>)',
+            kanban_tpl,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(fn_match, 'Função executeMoveStage não encontrada em kanban.html')
+        fn_body = fn_match.group(0)
+        self.assertIn("htmx.trigger(document.body, 'refreshKanban')", fn_body)
+        self.assertIn('alpineData.leadDrawerOpen = false', fn_body)
+        self.assertNotIn('/drawer/', fn_body)
+
+        # Item 12: M3 preservado (GET -> 405) + POST link/unlink retorna #lead-matches-container e OOB #lead-linked-properties-section
+        toggle_url = reverse('lead_toggle_property_link', kwargs={'lead_id': lead.id, 'property_id': prop.id})
+        self.assertEqual(self.client.get(toggle_url).status_code, 405)
+
+        res_link = self.client.post(toggle_url, {'action': 'link'})
+        self.assertEqual(res_link.status_code, 200)
+        self.assertTrue(lead.interested_properties.filter(pk=prop.pk).exists())
+        link_html = res_link.content.decode('utf-8')
+        self.assertIn('id="lead-matches-container"', link_html)
+        oob_link_match = re.search(
+            r'<div id="lead-linked-properties-section"[^>]*hx-swap-oob="outerHTML"[^>]*>.*$',
+            link_html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(oob_link_match, 'Bloco OOB #lead-linked-properties-section ausente ao vincular')
+        oob_link_html = oob_link_match.group(0)
+        self.assertIn(f'[{prop.code}]', oob_link_html)
+        self.assertIn(prop.title[:20], oob_link_html)
+
+        res_unlink = self.client.post(toggle_url, {'action': 'unlink'})
+        self.assertEqual(res_unlink.status_code, 200)
+        self.assertFalse(lead.interested_properties.filter(pk=prop.pk).exists())
+        unlink_html = res_unlink.content.decode('utf-8')
+        self.assertIn('id="lead-matches-container"', unlink_html)
+        oob_unlink_match = re.search(
+            r'<div id="lead-linked-properties-section"[^>]*hx-swap-oob="outerHTML"[^>]*class="hidden"[^>]*></div>',
+            unlink_html,
+        )
+        self.assertIsNotNone(oob_unlink_match, 'Bloco OOB oculto #lead-linked-properties-section ausente ao desvincular')
+        self.assertNotIn(prop.code, oob_unlink_match.group(0))
+
+
+
 
 
 

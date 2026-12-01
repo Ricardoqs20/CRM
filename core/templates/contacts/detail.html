@@ -70,7 +70,10 @@
     <div class="grid grid-cols-1 sm:grid-cols-4 gap-4 mt-5 pt-4 border-t border-slate-100 text-sm">
       <div>
         <p class="text-[11px] uppercase tracking-wide text-slate-400 font-medium">Telefone</p>
-        <p class="text-slate-800 mt-0.5">{{ contact.phone|default:"—" }}</p>
+        <p class="text-slate-800 mt-0.5 inline-flex items-center gap-1.5 tabular-nums">
+          <i data-lucide="phone" class="w-3.5 h-3.5 text-slate-500 shrink-0"></i>
+          <span>{{ contact.phone|default:"—" }}</span>
+        </p>
         {% if contact.secondary_phone %}<p class="text-slate-500 text-xs">{{ contact.secondary_phone }}</p>{% endif %}
       </div>
       <div>
@@ -78,12 +81,8 @@
         <p class="text-slate-800 mt-0.5">{{ contact.email|default:"—" }}</p>
       </div>
       <div>
-        <p class="text-[11px] uppercase tracking-wide text-slate-400 font-medium">Documento{% if not revealed_document %} (Mascarado){% endif %}</p>
-        <p class="text-slate-800 mt-0.5 font-mono text-xs tabular-nums">{% if revealed_document %}{{ revealed_document }}{% else %}{{ contact.masked_document|default:"—" }}{% endif %}</p>
-      </div>
-      <div>
-        <p class="text-[11px] uppercase tracking-wide text-slate-400 font-medium">CPF{% if not revealed_cpf %} (Mascarado){% endif %}</p>
-        <p class="text-slate-800 mt-0.5 font-mono text-xs tabular-nums">{% if revealed_cpf %}{{ revealed_cpf }}{% else %}{{ contact.masked_cpf|default:"—" }}{% endif %}</p>
+        <p class="text-[11px] uppercase tracking-wide text-slate-400 font-medium">CPF / CNPJ{% if not revealed_document and not revealed_cpf %} (Mascarado){% endif %}</p>
+        <p class="text-slate-800 mt-0.5 font-mono text-xs tabular-nums">{% if revealed_document %}{{ revealed_document }}{% elif revealed_cpf %}{{ revealed_cpf }}{% else %}{{ contact.masked_document|default:"—" }}{% endif %}</p>
       </div>
       <div>
         <p class="text-[11px] uppercase tracking-wide text-slate-400 font-medium">Profissão</p>

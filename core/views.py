@@ -31,6 +31,7 @@ from django.http import (
     JsonResponse,
 )
 from django.shortcuts import get_object_or_404, redirect, render
+from django.template.loader import render_to_string
 from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -933,6 +934,28 @@ def _parse_optional_date(raw_value):
         return None
 
 
+def _normalize_cpf_cnpj(raw_value: str | None) -> tuple[str | None, str | None]:
+    """Valida e normaliza CPF (11 dígitos) ou CNPJ (14 dígitos)."""
+    if not (raw_value or '').strip():
+        return None, None
+    digits = re.sub(r'\D', '', raw_value or '')
+    if len(digits) == 11:
+        formatted = f"{digits[:3]}.{digits[3:6]}.{digits[6:9]}-{digits[9:]}"
+        return formatted, None
+    if len(digits) == 14:
+        formatted = f"{digits[:2]}.{digits[2:5]}.{digits[5:8]}/{digits[8:12]}-{digits[12:]}"
+        return formatted, None
+    return None, 'Informe um CPF (11 dígitos) ou CNPJ (14 dígitos) válido.'
+
+
+def _sync_document_and_cpf(normalized_doc: str | None) -> tuple[str | None, str | None]:
+    """Retorna (document, cpf) sincronizados para CPF (11 dígitos) ou CNPJ (14 dígitos)."""
+    if not normalized_doc:
+        return None, None
+    digits = re.sub(r'\D', '', normalized_doc)
+    return normalized_doc, (normalized_doc if len(digits) == 11 else None)
+
+
 # ==========================================
 # VIEWS DO FUNIL KANBAN & VISÃO 360° DO LEAD
 # ==========================================
@@ -1085,10 +1108,18 @@ def lead_toggle_property_link(request, lead_id, property_id):
         )
 
     matching_properties = get_matching_properties_for_lead(lead)
-    return render(request, 'kanban/partials/lead_matches.html', {
-        'lead': lead,
-        'matching_properties': matching_properties
-    })
+    linked_properties = list(lead.interested_properties.all())
+    matches_html = render_to_string(
+        'kanban/partials/lead_matches.html',
+        {'lead': lead, 'matching_properties': matching_properties},
+        request=request,
+    )
+    linked_html = render_to_string(
+        'kanban/partials/lead_linked_properties.html',
+        {'lead': lead, 'linked_properties': linked_properties, 'oob': True},
+        request=request,
+    )
+    return HttpResponse(matches_html + '\n' + linked_html)
 
 
 @login_required(login_url='crm_login')
@@ -1203,6 +1234,7 @@ def lead_move_stage_view(request, pk):
         'status': lead.status,
         'lost_reason': lead.lost_reason,
         'columns': columns,
+        'close_drawer': True,
     })
 
 
@@ -3428,9 +3460,7 @@ def contact_create_view(request):
         name = request.POST.get('name', '').strip()
         phone = request.POST.get('phone', '').strip()
         email = request.POST.get('email', '').strip() or None
-        secondary_phone = request.POST.get('secondary_phone', '').strip() or None
-        document = request.POST.get('document', '').strip() or None
-        cpf = request.POST.get('cpf', '').strip() or None
+        raw_doc = (request.POST.get('document') or request.POST.get('cpf') or '').strip()
         profession = request.POST.get('profession', '').strip() or None
         birth_date = _parse_optional_date(request.POST.get('birth_date'))
         client_type = (request.POST.get('client_type') or '').strip() or 'buyer'
@@ -3448,6 +3478,12 @@ def contact_create_view(request):
         if not name or not phone:
             messages.error(request, 'Nome e telefone são obrigatórios.')
             return redirect('contact_create')
+
+        normalized_doc, doc_err = _normalize_cpf_cnpj(raw_doc)
+        if doc_err:
+            messages.error(request, doc_err)
+            return redirect('contact_create')
+        document, cpf = _sync_document_and_cpf(normalized_doc)
 
         if user_is_mgr:
             if 'assigned_agent' in request.POST:
@@ -3471,7 +3507,7 @@ def contact_create_view(request):
             name=name,
             phone=phone,
             email=email,
-            secondary_phone=secondary_phone,
+            secondary_phone=None,
             document=document,
             cpf=cpf,
             profession=profession,
@@ -3536,22 +3572,29 @@ def contact_edit_view(request, pk):
         person.name = name
         person.phone = phone
         person.email = request.POST.get('email', '').strip() or None
-        person.secondary_phone = request.POST.get('secondary_phone', '').strip() or None
         if request.POST.get('document_masked_present') == '1':
             if parse_strict_bool(request.POST.get('clear_document'), default=False):
                 person.document = None
-            elif raw_doc := request.POST.get('document', '').strip():
-                person.document = raw_doc
-        elif 'document' in request.POST:
-            person.document = request.POST.get('document', '').strip() or None
-
-        if request.POST.get('cpf_masked_present') == '1':
-            if parse_strict_bool(request.POST.get('clear_cpf'), default=False):
                 person.cpf = None
-            elif raw_cpf := request.POST.get('cpf', '').strip():
-                person.cpf = raw_cpf
-        elif 'cpf' in request.POST:
-            person.cpf = request.POST.get('cpf', '').strip() or None
+            else:
+                raw_doc = (request.POST.get('document') or '').strip()
+                if raw_doc and '*' not in raw_doc:
+                    normalized_doc, doc_err = _normalize_cpf_cnpj(raw_doc)
+                    if doc_err:
+                        messages.error(request, doc_err)
+                        return redirect('contact_edit', pk=person.pk)
+                    person.document, person.cpf = _sync_document_and_cpf(normalized_doc)
+        elif 'document' in request.POST or 'cpf' in request.POST:
+            raw_doc = (request.POST.get('document') or request.POST.get('cpf') or '').strip()
+            if not raw_doc:
+                person.document = None
+                person.cpf = None
+            else:
+                normalized_doc, doc_err = _normalize_cpf_cnpj(raw_doc)
+                if doc_err:
+                    messages.error(request, doc_err)
+                    return redirect('contact_edit', pk=person.pk)
+                person.document, person.cpf = _sync_document_and_cpf(normalized_doc)
         if 'profession' in request.POST:
             person.profession = request.POST.get('profession', '').strip() or None
         if 'birth_date' in request.POST:
