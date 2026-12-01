@@ -2336,7 +2336,7 @@ class Phase3ABackendPerformanceTests(TestCase):
         self.assertFalse(loader.detect_conflicts())
         leaves = loader.graph.leaf_nodes('core')
         self.assertEqual(len(leaves), 1)
-        self.assertEqual(leaves[0][1], '0024_fase7_properties_teams_features_and_cep')
+        self.assertEqual(leaves[0][1], '0025_fase9_visit_calendar_id_and_convergent_hardening')
 
         # Nenhuma migração posterior à 0003 deve usar default=1 em Pipeline/Stage ou DeleteModel em entidades core
         protected_models = {'person', 'pipeline', 'stage', 'property', 'propertylead', 'propertyvisit'}
@@ -5934,7 +5934,7 @@ class Phase8ReleaseHardeningTests(TestCase):
                         return self._inner.__exit__(exc_type, exc_val, exc_tb)
 
                     def execute(self, sql, params=None):
-                        if 'UPDATE' in sql and self._state['updates'] < 5:
+                        if 'UPDATE' in sql:
                             self._state['updates'] += 1
                             raise IntegrityError('simulação de contenção extrema')
                         return self._inner.execute(sql, params)
@@ -5984,6 +5984,576 @@ class Phase8ReleaseHardeningTests(TestCase):
         self.assertTrue(ApprovedUserMiddleware._is_exempt_path('/integrations/portal-media/123/'))
         self.assertFalse(ApprovedUserMiddleware._is_exempt_path('/integrations/portal-media/extra/123/'))
         self.assertFalse(ApprovedUserMiddleware._is_exempt_path('/visits/feed/1234.ics'))
+
+
+class Phase9ReleaseHardeningTests(TestCase):
+    """Testes de aceite da Fase 9: vinculados em leads, 404 sob lock, CNPJ na API, 0023/0025, calendar_id atômico, fallback code e DB cache."""
+
+    def setUp(self):
+        self.client = Client()
+        self.team_alpha = Team.objects.create(name='Equipe Alfa P9', is_active=True)
+        self.team_beta = Team.objects.create(name='Equipe Beta P9', is_active=True)
+
+        self.manager = User.objects.create_user(username='p9_mgr', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.manager, role='manager', is_approved=True, team=self.team_alpha)
+
+        self.agent_a = User.objects.create_user(username='p9_agent_a', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_a, role='agent', is_approved=True, team=self.team_alpha)
+
+        self.agent_colleague = User.objects.create_user(username='p9_colleague_a', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_colleague, role='agent', is_approved=True, team=self.team_alpha)
+
+        self.pipeline = Pipeline.objects.create(name='Funil Fase 9', is_default=True)
+        self.stage_open = Stage.objects.create(pipeline=self.pipeline, name='Novo P9', order=1, stage_type='open')
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_1_lead_linked_properties_revoke_team_share_hides_from_drawer_htmx_and_api(self):
+        prop_mine = Property.objects.create(
+            code='P9MINE1',
+            title='Apt Próprio P9',
+            property_type='apartment',
+            transaction_type='sale',
+            sale_price=Decimal('500000.00'),
+            neighborhood='Renascença',
+            bedrooms=3,
+            status='available',
+            captured_by=self.agent_a,
+        )
+        prop_colleague = Property.objects.create(
+            code='P9REVOK1',
+            title='Cobertura Colega Revogável',
+            property_type='apartment',
+            transaction_type='sale',
+            sale_price=Decimal('650000.00'),
+            neighborhood='Calhau',
+            bedrooms=3,
+            status='available',
+            captured_by=self.agent_colleague,
+            share_with_team=True,
+        )
+        buyer = Person.objects.create(name='Comprador P9', phone='98991112200', assigned_agent=self.agent_a)
+        lead = PropertyLead.objects.create(
+            title='Lead P9 Revogação',
+            client=buyer,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            transaction_type='buy',
+            property_type='apartment',
+            budget=Decimal('700000.00'),
+            agent=self.agent_a,
+        )
+        lead.interested_properties.add(prop_mine, prop_colleague)
+
+        self.client.force_login(self.agent_a)
+
+        # Enquanto compartilhado na equipe, aparece na gaveta e na API
+        res_drawer_before = self.client.get(reverse('lead_detail_drawer', kwargs={'pk': lead.id}))
+        self.assertEqual(res_drawer_before.status_code, 200)
+        self.assertContains(res_drawer_before, 'P9REVOK1')
+        res_api_before = self.client.get(f'/api/leads/{lead.id}/')
+        self.assertEqual(res_api_before.status_code, 200)
+        self.assertIn(prop_colleague.id, res_api_before.json()['interested_properties'])
+
+        # Revoga compartilhamento com a equipe (sem alterar M2M no banco)
+        prop_colleague.share_with_team = False
+        prop_colleague.save(update_fields=['share_with_team'])
+
+        # Gaveta omite completamente código/título do imóvel revogado
+        res_drawer_after = self.client.get(reverse('lead_detail_drawer', kwargs={'pk': lead.id}))
+        self.assertEqual(res_drawer_after.status_code, 200)
+        self.assertContains(res_drawer_after, 'P9MINE1')
+        self.assertNotContains(res_drawer_after, 'P9REVOK1')
+        self.assertNotContains(res_drawer_after, 'Cobertura Colega Revogável')
+
+        # POST de vínculo (ex.: alternando P9MINE1) também omite P9REVOK1 na resposta OOB
+        res_post_after = self.client.post(
+            reverse('lead_toggle_property_link', kwargs={'lead_id': lead.id, 'property_id': prop_mine.id}),
+            {'action': 'link'},
+        )
+        self.assertEqual(res_post_after.status_code, 200)
+        self.assertContains(res_post_after, 'P9MINE1')
+        self.assertNotContains(res_post_after, 'P9REVOK1')
+        self.assertNotContains(res_post_after, 'Cobertura Colega Revogável')
+
+        # API REST de Lead também filtra interested_properties e interested_properties_details
+        res_api_after = self.client.get(f'/api/leads/{lead.id}/')
+        self.assertEqual(res_api_after.status_code, 200)
+        api_payload = res_api_after.json()
+        self.assertEqual(api_payload['interested_properties'], [prop_mine.id])
+        self.assertEqual([d['code'] for d in api_payload['interested_properties_details']], ['P9MINE1'])
+
+        # Agora transfere colega para Beta mantendo share_with_team=True -> também oculto
+        prop_colleague.share_with_team = True
+        prop_colleague.save(update_fields=['share_with_team'])
+        self.agent_colleague.profile.team = self.team_beta
+        self.agent_colleague.profile.save(update_fields=['team'])
+
+        res_drawer_other_team = self.client.get(reverse('lead_detail_drawer', kwargs={'pk': lead.id}))
+        self.assertNotContains(res_drawer_other_team, 'P9REVOK1')
+
+    def test_2_concurrent_delete_under_lock_returns_404_not_500(self):
+        from core.views import PropertyLeadViewSet, PropertyViewSet
+
+        prop = Property.objects.create(code='P9RACE01', title='Imóvel Race 404', neighborhood='Turu', captured_by=self.agent_a)
+        buyer = Person.objects.create(name='Cliente Race P9', phone='98991112201', assigned_agent=self.agent_a)
+        lead = PropertyLead.objects.create(
+            title='Lead Race 404',
+            client=buyer,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+
+        self.client.force_login(self.agent_a)
+
+        # PropertyViewSet perform_update após deleção concorrente -> 404
+        orig_prop_update = PropertyViewSet.perform_update
+
+        def delete_prop_before_update(view_self, serializer):
+            Property.objects.filter(pk=prop.pk).delete()
+            return orig_prop_update(view_self, serializer)
+
+        with patch.object(PropertyViewSet, 'perform_update', new=delete_prop_before_update):
+            res_p_upd = self.client.patch(
+                f'/api/properties/{prop.id}/',
+                data=json.dumps({'title': 'Novo Título'}),
+                content_type='application/json',
+            )
+        self.assertEqual(res_p_upd.status_code, 404)
+
+        # PropertyViewSet perform_destroy após deleção concorrente -> 404
+        prop2 = Property.objects.create(code='P9RACE02', title='Imóvel Race Del', neighborhood='Turu', captured_by=self.agent_a)
+        orig_prop_destroy = PropertyViewSet.perform_destroy
+
+        def delete_prop_before_destroy(view_self, instance):
+            Property.objects.filter(pk=prop2.pk).delete()
+            return orig_prop_destroy(view_self, instance)
+
+        with patch.object(PropertyViewSet, 'perform_destroy', new=delete_prop_before_destroy):
+            res_p_del = self.client.delete(f'/api/properties/{prop2.id}/')
+        self.assertEqual(res_p_del.status_code, 404)
+
+        # PropertyLeadViewSet perform_update e perform_destroy após deleção concorrente -> 404
+        orig_lead_update = PropertyLeadViewSet.perform_update
+
+        def delete_lead_before_update(view_self, serializer):
+            PropertyLead.objects.filter(pk=lead.pk).delete()
+            return orig_lead_update(view_self, serializer)
+
+        with patch.object(PropertyLeadViewSet, 'perform_update', new=delete_lead_before_update):
+            res_l_upd = self.client.patch(
+                f'/api/leads/{lead.id}/',
+                data=json.dumps({'title': 'Novo Título Lead'}),
+                content_type='application/json',
+            )
+        self.assertEqual(res_l_upd.status_code, 404)
+
+        lead2 = PropertyLead.objects.create(
+            title='Lead Race Del 404',
+            client=buyer,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+        orig_lead_destroy = PropertyLeadViewSet.perform_destroy
+
+        def delete_lead_before_destroy(view_self, instance):
+            PropertyLead.objects.filter(pk=lead2.pk).delete()
+            return orig_lead_destroy(view_self, instance)
+
+        with patch.object(PropertyLeadViewSet, 'perform_destroy', new=delete_lead_before_destroy):
+            res_l_del = self.client.delete(f'/api/leads/{lead2.id}/')
+        self.assertEqual(res_l_del.status_code, 404)
+
+    def test_3_api_persons_validates_alphanumeric_cnpj_check_digits_and_blind_index(self):
+        from core.crypto import compute_blind_index
+
+        self.client.force_login(self.agent_a)
+
+        # CNPJ alfanumérico com DV inválido -> 400
+        res_bad = self.client.post(
+            '/api/persons/',
+            data=json.dumps({
+                'name': 'API Empresa DV Inválido',
+                'phone': '(98) 99111-3300',
+                'document': '12.ABC.345/01DE-99',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_bad.status_code, 400)
+        self.assertFalse(Person.objects.filter(name='API Empresa DV Inválido').exists())
+
+        # CPF com tamanho inválido -> 400
+        res_bad_cpf = self.client.post(
+            '/api/persons/',
+            data=json.dumps({
+                'name': 'API CPF Inválido',
+                'phone': '(98) 99111-3301',
+                'cpf': '12345',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_bad_cpf.status_code, 400)
+
+        # CNPJ alfanumérico válido -> 201, normalizado, cifrado e pesquisável via HMAC
+        res_ok = self.client.post(
+            '/api/persons/',
+            data=json.dumps({
+                'name': 'API Construtora Alfa',
+                'phone': '(98) 99111-3302',
+                'document': '12abc34501de35',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_ok.status_code, 201)
+        person = Person.objects.get(name='API Construtora Alfa')
+        self.assertEqual(person.document, '12.ABC.345/01DE-35')
+        self.assertIsNone(person.cpf)
+        self.assertEqual(person.document_hash, compute_blind_index('12ABC34501DE35'))
+
+        res_search = self.client.get(reverse('contact_list'), {'q': '12.ABC.345/01DE-35'})
+        self.assertEqual(res_search.status_code, 200)
+        self.assertContains(res_search, 'API Construtora Alfa')
+
+    def test_4_0023_resumable_and_0025_convergent_migration_from_0b68df9(self):
+        from types import SimpleNamespace
+        from django.apps import apps as django_apps
+
+        mod_0023 = importlib.import_module('core.migrations.0023_fase6_pending_calendar_unique_and_idempotent_backfill')
+        mod_0025 = importlib.import_module('core.migrations.0025_fase9_visit_calendar_id_and_convergent_hardening')
+
+        # 1. Reexecução da criação do índice da 0023 não falha quando já existe no banco
+        sqlite_editor = SimpleNamespace(
+            connection=connection,
+            quote_name=connection.ops.quote_name,
+        )
+        mod_0023._ensure_pending_calendar_unique_index(django_apps, sqlite_editor)
+        mod_0023._ensure_pending_calendar_unique_index(django_apps, sqlite_editor)
+
+        # 2. 0025 garante defaults PostgreSQL + backfill + custódia divergente + reindexação HMAC em lotes
+        executed_pg_sql = []
+
+        class _FakePgCursor:
+            def __init__(self):
+                self._last_sql = ''
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return False
+
+            def execute(self, sql, params=None):
+                self._last_sql = sql
+                executed_pg_sql.append(sql)
+
+            def fetchall(self):
+                return []
+
+        class _FakePgConn:
+            vendor = 'postgresql'
+
+            def cursor(self):
+                return _FakePgCursor()
+
+        fake_pg_editor = SimpleNamespace(
+            connection=_FakePgConn(),
+            quote_name=lambda ident: f'"{ident}"',
+        )
+        mod_0025._ensure_postgres_property_defaults(fake_pg_editor)
+        for col in ('cep', 'external_features', 'observations', 'share_with_team', 'sun_position'):
+            self.assertTrue(any(f'ALTER COLUMN "{col}" SET DEFAULT' in s for s in executed_pg_sql))
+            self.assertTrue(any(f'ALTER COLUMN "{col}" SET NOT NULL' in s for s in executed_pg_sql))
+
+        # Simula estado legado vindo de 0b68df9:
+        # - custódia com current_holder=agent_a e current_visit apontando para visita do agent_colleague
+        # - Property com zip_code e morning_sun sem cep/sun_position
+        # - Person com document alfanumérico e document_hash vazio/desatualizado
+        now = timezone.now()
+        prop_leg = Property.objects.create(
+            code='P9MIG01',
+            title='Legado 0025',
+            neighborhood='Calhau',
+            captured_by=self.agent_a,
+            zip_code='65075300',
+            morning_sun=True,
+        )
+        Property.objects.filter(pk=prop_leg.pk).update(cep='', sun_position='')
+
+        person_leg = Person.objects.create(
+            name='Alfanumérico Legado 0025',
+            phone='98991114400',
+            document='12.ABC.345/01DE-35',
+            assigned_agent=self.agent_a,
+        )
+        Person.objects.filter(pk=person_leg.pk).update(document_hash='stale_hash_0b68df9')
+
+        lead_leg = PropertyLead.objects.create(
+            title='Lead Mig 0025',
+            client=person_leg,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+        v_colleague = PropertyVisit.objects.create(
+            lead=lead_leg,
+            visit_property=prop_leg,
+            agent=self.agent_colleague,
+            scheduled_date=now,
+            key_status='with_agent',
+            key_withdrawn_at=now,
+        )
+        v_holder = PropertyVisit.objects.create(
+            lead=lead_leg,
+            visit_property=prop_leg,
+            agent=self.agent_a,
+            scheduled_date=now - timedelta(hours=1),
+            key_status='with_agent',
+            key_withdrawn_at=now - timedelta(hours=1),
+        )
+        custody_div = PropertyKeyCustody.objects.create(
+            property=prop_leg,
+            status='with_agent',
+            current_holder=self.agent_a,
+            current_visit=v_colleague,
+            withdrawn_at=now,
+        )
+
+        # Executa 0025 completa (e reexecuta para confirmar idempotência)
+        mod_0025.convergent_hardening_0025(django_apps, sqlite_editor)
+        mod_0025.convergent_hardening_0025(django_apps, sqlite_editor)
+
+        prop_leg.refresh_from_db()
+        self.assertEqual(prop_leg.cep, '65075-300')
+        self.assertEqual(prop_leg.sun_position, 'morning_sun')
+
+        custody_div.refresh_from_db()
+        v_colleague.refresh_from_db()
+        v_holder.refresh_from_db()
+        self.assertEqual(custody_div.current_visit_id, v_holder.id)
+        self.assertEqual(v_holder.key_status, 'with_agent')
+        self.assertEqual(v_colleague.key_status, 'returned')
+
+        person_leg.refresh_from_db()
+        from core.crypto import compute_blind_index
+        self.assertEqual(person_leg.document_hash, compute_blind_index('12ABC34501DE35'))
+
+    def test_5_concurrent_calendar_switch_a_to_b_preserves_visit_references(self):
+        from core.calendar_sync import resolve_pending_calendar_deletions
+
+        buyer = Person.objects.create(name='Cliente Cal P9', phone='98991115500', assigned_agent=self.agent_a)
+        lead = PropertyLead.objects.create(
+            title='Lead Cal P9',
+            client=buyer,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+        prop = Property.objects.create(code='P9CAL01', title='Imóvel Cal P9', neighborhood='Calhau', captured_by=self.agent_a)
+        integration = CalendarIntegration.objects.create(
+            user=self.agent_a,
+            google_connected=True,
+            google_access_token='tok-p9',
+            google_refresh_token='ref-p9',
+            google_calendar_id='cal-B',
+        )
+        visit = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop,
+            agent=self.agent_a,
+            scheduled_date=timezone.now() + timedelta(days=1),
+            google_event_id='evt-p9-1',
+            google_calendar_id='cal-A',
+        )
+        pend = PendingCalendarDeletion.objects.create(
+            user=self.agent_a,
+            visit=visit,
+            google_event_id='evt-p9-1',
+            calendar_id='cal-A',
+            reason='calendar_switch',
+            resolved=False,
+        )
+
+        # Simula troca concorrente de calendário A -> B na visita entre exclusão remota e atualização local
+        def switch_visit_to_cal_b():
+            PropertyVisit.objects.filter(pk=visit.pk).update(google_calendar_id='cal-B')
+            return None
+
+        mock_delete_call = MagicMock()
+        mock_delete_call.execute.side_effect = switch_visit_to_cal_b
+        mock_events = MagicMock()
+        mock_events.delete.return_value = mock_delete_call
+        mock_service = MagicMock()
+        mock_service.events.return_value = mock_events
+
+        with patch('core.calendar_sync.get_calendar_service_for_user', return_value=(mock_service, integration)):
+            resolved = resolve_pending_calendar_deletions(user=self.agent_a)
+
+        self.assertEqual(resolved, 1)
+        pend.refresh_from_db()
+        visit.refresh_from_db()
+        self.assertTrue(pend.resolved)
+        self.assertEqual(visit.google_event_id, 'evt-p9-1')
+        self.assertEqual(visit.google_calendar_id, 'cal-B')
+
+        # Quando a pendência corresponde exatamente ao calendário B ainda gravado na visita, ambos são limpos
+        pend_b = PendingCalendarDeletion.objects.create(
+            user=self.agent_a,
+            visit=visit,
+            google_event_id='evt-p9-1',
+            calendar_id='cal-B',
+            reason='visit_canceled',
+            resolved=False,
+        )
+        mock_delete_ok = MagicMock()
+        mock_delete_ok.execute.return_value = None
+        mock_events.delete.return_value = mock_delete_ok
+        with patch('core.calendar_sync.get_calendar_service_for_user', return_value=(mock_service, integration)):
+            resolved_b = resolve_pending_calendar_deletions(user=self.agent_a)
+
+        self.assertEqual(resolved_b, 1)
+        pend_b.refresh_from_db()
+        visit.refresh_from_db()
+        self.assertTrue(pend_b.resolved)
+        self.assertIsNone(visit.google_event_id)
+        self.assertEqual(visit.google_calendar_id, '')
+
+    def test_6_patch_empty_code_400_and_fallback_code_preserves_numeric_sequence(self):
+        prop1 = Property.objects.create(code='AP0001', title='AP 1', neighborhood='Calhau', captured_by=self.agent_a)
+        Property.objects.create(code='AP0002', title='AP 2', neighborhood='Calhau', captured_by=self.agent_a)
+
+        self.client.force_login(self.agent_a)
+
+        # PATCH com {"code": ""} retorna HTTP 400
+        res_empty_patch = self.client.patch(
+            f'/api/properties/{prop1.id}/',
+            data=json.dumps({'code': '   '}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_empty_patch.status_code, 400)
+        prop1.refresh_from_db()
+        self.assertEqual(prop1.code, 'AP0001')
+
+        # Colisão extrema repetida aciona _generate_unique_property_code sem poluir sequência (próximo continua AP0003)
+        with patch.object(Property, 'get_next_code_for_prefix', return_value='AP0001'):
+            res_fallback = self.client.post(
+                '/api/properties/',
+                data=json.dumps({
+                    'title': 'Fallback Colisão Extrema',
+                    'property_type': 'apartment',
+                    'transaction_type': 'sale',
+                    'neighborhood': 'Renascença',
+                }),
+                content_type='application/json',
+            )
+        self.assertEqual(res_fallback.status_code, 201)
+        fallback_code = res_fallback.json()['code']
+        self.assertRegex(fallback_code, r'^AP-R[0-9A-F]{6,}$')
+
+        # Próxima sugestão sequencial real não salta para AP123457: continua AP0003!
+        self.assertEqual(Property.get_next_code_for_prefix('AP'), 'AP0003')
+
+    def test_7_middleware_rejects_unicode_digits_database_cache_no_undercount_and_cropper_guards(self):
+        import uuid
+        from datetime import datetime, timezone as dt_timezone
+        from django.core.management import call_command
+        from core.middleware import ApprovedUserMiddleware
+        from core.security import _increment_database_cache_counter
+
+        # 1. Middleware aceita apenas dígitos ASCII (rejeita dígitos Árabe-Índicos / Unicode)
+        self.assertTrue(ApprovedUserMiddleware._is_exempt_path('/integrations/portal-media/123/'))
+        self.assertFalse(ApprovedUserMiddleware._is_exempt_path('/integrations/portal-media/١٢٣/'))
+
+        unapproved = User.objects.create_user(username='p9_unapproved', password='StrongPassword!123')
+        UserProfile.objects.create(user=unapproved, role='agent', is_approved=False)
+        self.client.force_login(unapproved)
+        self.assertEqual(self.client.get('/integrations/portal-media/١٢٣/').status_code, 302)
+
+        # 2. Fallback do DatabaseCache após 5 falhas no loop executa o último UPDATE incrementando (sem subcontar nem deslocar expires)
+        table_name = f'test_p9_cache_{uuid.uuid4().hex[:8]}'
+        with override_settings(
+            CACHES={
+                'default': {
+                    'BACKEND': 'django.core.cache.backends.db.DatabaseCache',
+                    'LOCATION': table_name,
+                }
+            }
+        ):
+            caches.close_all()
+            call_command('createcachetable', table_name)
+            try:
+                backend = caches['default']
+                q_table = connection.ops.quote_name(table_name)
+                key = 'p9_fallback_inc_key'
+                full_key = backend.make_and_validate_key(key)
+                fixed_end_ts = 2_000_000_000.0
+                expected_exp = datetime.fromtimestamp(int(fixed_end_ts), tz=dt_timezone.utc if active_settings.USE_TZ else None)
+                encoded_existing = __import__('base64').b64encode(__import__('pickle').dumps(4, backend.pickle_protocol)).decode('latin1')
+
+                with connection.cursor() as cur:
+                    cur.execute(
+                        f"INSERT INTO {q_table} ({connection.ops.quote_name('cache_key')}, {connection.ops.quote_name('value')}, {connection.ops.quote_name('expires')}) "
+                        f'VALUES (%s, %s, %s)',
+                        [full_key, encoded_existing, connection.ops.adapt_datetimefield_value(expected_exp)],
+                    )
+
+                orig_cursor_fn = connection.cursor
+
+                class _LoopFailFallbackPassCursorProxy:
+                    def __init__(self, inner, state):
+                        self._inner = inner
+                        self._state = state
+
+                    def __enter__(self):
+                        self._inner.__enter__()
+                        return self
+
+                    def __exit__(self, exc_type, exc_val, exc_tb):
+                        return self._inner.__exit__(exc_type, exc_val, exc_tb)
+
+                    def execute(self, sql, params=None):
+                        if 'UPDATE' in sql and self._state['updates'] < 5:
+                            self._state['updates'] += 1
+                            raise IntegrityError('simulação de contenção nas 5 tentativas do loop')
+                        return self._inner.execute(sql, params)
+
+                    def fetchone(self):
+                        return self._inner.fetchone()
+
+                    def __getattr__(self, name):
+                        return getattr(self._inner, name)
+
+                state = {'updates': 0}
+                with patch.object(
+                    connection,
+                    'cursor',
+                    side_effect=lambda: _LoopFailFallbackPassCursorProxy(orig_cursor_fn(), state),
+                ):
+                    result = _increment_database_cache_counter(backend, key, 60, window_end_ts=fixed_end_ts)
+
+                self.assertEqual(state['updates'], 5)
+                self.assertEqual(result, 5)
+                self.assertEqual(backend.get(key), 5)
+                with connection.cursor() as cur:
+                    cur.execute(f"SELECT expires FROM {q_table} WHERE cache_key = %s", [full_key])
+                    raw_exp = cur.fetchone()[0]
+                parsed_exp = datetime.fromisoformat(raw_exp) if isinstance(raw_exp, str) else raw_exp
+                if active_settings.USE_TZ and parsed_exp.tzinfo is None:
+                    parsed_exp = parsed_exp.replace(tzinfo=dt_timezone.utc)
+                self.assertEqual(parsed_exp, expected_exp)
+            finally:
+                caches.close_all()
+                with connection.cursor() as cur:
+                    cur.execute(f'DROP TABLE IF EXISTS {connection.ops.quote_name(table_name)}')
+
+        # 3. Cropper JS valida dimensões/pixels (8000x8000 / 25 MP) e bloqueia duplo submit
+        cropper_js = (Path(active_settings.BASE_DIR) / 'static' / 'js' / 'property_image_cropper.js').read_text(encoding='utf-8')
+        self.assertIn('MAX_IMAGE_DIMENSION = 8000', cropper_js)
+        self.assertIn('MAX_IMAGE_PIXELS = 25000000', cropper_js)
+        self.assertIn('if (isSubmittingFallback) {\n                event.preventDefault();\n                return;\n            }', cropper_js)
+
 
 
 

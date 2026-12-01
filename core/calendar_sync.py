@@ -207,14 +207,16 @@ def sync_visit_to_google(visit_id, previous_agent_id=None, previous_event_id=Non
                     delete_visit_from_google(
                         prev_agent,
                         previous_event_id,
-                        calendar_id=_resolve_user_calendar_id(prev_agent),
+                        calendar_id=(visit.google_calendar_id or '').strip() or _resolve_user_calendar_id(prev_agent),
                         visit=visit,
                         reason='agent_reassignment',
                     )
                 if visit.google_event_id == previous_event_id:
                     visit.google_event_id = None
+                    visit.google_calendar_id = ''
                     PropertyVisit.objects.filter(pk=visit.pk, google_event_id=previous_event_id).update(
-                        google_event_id=None
+                        google_event_id=None,
+                        google_calendar_id='',
                     )
 
             if not visit.agent:
@@ -232,24 +234,32 @@ def sync_visit_to_google(visit_id, previous_agent_id=None, previous_event_id=Non
                     removed = delete_visit_from_google(
                         visit.agent,
                         visit.google_event_id,
-                        calendar_id=_resolve_user_calendar_id(visit.agent),
+                        calendar_id=(visit.google_calendar_id or '').strip() or _resolve_user_calendar_id(visit.agent),
                         visit=visit,
                         reason='visit_canceled',
                     )
                     if removed:
                         visit.google_event_id = None
-                        PropertyVisit.objects.filter(pk=visit.pk).update(google_event_id=None)
+                        visit.google_calendar_id = ''
+                        PropertyVisit.objects.filter(pk=visit.pk).update(
+                            google_event_id=None,
+                            google_calendar_id='',
+                        )
                 return None
 
             event_body = format_visit_event_body(visit)
 
             if visit.google_event_id:
+                target_cal_id = (visit.google_calendar_id or '').strip() or calendar_id
                 try:
                     updated_event = service.events().patch(
-                        calendarId=calendar_id,
+                        calendarId=target_cal_id,
                         eventId=visit.google_event_id,
                         body=event_body,
                     ).execute()
+                    if visit.google_calendar_id != target_cal_id:
+                        visit.google_calendar_id = target_cal_id
+                        PropertyVisit.objects.filter(pk=visit.pk).update(google_calendar_id=target_cal_id)
                     return updated_event.get('id')
                 except Exception as e:
                     status_code = _get_http_error_status(e)
@@ -258,7 +268,11 @@ def sync_visit_to_google(visit_id, previous_agent_id=None, previous_event_id=Non
                             f"Evento {visit.google_event_id} não encontrado no Google Calendar (HTTP {status_code}), recriando: {e}"
                         )
                         visit.google_event_id = None
-                        PropertyVisit.objects.filter(pk=visit.pk).update(google_event_id=None)
+                        visit.google_calendar_id = ''
+                        PropertyVisit.objects.filter(pk=visit.pk).update(
+                            google_event_id=None,
+                            google_calendar_id='',
+                        )
                     else:
                         logger.warning(
                             f"Erro ao atualizar evento {visit.google_event_id} no Google Calendar (status={status_code}), mantendo ID sem recriar: {e}"
@@ -285,7 +299,11 @@ def sync_visit_to_google(visit_id, previous_agent_id=None, previous_event_id=Non
                 new_id = created_event.get('id') or deterministic_id
                 if new_id:
                     visit.google_event_id = new_id
-                    PropertyVisit.objects.filter(pk=visit.pk).update(google_event_id=new_id)
+                    visit.google_calendar_id = calendar_id
+                    PropertyVisit.objects.filter(pk=visit.pk).update(
+                        google_event_id=new_id,
+                        google_calendar_id=calendar_id,
+                    )
                 return new_id
 
         except Exception as e:
@@ -375,36 +393,41 @@ def resolve_pending_calendar_deletions(user=None) -> int:
                 item.save(update_fields=['attempts', 'last_error', 'updated_at'])
                 continue
 
-        item.resolved = True
-        item.resolved_at = timezone.now()
-        item.save(update_fields=['resolved', 'resolved_at', 'updated_at'])
-        if (
-            item.visit_id
-            and item.visit
-            and item.visit.agent_id == item.user_id
-            and item.visit.google_event_id == item.google_event_id
-        ):
-            visit_cal_id = (
-                (getattr(item.visit, 'google_calendar_id', None) or '').strip()
-                or _resolve_user_calendar_id(item.visit.agent)
-            )
-            if (
-                visit_cal_id == cal_id
-                and not PendingCalendarDeletion.objects.filter(
-                    visit_id=item.visit_id,
-                    google_event_id=item.google_event_id,
-                    calendar_id=cal_id,
-                    resolved=False,
-                ).exists()
-            ):
-                update_fields = {'google_event_id': None}
-                if hasattr(PropertyVisit, 'google_calendar_id'):
-                    update_fields['google_calendar_id'] = None
-                PropertyVisit.objects.filter(
-                    pk=item.visit_id,
-                    agent_id=item.user_id,
-                    google_event_id=item.google_event_id,
-                ).update(**update_fields)
+        with transaction.atomic():
+            item.resolved = True
+            item.resolved_at = timezone.now()
+            item.save(update_fields=['resolved', 'resolved_at', 'updated_at'])
+            if item.visit_id:
+                locked_visit = (
+                    PropertyVisit.objects.select_for_update(of=('self',))
+                    .select_related('agent')
+                    .filter(pk=item.visit_id)
+                    .first()
+                )
+                if (
+                    locked_visit is not None
+                    and locked_visit.agent_id == item.user_id
+                    and locked_visit.google_event_id == item.google_event_id
+                ):
+                    stored_cal = (locked_visit.google_calendar_id or '').strip()
+                    cal_matches = stored_cal == cal_id or (
+                        stored_cal == '' and _resolve_user_calendar_id(locked_visit.agent) == cal_id
+                    )
+                    if (
+                        cal_matches
+                        and not PendingCalendarDeletion.objects.filter(
+                            visit_id=item.visit_id,
+                            google_event_id=item.google_event_id,
+                            calendar_id=cal_id,
+                            resolved=False,
+                        ).exists()
+                    ):
+                        PropertyVisit.objects.filter(
+                            pk=locked_visit.pk,
+                            agent_id=item.user_id,
+                            google_event_id=item.google_event_id,
+                            google_calendar_id=locked_visit.google_calendar_id,
+                        ).update(google_event_id=None, google_calendar_id='')
         resolved_count += 1
 
     return resolved_count

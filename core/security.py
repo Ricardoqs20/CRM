@@ -901,7 +901,18 @@ def _increment_database_cache_counter(
                 if row is not None:
                     raw_val, raw_exp = row
                     if _decode_expires(raw_exp) > now:
-                        return _decode_val(raw_val) or 1
+                        existing_val = _decode_val(raw_val) or 0
+                        new_count = existing_val + 1
+                        try:
+                            with transaction.atomic(using=db):
+                                cursor.execute(
+                                    f"UPDATE {table} SET {quote_name('value')} = %s "
+                                    f"WHERE {quote_name('cache_key')} = %s",
+                                    [_encode_val(new_count), full_key],
+                                )
+                            return new_count
+                        except (IntegrityError, OperationalError):
+                            return existing_val or 1
                     return _reset_expired_row(cursor)
 
         return 1

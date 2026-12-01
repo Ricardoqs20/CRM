@@ -38,7 +38,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import APIException, PermissionDenied, ValidationError as DRFValidationError
+from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError as DRFValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 
@@ -248,11 +248,14 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         with transaction.atomic():
-            locked_lead = (
-                PropertyLead.objects.select_for_update(of=('self',))
-                .select_related('stage', 'pipeline')
-                .get(pk=serializer.instance.pk)
-            )
+            try:
+                locked_lead = (
+                    PropertyLead.objects.select_for_update(of=('self',))
+                    .select_related('stage', 'pipeline')
+                    .get(pk=serializer.instance.pk)
+                )
+            except PropertyLead.DoesNotExist as exc:
+                raise NotFound('Lead não encontrado.') from exc
             old_stage_id = locked_lead.stage_id
             validated = dict(serializer.validated_data)
 
@@ -355,6 +358,16 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
                 except LeadTransitionError as exc:
                     raise DRFValidationError({'stage': str(exc)})
 
+    def perform_destroy(self, instance):
+        with transaction.atomic():
+            try:
+                locked_lead = PropertyLead.objects.select_for_update(of=('self',)).get(pk=instance.pk)
+            except PropertyLead.DoesNotExist as exc:
+                raise NotFound('Lead não encontrado.') from exc
+            if not is_user_manager(self.request.user) and locked_lead.agent_id != self.request.user.id:
+                raise PermissionDenied('Este lead não pertence mais à sua carteira.')
+            locked_lead.delete()
+
     @action(detail=True, methods=['patch', 'post'])
     def move_stage(self, request, pk=None):
         lead = self.get_object()
@@ -456,12 +469,12 @@ class PropertyViewSet(viewsets.ModelViewSet):
         if not raw_code:
             prop_type = serializer.validated_data.get('property_type', 'apartment')
             prefix = Property.get_prefix_for_type(prop_type)
-            max_attempts = 8
+            max_attempts = 12
             for attempt in range(max_attempts):
                 candidate = (
-                    _generate_unique_property_code(prefix)
-                    if attempt == max_attempts - 1
-                    else Property.get_next_code_for_prefix(prefix)
+                    Property.get_next_code_for_prefix(prefix)
+                    if attempt < max_attempts - 2
+                    else _generate_unique_property_code(prefix)
                 )
                 try:
                     with transaction.atomic():
@@ -481,10 +494,13 @@ class PropertyViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         with transaction.atomic():
-            locked_prop = (
-                Property.objects.select_for_update(of=('self',))
-                .get(pk=serializer.instance.pk)
-            )
+            try:
+                locked_prop = (
+                    Property.objects.select_for_update(of=('self',))
+                    .get(pk=serializer.instance.pk)
+                )
+            except Property.DoesNotExist as exc:
+                raise NotFound('Imóvel não encontrado.') from exc
             if not can_edit_property(self.request.user, locked_prop):
                 raise PermissionDenied('Você só pode editar imóveis captados por sua carteira.')
             serializer.instance = locked_prop
@@ -499,7 +515,10 @@ class PropertyViewSet(viewsets.ModelViewSet):
 
     def perform_destroy(self, instance):
         with transaction.atomic():
-            locked_prop = Property.objects.select_for_update(of=('self',)).get(pk=instance.pk)
+            try:
+                locked_prop = Property.objects.select_for_update(of=('self',)).get(pk=instance.pk)
+            except Property.DoesNotExist as exc:
+                raise NotFound('Imóvel não encontrado.') from exc
             if not can_edit_property(self.request.user, locked_prop):
                 raise PermissionDenied('Você só pode excluir imóveis captados por sua carteira.')
             locked_prop.delete()
@@ -552,12 +571,13 @@ def _parse_optional_positive_int(raw_value, field_label: str = 'ID') -> int | No
 
 
 def _generate_unique_property_code(prefix: str) -> str:
-    """Gera código único de imóvel com entropia criptográfica e verificação de colisão."""
+    """Gera código de fallback único sem poluir a sequência numérica do prefixo."""
+    clean_prefix = re.sub(r'[^A-Z]', '', str(prefix or '').strip().upper())[:4] or 'AP'
     for _ in range(10):
-        candidate = f"{prefix}{secrets.randbelow(900000) + 100000}"
-        if not Property.objects.filter(code=candidate).exists():
+        candidate = f"{clean_prefix}-R{secrets.token_hex(3).upper()}"
+        if not Property.objects.filter(code__iexact=candidate).exists():
             return candidate
-    return f"{prefix}{uuid.uuid4().hex[:8].upper()}"
+    return f"{clean_prefix}-R{uuid.uuid4().hex[:8].upper()}"
 
 
 def _parse_property_form(request, owners_qs, valid_statuses, *, current_prop=None):
@@ -1118,8 +1138,10 @@ def lead_detail_drawer_view(request, pk):
         raise Http404("Você não tem permissão para visualizar este lead.")
 
     stages = Stage.objects.filter(pipeline=lead.pipeline).order_by('order')
+    visible_properties_qs = get_visible_properties_for_user(request.user)
     matching_properties = get_matching_properties_for_lead(lead, user=request.user)
-    all_properties = get_visible_properties_for_user(request.user).filter(status__in=['available', 'draft', 'reserved']).order_by('code')
+    all_properties = visible_properties_qs.filter(status__in=['available', 'draft', 'reserved']).order_by('code')
+    linked_properties = list(lead.interested_properties.filter(pk__in=visible_properties_qs.values('pk')))
 
     tpl_qs = WhatsAppTemplate.objects.filter(is_active=True)
     if not user_is_mgr:
@@ -1131,6 +1153,7 @@ def lead_detail_drawer_view(request, pk):
         'stages': stages,
         'matching_properties': matching_properties,
         'all_properties': all_properties,
+        'linked_properties': linked_properties,
         'active_templates': active_templates,
         'is_manager': user_is_mgr,
         'origin_choices': PropertyLead.ORIGIN_CHOICES,
@@ -1184,8 +1207,9 @@ def lead_toggle_property_link(request, lead_id, property_id):
             content=f"Imóvel [{prop.code}] desvinculado das opções de interesse."
         )
 
+    visible_properties_qs = get_visible_properties_for_user(request.user)
     matching_properties = get_matching_properties_for_lead(lead, user=request.user)
-    linked_properties = list(lead.interested_properties.all())
+    linked_properties = list(lead.interested_properties.filter(pk__in=visible_properties_qs.values('pk')))
     matches_html = render_to_string(
         'kanban/partials/lead_matches.html',
         {'lead': lead, 'matching_properties': matching_properties},
@@ -1640,7 +1664,7 @@ def property_create_view(request):
         try:
             with transaction.atomic():
                 prop = None
-                max_attempts = 8 if is_auto_code else 1
+                max_attempts = 12 if is_auto_code else 1
                 for attempt in range(max_attempts):
                     try:
                         with transaction.atomic():
@@ -1652,10 +1676,10 @@ def property_create_view(request):
                     except IntegrityError:
                         if not is_auto_code or attempt == max_attempts - 1:
                             raise
-                        if attempt >= max_attempts - 3:
-                            cleaned['code'] = _generate_unique_property_code(code_prefix)
-                        else:
+                        if attempt + 1 < max_attempts - 2:
                             cleaned['code'] = Property.get_next_code_for_prefix(code_prefix)
+                        else:
+                            cleaned['code'] = _generate_unique_property_code(code_prefix)
                         form_values['code'] = cleaned['code']
 
                 for idx, img_file in enumerate(images):

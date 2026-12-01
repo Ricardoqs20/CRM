@@ -7,10 +7,16 @@ from .models import (
     Activity, InteractionLog,
     PropertyVisit, UserProfile
 )
+from .crypto import (
+    is_valid_cnpj_alphanumeric,
+    is_valid_cpf_format,
+    normalize_document_chars,
+)
 from .security import (
     can_access_person,
     get_accessible_persons_qs,
     get_permitted_owners_qs,
+    get_visible_properties_for_user,
     is_user_manager,
 )
 
@@ -49,6 +55,34 @@ class PersonSerializer(serializers.ModelSerializer):
             if value is not None and value != user:
                 raise serializers.ValidationError('Apenas gestores podem atribuir contato a outro corretor.')
         return value
+
+    def validate_document(self, value):
+        if value is None or not str(value).strip():
+            return None
+        clean = normalize_document_chars(value)
+        if is_valid_cpf_format(clean):
+            return f"{clean[:3]}.{clean[3:6]}.{clean[6:9]}-{clean[9:]}"
+        if is_valid_cnpj_alphanumeric(clean):
+            return f"{clean[:2]}.{clean[2:5]}.{clean[5:8]}/{clean[8:12]}-{clean[12:]}"
+        raise serializers.ValidationError('Informe um CPF (11 dígitos) ou CNPJ válido (14 caracteres).')
+
+    def validate_cpf(self, value):
+        if value is None or not str(value).strip():
+            return None
+        clean = normalize_document_chars(value)
+        if is_valid_cpf_format(clean):
+            return f"{clean[:3]}.{clean[3:6]}.{clean[6:9]}-{clean[9:]}"
+        raise serializers.ValidationError('Informe um CPF válido (11 dígitos).')
+
+    def validate(self, attrs):
+        if 'document' in attrs and 'cpf' not in attrs:
+            doc_val = attrs['document']
+            if doc_val is None:
+                attrs['cpf'] = None
+            else:
+                clean = normalize_document_chars(doc_val)
+                attrs['cpf'] = doc_val if is_valid_cpf_format(clean) else None
+        return attrs
 
 
 class CompanySerializer(serializers.ModelSerializer):
@@ -186,6 +220,12 @@ class PropertySerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError('Apenas gestores podem definir outro captador.')
         return value
 
+    def validate_code(self, value):
+        cleaned = (value or '').strip()
+        if self.instance is not None and not cleaned:
+            raise serializers.ValidationError('O código de referência do imóvel não pode ser vazio.')
+        return cleaned
+
 
 class StageSerializer(serializers.ModelSerializer):
     leads_count = serializers.SerializerMethodField()
@@ -220,7 +260,7 @@ class PropertyLeadSerializer(serializers.ModelSerializer):
     origin_display = serializers.CharField(source='get_origin_display', read_only=True)
     agent_name = serializers.CharField(source='agent.get_full_name', read_only=True)
     is_followup_overdue = serializers.BooleanField(read_only=True)
-    interested_properties_details = PropertySerializer(source='interested_properties', many=True, read_only=True)
+    interested_properties_details = serializers.SerializerMethodField()
 
     class Meta:
         model = PropertyLead
@@ -240,7 +280,7 @@ class PropertyLeadSerializer(serializers.ModelSerializer):
         super().__init__(*args, **kwargs)
         if not self.fields:
             return
-        user = getattr(self.context.get('request'), 'user', None)
+        user = self._get_request_user()
         is_auth = bool(user and user.is_authenticated)
         if 'client' in self.fields and hasattr(self.fields['client'], 'queryset'):
             self.fields['client'].queryset = (
@@ -253,6 +293,88 @@ class PropertyLeadSerializer(serializers.ModelSerializer):
                 )
             else:
                 self.fields['agent'].queryset = User.objects.none()
+        if 'interested_properties' in self.fields:
+            interested_field = self.fields['interested_properties']
+            visible_properties_qs = (
+                get_visible_properties_for_user(user) if is_auth else Property.objects.none()
+            )
+            if hasattr(interested_field, 'child_relation') and hasattr(interested_field.child_relation, 'queryset'):
+                interested_field.child_relation.queryset = visible_properties_qs
+            elif hasattr(interested_field, 'queryset'):
+                interested_field.queryset = visible_properties_qs
+
+    def _get_request_user(self):
+        request = self.context.get('request')
+        if request is None:
+            return None
+        if not hasattr(self, '_cached_request_user'):
+            self._cached_request_user = getattr(request, 'user', None)
+        return self._cached_request_user
+
+    def _get_visible_properties_qs(self):
+        user = self._get_request_user()
+        if not (user and user.is_authenticated):
+            return Property.objects.none()
+        return get_visible_properties_for_user(user)
+
+    def _get_visible_property_ids(self) -> set[int]:
+        if not hasattr(self, '_visible_property_ids_cache'):
+            user = self._get_request_user()
+            if not (user and user.is_authenticated):
+                self._visible_property_ids_cache = set()
+            else:
+                self._visible_property_ids_cache = set(
+                    self._get_visible_properties_qs().values_list('pk', flat=True)
+                )
+        return self._visible_property_ids_cache
+
+    def get_interested_properties_details(self, obj):
+        user = self._get_request_user()
+        if not (user and user.is_authenticated) or obj is None or obj.pk is None:
+            return []
+        visible_ids = self._get_visible_property_ids()
+        if not visible_ids:
+            return []
+        prefetched = getattr(obj, '_prefetched_objects_cache', {})
+        if 'interested_properties' in prefetched:
+            visible_props = [prop for prop in obj.interested_properties.all() if prop.pk in visible_ids]
+        else:
+            visible_props = obj.interested_properties.filter(pk__in=visible_ids)
+        return PropertySerializer(visible_props, many=True, context=self.context).data
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if 'interested_properties' in data:
+            user = self._get_request_user()
+            if not (user and user.is_authenticated):
+                data['interested_properties'] = []
+            else:
+                visible_ids = self._get_visible_property_ids()
+                data['interested_properties'] = [
+                    prop_id for prop_id in (data.get('interested_properties') or [])
+                    if prop_id in visible_ids
+                ]
+        return data
+
+    def validate_interested_properties(self, value):
+        if not value:
+            return value
+        user = self._get_request_user()
+        if not (user and user.is_authenticated):
+            raise serializers.ValidationError(
+                'Você não tem permissão para vincular um ou mais imóveis selecionados.'
+            )
+        prop_ids = [prop.pk if hasattr(prop, 'pk') else prop for prop in value]
+        visible_ids = set(
+            self._get_visible_properties_qs()
+            .filter(pk__in=prop_ids)
+            .values_list('pk', flat=True)
+        )
+        if any(pid not in visible_ids for pid in prop_ids):
+            raise serializers.ValidationError(
+                'Você não tem permissão para vincular um ou mais imóveis selecionados.'
+            )
+        return value
 
     def validate_client(self, value):
         request = self.context.get('request')

@@ -53,6 +53,13 @@ class PropertyVisit(models.Model):
 
     # Sincronização Externa (Google Calendar)
     google_event_id = models.CharField(max_length=255, blank=True, null=True, verbose_name='ID do Evento no Google Agenda')
+    google_calendar_id = models.CharField(
+        max_length=255,
+        blank=True,
+        default='',
+        db_default='',
+        verbose_name='ID do Calendário no Google Agenda',
+    )
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

@@ -7,6 +7,8 @@
     const EXPORT_MIN_WIDTH = 640;
     const EXPORT_QUALITY = 0.88;
     const MAX_IMAGE_FILE_SIZE = 10 * 1024 * 1024;
+    const MAX_IMAGE_DIMENSION = 8000;
+    const MAX_IMAGE_PIXELS = 25000000;
     const ALLOWED_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 
     function initPropertyImageCropper() {
@@ -109,6 +111,14 @@
             if (!width || !height) return false;
             const ratio = width / height;
             return Math.abs(ratio - TARGET_RATIO) / TARGET_RATIO > RATIO_TOLERANCE;
+        }
+
+        function isDimensionValid(width, height) {
+            return width > 0
+                && height > 0
+                && width <= MAX_IMAGE_DIMENSION
+                && height <= MAX_IMAGE_DIMENSION
+                && (width * height) <= MAX_IMAGE_PIXELS;
         }
 
         function renderPreview() {
@@ -272,8 +282,27 @@
 
                 const probe = new Image();
                 probe.onload = function () {
-                    item.width = probe.naturalWidth || 0;
-                    item.height = probe.naturalHeight || 0;
+                    const naturalW = probe.naturalWidth || 0;
+                    const naturalH = probe.naturalHeight || 0;
+                    if (!isDimensionValid(naturalW, naturalH)) {
+                        const idx = queuedItems.findIndex(function (it) { return it.id === item.id; });
+                        if (idx !== -1) {
+                            queuedItems.splice(idx, 1);
+                        }
+                        if (item.objectUrl) {
+                            URL.revokeObjectURL(item.objectUrl);
+                        }
+                        if (activeItemId === item.id) {
+                            closeCropModal();
+                        }
+                        queueModified = true;
+                        lastValidationWarning = 'Imagem rejeitada: dimensões máximas permitidas são 8000×8000 px (até 25 MP).';
+                        syncInputFiles();
+                        renderPreview();
+                        return;
+                    }
+                    item.width = naturalW;
+                    item.height = naturalH;
                     item.needsCrop = checkNeedsCrop(item.width, item.height);
                     renderPreview();
                 };
@@ -377,6 +406,14 @@
 
             const img = new Image();
             img.onload = function () {
+                const naturalW = img.naturalWidth || 0;
+                const naturalH = img.naturalHeight || 0;
+                if (!isDimensionValid(naturalW, naturalH)) {
+                    removeQueuedItem(item.id);
+                    lastValidationWarning = 'Imagem rejeitada: dimensões máximas permitidas são 8000×8000 px (até 25 MP).';
+                    updateStatusText();
+                    return;
+                }
                 activeImage = img;
                 modal.classList.remove('hidden');
                 modal.classList.add('flex');
@@ -490,7 +527,10 @@
         });
 
         form.addEventListener('submit', async function (event) {
-            if (isSubmittingFallback) return;
+            if (isSubmittingFallback) {
+                event.preventDefault();
+                return;
+            }
 
             syncInputFiles();
 

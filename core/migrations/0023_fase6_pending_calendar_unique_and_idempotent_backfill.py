@@ -70,6 +70,53 @@ def deduplicate_pending_calendar_deletions(apps, schema_editor):
             ).delete()
 
 
+def _ensure_pending_calendar_unique_index(apps, schema_editor):
+    """
+    Cria de forma idempotente o índice único parcial em PendingCalendarDeletion
+    após a deduplicação, permitindo retomada segura em bases parcialmente migradas.
+    """
+    if schema_editor is None:
+        return
+    conn = getattr(schema_editor, 'connection', None)
+    if conn is None:
+        return
+    vendor = getattr(conn, 'vendor', '')
+    table = schema_editor.quote_name('core_pendingcalendardeletion')
+    idx = schema_editor.quote_name('uniq_pending_calendar_deletion_user_event_cal')
+    col_user = schema_editor.quote_name('user_id')
+    col_event = schema_editor.quote_name('google_event_id')
+    col_cal = schema_editor.quote_name('calendar_id')
+    col_resolved = schema_editor.quote_name('resolved')
+
+    if vendor == 'postgresql':
+        sql = (
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {idx} "
+            f"ON {table} ({col_user}, {col_event}, {col_cal}) "
+            f"WHERE NOT {col_resolved}"
+        )
+    else:
+        sql = (
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {idx} "
+            f"ON {table} ({col_user}, {col_event}, {col_cal}) "
+            f"WHERE {col_resolved} = 0"
+        )
+
+    with conn.cursor() as cursor:
+        cursor.execute(sql)
+
+
+def _drop_pending_calendar_unique_index(apps, schema_editor):
+    """Remove o índice único parcial de PendingCalendarDeletion na reversão."""
+    if schema_editor is None:
+        return
+    conn = getattr(schema_editor, 'connection', None)
+    if conn is None:
+        return
+    idx = schema_editor.quote_name('uniq_pending_calendar_deletion_user_event_cal')
+    with conn.cursor() as cursor:
+        cursor.execute(f"DROP INDEX IF EXISTS {idx}")
+
+
 def _append_key_note(visit, note_text: str) -> None:
     existing_notes = visit.key_notes or ''
     if note_text not in existing_notes:
@@ -98,6 +145,30 @@ def ensure_webhook_default_and_reconcile_custody(apps, schema_editor):
             stale_visit.key_returned_at = stale_visit.key_returned_at or returned_at
             _append_key_note(stale_visit, note_text)
             stale_visit.save(update_fields=['key_status', 'key_returned_at', 'key_notes'])
+
+    def _find_eligible_visit_for_custody(custody):
+        if custody.current_holder_id is None:
+            return None
+        candidate_visits = (
+            PropertyVisit.objects
+            .filter(
+                visit_property_id=custody.property_id,
+                key_status='with_agent',
+                agent_id=custody.current_holder_id,
+            )
+            .order_by(F('key_withdrawn_at').desc(nulls_last=True), '-scheduled_date', '-id')
+        )
+        for candidate in candidate_visits:
+            last_candidate_mov = (
+                PropertyKeyMovement.objects
+                .filter(visit_id=candidate.id)
+                .order_by('-created_at', '-id')
+                .first()
+            )
+            if last_candidate_mov and last_candidate_mov.action == 'return':
+                continue
+            return candidate
+        return None
 
     db_alias = _get_real_db_alias(schema_editor)
     ctx = transaction.atomic(using=db_alias) if db_alias is not None else contextlib.nullcontext()
@@ -145,27 +216,7 @@ def ensure_webhook_default_and_reconcile_custody(apps, schema_editor):
                 continue
 
             if custody.current_visit_id is None:
-                candidate_visits = list(
-                    PropertyVisit.objects
-                    .filter(visit_property_id=custody.property_id, key_status='with_agent')
-                    .order_by(F('key_withdrawn_at').desc(nulls_last=True), '-scheduled_date', '-id')
-                )
-                chosen = None
-                if custody.current_holder_id is not None:
-                    for candidate in candidate_visits:
-                        if candidate.agent_id != custody.current_holder_id:
-                            continue
-                        last_candidate_mov = (
-                            PropertyKeyMovement.objects
-                            .filter(visit_id=candidate.id)
-                            .order_by('-created_at', '-id')
-                            .first()
-                        )
-                        if last_candidate_mov and last_candidate_mov.action == 'return':
-                            continue
-                        chosen = candidate
-                        break
-
+                chosen = _find_eligible_visit_for_custody(custody)
                 if chosen is not None:
                     custody.current_visit_id = chosen.id
                     custody.save(update_fields=['current_visit'])
@@ -184,6 +235,27 @@ def ensure_webhook_default_and_reconcile_custody(apps, schema_editor):
                 continue
 
             visit = PropertyVisit.objects.filter(pk=custody.current_visit_id).first()
+            if visit is not None and custody.current_holder_id is not None and visit.agent_id != custody.current_holder_id:
+                custody.current_visit_id = None
+                replacement = _find_eligible_visit_for_custody(custody)
+                if replacement is not None:
+                    custody.current_visit_id = replacement.id
+                    custody.save(update_fields=['current_visit'])
+                    _mark_visits_returned(
+                        custody.property_id,
+                        now,
+                        '[Reconciliação automática 0023] Visita divergente substituída pela visita oficial do detentor atual.',
+                        exclude_visit_id=replacement.id,
+                    )
+                else:
+                    custody.save(update_fields=['current_visit'])
+                    _mark_visits_returned(
+                        custody.property_id,
+                        now,
+                        '[Reconciliação automática 0023] Visita vinculada pertence a outro corretor e foi marcada como devolvida.',
+                    )
+                continue
+
             if visit is not None:
                 last_visit_mov = (
                     PropertyKeyMovement.objects
@@ -241,13 +313,23 @@ class Migration(migrations.Migration):
 
     operations = [
         migrations.RunPython(deduplicate_pending_calendar_deletions, migrations.RunPython.noop),
-        migrations.AddConstraint(
-            model_name='pendingcalendardeletion',
-            constraint=models.UniqueConstraint(
-                condition=models.Q(('resolved', False)),
-                fields=('user', 'google_event_id', 'calendar_id'),
-                name='uniq_pending_calendar_deletion_user_event_cal',
-            ),
+        migrations.SeparateDatabaseAndState(
+            database_operations=[
+                migrations.RunPython(
+                    _ensure_pending_calendar_unique_index,
+                    reverse_code=_drop_pending_calendar_unique_index,
+                ),
+            ],
+            state_operations=[
+                migrations.AddConstraint(
+                    model_name='pendingcalendardeletion',
+                    constraint=models.UniqueConstraint(
+                        condition=models.Q(('resolved', False)),
+                        fields=('user', 'google_event_id', 'calendar_id'),
+                        name='uniq_pending_calendar_deletion_user_event_cal',
+                    ),
+                ),
+            ],
         ),
         migrations.RunPython(ensure_webhook_default_and_reconcile_custody, migrations.RunPython.noop),
     ]

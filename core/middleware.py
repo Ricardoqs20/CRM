@@ -148,7 +148,7 @@ class ApprovedUserMiddleware:
     _ICAL_FEED_PATH_RE = re.compile(
         r'^/visits/feed/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\.ics$'
     )
-    _PORTAL_MEDIA_PATH_RE = re.compile(r'^/integrations/portal-media/\d+/?$')
+    _PORTAL_MEDIA_PATH_RE = re.compile(r'^/integrations/portal-media/[0-9]+/?$')
 
     def __init__(self, get_response):
         self.get_response = get_response
