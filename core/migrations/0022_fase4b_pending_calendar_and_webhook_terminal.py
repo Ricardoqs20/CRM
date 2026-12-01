@@ -3,6 +3,23 @@
 import django.db.models.deletion
 from django.conf import settings
 from django.db import migrations, models
+from django.db.models import F
+
+
+def backfill_legacy_webhook_deliveries(apps, schema_editor):
+    """
+    Preenche lead_id_snapshot e marca como 'processed' entregas legadas de webhook
+    existentes antes da introdução do campo status.
+    """
+    WebhookDelivery = apps.get_model('core', 'WebhookDelivery')
+    WebhookDelivery.objects.filter(
+        lead_id__isnull=False,
+        lead_id_snapshot__isnull=True,
+    ).update(
+        lead_id_snapshot=F('lead_id'),
+        status='processed',
+    )
+    WebhookDelivery.objects.exclude(status='processed').update(status='processed')
 
 
 class Migration(migrations.Migration):
@@ -21,7 +38,14 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='webhookdelivery',
             name='status',
-            field=models.CharField(choices=[('processing', 'Em Processamento'), ('processed', 'Processado')], db_index=True, default='processing', max_length=20, verbose_name='Estado da Entrega'),
+            field=models.CharField(
+                choices=[('processing', 'Em Processamento'), ('processed', 'Processado')],
+                db_default='processed',
+                db_index=True,
+                default='processing',
+                max_length=20,
+                verbose_name='Estado da Entrega',
+            ),
         ),
         migrations.CreateModel(
             name='PendingCalendarDeletion',
@@ -45,4 +69,5 @@ class Migration(migrations.Migration):
                 'ordering': ['-created_at'],
             },
         ),
+        migrations.RunPython(backfill_legacy_webhook_deliveries, migrations.RunPython.noop),
     ]

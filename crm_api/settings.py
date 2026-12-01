@@ -135,6 +135,7 @@ MIDDLEWARE = [
     'core.middleware.AuthenticatedNoStoreMiddleware',
     'core.middleware.AuthRateLimitMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
+    'core.middleware.ApprovedUserMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 
@@ -221,6 +222,7 @@ except ValueError:
 REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
+        'core.security.IsApprovedUser',
     ],
     'DEFAULT_AUTHENTICATION_CLASSES': [
         'rest_framework.authentication.SessionAuthentication',
@@ -286,6 +288,7 @@ AWS_S3_FILE_OVERWRITE = False
 AWS_DEFAULT_ACL = None
 AWS_QUERYSTRING_AUTH = os.environ.get('AWS_QUERYSTRING_AUTH', 'True').strip().lower() in ('1', 'true', 'yes')
 PORTAL_MEDIA_BASE_URL = os.environ.get('PORTAL_MEDIA_BASE_URL', '').strip().rstrip('/')
+PORTAL_CONTACT_EMAIL = os.environ.get('PORTAL_CONTACT_EMAIL', '').strip()
 try:
     AWS_QUERYSTRING_EXPIRE = max(300, int(os.environ.get('AWS_QUERYSTRING_EXPIRE', '604800')))
 except ValueError:

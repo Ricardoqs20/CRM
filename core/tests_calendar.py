@@ -5,13 +5,14 @@ from django.contrib.auth.models import User
 from django.utils import timezone
 from core.models import (
     Person, Property, PropertyLead, Pipeline, Stage,
-    PropertyVisit, CalendarIntegration
+    PropertyVisit, CalendarIntegration, UserProfile
 )
 
 
 class CalendarSyncTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user(username='corretor_test', email='test@example.com', password='123')
+        UserProfile.objects.create(user=self.user, role='agent', is_approved=True)
         self.client_obj = Person.objects.create(name='Cliente Teste', phone='(98) 98111-2222', email='cliente@teste.com')
         self.property_obj = Property.objects.create(
             code='APT-100',
@@ -201,6 +202,7 @@ class CalendarSyncTests(TestCase):
             email='novo@example.com',
             password='123',
         )
+        UserProfile.objects.create(user=new_agent, role='agent', is_approved=True)
         new_integration = CalendarIntegration.objects.create(
             user=new_agent,
             google_connected=True,

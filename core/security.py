@@ -1,16 +1,22 @@
+import base64
 import functools
 import ipaddress
 import json
 import logging
+import pickle
 import re
+import threading
 import time
+from datetime import datetime, timezone as dt_timezone
 from django.conf import settings
-from django.core.cache import cache
-from django.db import transaction
+from django.core.cache import cache, caches
+from django.core.cache.backends.db import DatabaseCache
+from django.db import IntegrityError, connections, models, router, transaction
 from django.db.models import Case, IntegerField, Q, When
 from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
 from django.utils.http import url_has_allowed_host_and_scheme
+from rest_framework.permissions import BasePermission
 from core.models import (
     Activity,
     InteractionLog,
@@ -357,7 +363,7 @@ def is_user_manager(user) -> bool:
 
 
 def is_user_approved(user) -> bool:
-    """Verifica se o usuário está ativo e aprovado para operação no CRM."""
+    """Verifica se o usuário está ativo e aprovado para operação no CRM (fail-closed)."""
     if not user or not getattr(user, 'is_active', False):
         return False
     if getattr(user, 'is_superuser', False):
@@ -367,9 +373,23 @@ def is_user_approved(user) -> bool:
         .values_list('is_approved', flat=True)
         .first()
     )
-    if approved is not None:
-        return bool(approved)
-    return True
+    if approved is None:
+        return False
+    return bool(approved)
+
+
+class IsApprovedUser(BasePermission):
+    """Exige usuário autenticado, ativo e explicitamente aprovado via UserProfile (fail-closed)."""
+    message = 'Sua conta aguarda aprovação de um administrador para acessar a API.'
+
+    def has_permission(self, request, view):
+        user = getattr(request, 'user', None)
+        return bool(
+            user
+            and getattr(user, 'is_authenticated', False)
+            and getattr(user, 'is_active', False)
+            and is_user_approved(user)
+        )
 
 
 def can_access_lead(user, lead: PropertyLead) -> bool:
@@ -615,6 +635,98 @@ def get_rate_limit_response_if_blocked(
     return None
 
 
+_DB_CACHE_RL_LOCK = threading.Lock()
+
+
+def _increment_database_cache_counter(
+    backend: DatabaseCache,
+    cache_key: str,
+    remaining_ttl: int,
+) -> int:
+    """
+    Incrementa o contador de rate limit no DatabaseCache de forma atômica,
+    usando lock de linha (SELECT ... FOR UPDATE quando suportado) e preservando
+    o expires original enquanto a janela não expirou.
+    """
+    full_key = backend.make_and_validate_key(cache_key)
+    db = router.db_for_write(backend.cache_model_class)
+    connection = connections[db]
+    quote_name = connection.ops.quote_name
+    table = quote_name(backend._table)
+
+    now = timezone.now().replace(microsecond=0)
+    if not settings.USE_TZ:
+        now = now.replace(tzinfo=None)
+    tz = dt_timezone.utc if settings.USE_TZ else None
+
+    timeout_ts = backend.get_backend_timeout(remaining_ttl)
+    new_exp_dt = datetime.fromtimestamp(timeout_ts, tz=tz).replace(microsecond=0)
+    adapted_new_exp = connection.ops.adapt_datetimefield_value(new_exp_dt)
+
+    def _encode_val(v):
+        return base64.b64encode(pickle.dumps(v, backend.pickle_protocol)).decode('latin1')
+
+    def _decode_expires(raw_exp):
+        expr = models.Expression(output_field=models.DateTimeField())
+        converters = connection.ops.get_db_converters(expr) + expr.get_db_converters(connection)
+        exp_val = raw_exp
+        for conv in converters:
+            exp_val = conv(exp_val, expr, connection)
+        return exp_val
+
+    for_update_clause = (
+        f' {connection.ops.for_update_sql()}'
+        if connection.features.has_select_for_update
+        else ''
+    )
+    select_sql = (
+        f"SELECT {quote_name('value')}, {quote_name('expires')} "
+        f"FROM {table} WHERE {quote_name('cache_key')} = %s{for_update_clause}"
+    )
+
+    with _DB_CACHE_RL_LOCK:
+        with transaction.atomic(using=db):
+            with connection.cursor() as cursor:
+                cursor.execute(select_sql, [full_key])
+                row = cursor.fetchone()
+
+                if row is None:
+                    try:
+                        with transaction.atomic(using=db):
+                            cursor.execute(
+                                f"INSERT INTO {table} ({quote_name('cache_key')}, {quote_name('value')}, {quote_name('expires')}) "
+                                f'VALUES (%s, %s, %s)',
+                                [full_key, _encode_val(1), adapted_new_exp],
+                            )
+                        return 1
+                    except IntegrityError:
+                        cursor.execute(select_sql, [full_key])
+                        row = cursor.fetchone()
+                        if row is None:
+                            return 1
+
+                raw_val, raw_exp = row
+                current_exp = _decode_expires(raw_exp)
+                if current_exp <= now:
+                    new_count = 1
+                    cursor.execute(
+                        f"UPDATE {table} SET {quote_name('value')} = %s, {quote_name('expires')} = %s "
+                        f"WHERE {quote_name('cache_key')} = %s",
+                        [_encode_val(1), adapted_new_exp, full_key],
+                    )
+                else:
+                    processed_val = connection.ops.process_clob(raw_val)
+                    current_val = pickle.loads(base64.b64decode(processed_val.encode()))
+                    new_count = int(current_val or 0) + 1
+                    cursor.execute(
+                        f"UPDATE {table} SET {quote_name('value')} = %s "
+                        f"WHERE {quote_name('cache_key')} = %s",
+                        [_encode_val(new_count), full_key],
+                    )
+
+                return new_count
+
+
 def check_rate_limit(
     request,
     key_prefix: str,
@@ -630,7 +742,10 @@ def check_rate_limit(
         request, key_prefix, window_seconds, scope=scope
     )
 
-    if cache.add(cache_key, 1, timeout=remaining_ttl):
+    backend = caches['default']
+    if isinstance(backend, DatabaseCache):
+        current_count = _increment_database_cache_counter(backend, cache_key, remaining_ttl)
+    elif cache.add(cache_key, 1, timeout=remaining_ttl):
         current_count = 1
     else:
         try:

@@ -31,12 +31,24 @@ def _build_deterministic_event_id(visit_id: int, agent_id: int) -> str:
     return f'ab00{int(visit_id):012x}{int(agent_id):08x}'
 
 
+def _resolve_user_calendar_id(user, fallback: str = 'primary') -> str:
+    """Retorna o google_calendar_id configurado para o usuário ou fallback ('primary')."""
+    if not user:
+        return fallback or 'primary'
+    cal_id = (
+        CalendarIntegration.objects.filter(user=user)
+        .values_list('google_calendar_id', flat=True)
+        .first()
+    )
+    return (cal_id or '').strip() or (fallback or 'primary')
+
+
 def _record_pending_calendar_deletion(
     user,
     google_event_id,
     *,
     visit=None,
-    calendar_id='primary',
+    calendar_id=None,
     reason='agent_reassignment',
     error='',
 ):
@@ -44,12 +56,13 @@ def _record_pending_calendar_deletion(
     if not user or not google_event_id:
         return None
 
-    cal_id = calendar_id or 'primary'
+    explicit_cal_id = (calendar_id or '').strip()
+    cal_id = explicit_cal_id or _resolve_user_calendar_id(user)
     err_text = str(error or '')
 
     with transaction.atomic():
         existing = (
-            PendingCalendarDeletion.objects.select_for_update()
+            PendingCalendarDeletion.objects.select_for_update(of=('self',))
             .filter(
                 user=user,
                 google_event_id=google_event_id,
@@ -60,7 +73,12 @@ def _record_pending_calendar_deletion(
         )
         if existing:
             existing.attempts += 1
-            existing.calendar_id = cal_id
+            existing_cal = (existing.calendar_id or '').strip()
+            if explicit_cal_id:
+                if explicit_cal_id != 'primary' or not existing_cal or existing_cal == 'primary':
+                    existing.calendar_id = explicit_cal_id
+            elif existing_cal in ('', 'primary') and cal_id != 'primary':
+                existing.calendar_id = cal_id
             if visit is not None:
                 existing.visit = visit
             if err_text:
@@ -157,7 +175,7 @@ def sync_visit_to_google(visit_id, previous_agent_id=None, previous_event_id=Non
     with transaction.atomic():
         try:
             visit = (
-                PropertyVisit.objects.select_for_update()
+                PropertyVisit.objects.select_for_update(of=('self',))
                 .select_related('agent', 'visit_property', 'lead', 'lead__client')
                 .filter(pk=visit_id)
                 .first()
@@ -171,6 +189,7 @@ def sync_visit_to_google(visit_id, previous_agent_id=None, previous_event_id=Non
                     delete_visit_from_google(
                         prev_agent,
                         previous_event_id,
+                        calendar_id=_resolve_user_calendar_id(prev_agent),
                         visit=visit,
                         reason='agent_reassignment',
                     )
@@ -187,7 +206,7 @@ def sync_visit_to_google(visit_id, previous_agent_id=None, previous_event_id=Non
             if not service or not integration:
                 return None
 
-            calendar_id = integration.google_calendar_id or 'primary'
+            calendar_id = (integration.google_calendar_id or '').strip() or 'primary'
 
             # Se visita foi cancelada e possui evento no Google, removemos o evento
             if visit.status == 'canceled':
@@ -195,7 +214,7 @@ def sync_visit_to_google(visit_id, previous_agent_id=None, previous_event_id=Non
                     removed = delete_visit_from_google(
                         visit.agent,
                         visit.google_event_id,
-                        calendar_id=calendar_id,
+                        calendar_id=_resolve_user_calendar_id(visit.agent),
                         visit=visit,
                         reason='visit_canceled',
                     )
@@ -259,7 +278,7 @@ def sync_visit_to_google(visit_id, previous_agent_id=None, previous_event_id=Non
 def delete_visit_from_google(
     agent,
     google_event_id,
-    calendar_id='primary',
+    calendar_id=None,
     *,
     visit=None,
     reason='visit_canceled',
@@ -268,19 +287,27 @@ def delete_visit_from_google(
     if not agent or not google_event_id:
         return False
 
+    cal_id = (calendar_id or '').strip() or 'primary'
     try:
+        effective_cal_id = (calendar_id or '').strip() or _resolve_user_calendar_id(agent)
+        cal_id = effective_cal_id
         service, integration = get_calendar_service_for_user(agent)
         if not service or not integration:
             _record_pending_calendar_deletion(
                 agent,
                 google_event_id,
                 visit=visit,
-                calendar_id=calendar_id,
+                calendar_id=effective_cal_id,
                 reason=reason,
                 error='google_calendar_unavailable',
             )
             return False
-        cal_id = integration.google_calendar_id or calendar_id or 'primary'
+        cal_id = (
+            (calendar_id or '').strip()
+            or (integration.google_calendar_id or '').strip()
+            or effective_cal_id
+            or 'primary'
+        )
         service.events().delete(calendarId=cal_id, eventId=google_event_id).execute()
         return True
     except Exception as e:
@@ -292,7 +319,7 @@ def delete_visit_from_google(
             agent,
             google_event_id,
             visit=visit,
-            calendar_id=calendar_id,
+            calendar_id=cal_id,
             reason=reason,
             error=str(e),
         )
@@ -319,7 +346,7 @@ def resolve_pending_calendar_deletions(user=None) -> int:
         if not service or not integration:
             continue
 
-        cal_id = item.calendar_id or integration.google_calendar_id or 'primary'
+        cal_id = (item.calendar_id or '').strip() or (integration.google_calendar_id or '').strip() or 'primary'
         try:
             service.events().delete(calendarId=cal_id, eventId=item.google_event_id).execute()
         except Exception as exc:
@@ -406,12 +433,14 @@ def anonymize_person_google_calendar_events(person) -> dict:
             })
             continue
 
+        resolved_cal_id = _resolve_user_calendar_id(visit.agent)
         service, integration = get_calendar_service_for_user(visit.agent)
         if not service or not integration:
             _record_pending_calendar_deletion(
                 visit.agent,
                 event_id,
                 visit=visit,
+                calendar_id=resolved_cal_id,
                 reason='lgpd_anonymization',
                 error='google_calendar_unavailable',
             )
@@ -422,9 +451,9 @@ def anonymize_person_google_calendar_events(person) -> dict:
             })
             continue
 
-        calendar_id = integration.google_calendar_id or 'primary'
+        cal_id = (integration.google_calendar_id or '').strip() or resolved_cal_id or 'primary'
         try:
-            service.events().delete(calendarId=calendar_id, eventId=event_id).execute()
+            service.events().delete(calendarId=cal_id, eventId=event_id).execute()
             PropertyVisit.objects.filter(pk=visit.pk).update(google_event_id=None)
             removed += 1
         except Exception as exc:
@@ -443,7 +472,7 @@ def anonymize_person_google_calendar_events(person) -> dict:
                 visit.agent,
                 event_id,
                 visit=visit,
-                calendar_id=calendar_id,
+                calendar_id=cal_id,
                 reason='lgpd_anonymization',
                 error=str(exc),
             )

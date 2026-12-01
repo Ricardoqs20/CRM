@@ -25,7 +25,25 @@ BUILD_VENV=""
 TEST_WORKTREE=""
 VENV_UPDATED=0
 SERVICE_TOUCHED=0
+MIGRATIONS_APPLIED=0
 ROLLBACK_NEEDED=1
+
+check_health() {
+    local max_attempts="${1:-15}"
+    local attempt
+    for attempt in $(seq 1 "$max_attempts"); do
+        if curl -fsS -o /dev/null \
+            --unix-socket "$SOCKET_PATH" \
+            -H "Host: $HEALTHCHECK_HOST" \
+            -H "X-Forwarded-Proto: https" \
+            "http://localhost${HEALTHCHECK_PATH}"; then
+            return 0
+        fi
+        echo "    Aguardando resposta HTTP (${attempt}/${max_attempts})..."
+        sleep 1
+    done
+    return 1
+}
 
 cleanup() {
     local exit_code=$?
@@ -42,9 +60,20 @@ cleanup() {
             echo "==> Restaurando dependências Python do commit anterior..."
             "$APP_DIR/venv/bin/pip" install --no-cache-dir -r "$APP_DIR/requirements.txt" || true
         fi
+        if [ "$MIGRATIONS_APPLIED" -eq 1 ]; then
+            echo "AVISO: Migrations já foram aplicadas no banco RDS antes da falha; o rollback de código depende de compatibilidade retroativa do schema." >&2
+        fi
         if [ "$SERVICE_TOUCHED" -eq 1 ]; then
             echo "==> Reiniciando serviço $SERVICE_NAME após rollback..."
             sudo systemctl restart "$SERVICE_NAME" || true
+            if ! check_health 10; then
+                if [ "$MIGRATIONS_APPLIED" -eq 1 ]; then
+                    echo "ERRO CRÍTICO: Healthcheck pós-rollback falhou e migrations já foram aplicadas no RDS! Interrompa o tráfego/serviço imediatamente e restaure o snapshot pré-deploy do RDS." >&2
+                else
+                    echo "ERRO CRÍTICO: Healthcheck pós-rollback falhou! Interrompa o tráfego/serviço e verifique os logs." >&2
+                fi
+                return 1
+            fi
         fi
     fi
     return "$exit_code"
@@ -85,6 +114,7 @@ python manage.py check --deploy
 echo "==> [6/7] Parando $SERVICE_NAME, aplicando migrations e coletando estáticos..."
 SERVICE_TOUCHED=1
 sudo systemctl stop "$SERVICE_NAME"
+MIGRATIONS_APPLIED=1
 python manage.py migrate --noinput
 if [ -z "${REDIS_URL:-}" ]; then
     echo "    REDIS_URL ausente; garantindo tabela de cache no banco (createcachetable)..."
@@ -96,21 +126,7 @@ echo "==> [7/7] Iniciando serviço $SERVICE_NAME e verificando saúde HTTP..."
 sudo systemctl start "$SERVICE_NAME"
 sudo systemctl is-active --quiet "$SERVICE_NAME"
 
-HEALTHCHECK_OK=0
-for attempt in $(seq 1 15); do
-    if curl -fsS -o /dev/null \
-        --unix-socket "$SOCKET_PATH" \
-        -H "Host: $HEALTHCHECK_HOST" \
-        -H "X-Forwarded-Proto: https" \
-        "http://localhost${HEALTHCHECK_PATH}"; then
-        HEALTHCHECK_OK=1
-        break
-    fi
-    echo "    Aguardando resposta HTTP (${attempt}/15)..."
-    sleep 1
-done
-
-if [ "$HEALTHCHECK_OK" -ne 1 ]; then
+if ! check_health 15; then
     echo "ERRO: Healthcheck HTTP falhou em http://localhost${HEALTHCHECK_PATH} via socket $SOCKET_PATH" >&2
     exit 1
 fi

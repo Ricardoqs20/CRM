@@ -638,10 +638,10 @@ class DashboardAnalyticsTestCase(TestCase):
         response = self.client.get(reverse('dashboard'))
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.context['is_manager'])
-        # Deve somar VGV de todos os corretores (600k realizado + 300k estimado = 900k)
+        # VGV Fechado soma exclusivamente closed_value realizado (600k); ganhos sem closed_value ficam em vgv_estimado_ganhos_mes (300k)
         self.assertEqual(response.context['vgv_realizado_mes'], Decimal('600000.00'))
         self.assertEqual(response.context['vgv_estimado_ganhos_mes'], Decimal('300000.00'))
-        self.assertEqual(response.context['vgv_fechado_mes'], Decimal('900000.00'))
+        self.assertEqual(response.context['vgv_fechado_mes'], Decimal('600000.00'))
         # Comissão realizada exige closed_value + commission_rate explícitos (5% de 600k = 30k);
         # ganho sem closed_value entra separado em comissao_estimada_ganhos (4% de 300k = 12k)
         self.assertEqual(response.context['comissao_realizada'], Decimal('30000.00'))
@@ -670,11 +670,11 @@ class DashboardAnalyticsTestCase(TestCase):
         self.client.force_login(self.manager)
         response = self.client.get(reverse('dashboard') + '?trans_type=buy')
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.context['vgv_fechado_mes'], 900000.00)
+        self.assertEqual(response.context['vgv_fechado_mes'], Decimal('600000.00'))
 
         response_rent = self.client.get(reverse('dashboard') + '?trans_type=rent')
         self.assertEqual(response_rent.status_code, 200)
-        self.assertEqual(response_rent.context['vgv_fechado_mes'], 0.00)
+        self.assertEqual(response_rent.context['vgv_fechado_mes'], Decimal('0.00'))
 
     def test_chart_json_datasets_structure(self):
         """Os dados para Chart.js são injetados como JSON válido"""

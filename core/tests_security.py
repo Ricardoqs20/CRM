@@ -89,6 +89,7 @@ class SecurityHardeningLGPDTestCase(TestCase):
             stage=self.stage_won,
             agent=self.agent_a,
             budget=850000,
+            closed_value=850000,
             transaction_type='buy',
             status='won',
             notes='Anotação confidencial do financiamento.',
@@ -541,6 +542,7 @@ class Phase1AInfraAndDataSafetyTests(TestCase):
         )
 
         agent = User.objects.create_user(username='agent_media_iso', password='123')
+        UserProfile.objects.create(user=agent, role='agent', is_approved=True)
         prop = Property.objects.create(
             code='ISO001',
             title='Imóvel Storage Isolado',
@@ -647,6 +649,7 @@ class Phase1AInfraAndDataSafetyTests(TestCase):
         extra_stage = Stage.objects.create(pipeline=sales, name='Etapa Custom C2', order=99, stage_type='open')
 
         agent = User.objects.create_user(username='agent_c2', password='123')
+        UserProfile.objects.create(user=agent, role='agent', is_approved=True)
         person = Person.objects.create(name='Cliente C2', phone='98992221111', assigned_agent=agent)
         lead_legacy = PropertyLead.objects.create(
             title='Negócio Etapa Legada C2',
@@ -4247,6 +4250,594 @@ class Phase4BIntegrityAndConcurrencyTests(TestCase):
         self.assertContains(res_kanban, 'won-commission-rate')
         self.assertContains(res_kanban, 'closed_value')
         self.assertContains(res_kanban, 'commission_rate')
+
+
+class Phase5ReleaseReadinessTests(TestCase):
+    """Testes de aceite da Fase 5: prontidão de release, SQL PG, migrações, locks, fail-closed e rate limit em DB."""
+
+    def test_postgresql_for_update_of_self_sql_compilation(self):
+        import ast
+        from pathlib import Path
+        from django.conf import settings as active_settings
+        from django.db.backends.postgresql.base import DatabaseWrapper as PostgresDatabaseWrapper
+        from core.models import WebhookDelivery
+
+        pg_conn = PostgresDatabaseWrapper({'ENGINE': 'django.db.backends.postgresql', 'NAME': 'test'})
+        pg_conn.get_autocommit = lambda: False
+
+        expected_clauses = [
+            (
+                WebhookDelivery.objects.select_for_update(of=('self',)).select_related(
+                    'lead', 'lead__agent', 'lead__stage'
+                ),
+                'FOR UPDATE OF "core_webhookdelivery"',
+            ),
+            (
+                PropertyVisit.objects.select_for_update(of=('self',)).select_related(
+                    'agent', 'visit_property', 'lead', 'lead__client'
+                ),
+                'FOR UPDATE OF "core_propertyvisit"',
+            ),
+            (
+                PropertyLead.objects.select_for_update(of=('self',)).select_related('stage', 'pipeline'),
+                'FOR UPDATE OF "core_propertylead"',
+            ),
+        ]
+        for qs, expected_sql in expected_clauses:
+            compiled_sql, _ = qs.query.get_compiler(connection=pg_conn).as_sql()
+            self.assertIn(expected_sql, compiled_sql)
+
+        def _collect_chain_calls(node):
+            calls = []
+            cur = node
+            while isinstance(cur, ast.Call):
+                if isinstance(cur.func, ast.Attribute):
+                    calls.append((cur.func.attr, cur))
+                    cur = cur.func.value
+                else:
+                    break
+            return calls
+
+        base_dir = Path(active_settings.BASE_DIR)
+        for rel_path in (
+            'core/views.py',
+            'core/calendar_sync.py',
+            'core/services/lead_transitions.py',
+        ):
+            src = (base_dir / rel_path).read_text(encoding='utf-8')
+            tree = ast.parse(src, filename=rel_path)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                chain = _collect_chain_calls(node)
+                attr_names = [name for name, _ in chain]
+                if 'select_for_update' in attr_names and 'select_related' in attr_names:
+                    for name, call_node in chain:
+                        if name == 'select_for_update':
+                            has_of = any(kw.arg == 'of' for kw in call_node.keywords)
+                            self.assertTrue(
+                                has_of,
+                                f'{rel_path}:{call_node.lineno} usa select_for_update() sem of= encadeado com select_related()',
+                            )
+
+    def test_migration_0021_reconciliation_no_reopen_and_0022_backfill_and_rollback_doc(self):
+        from pathlib import Path
+        from django.apps import apps as django_apps
+        from django.conf import settings as active_settings
+        from core.models import PropertyKeyCustody, WebhookDelivery
+
+        mod_0021 = importlib.import_module('core.migrations.0021_fase4a_document_textfield_and_key_custody_backfill')
+        mod_0022 = importlib.import_module('core.migrations.0022_fase4b_pending_calendar_and_webhook_terminal')
+
+        agent = User.objects.create_user(username='p5_mig_agent', password='StrongPassword!123')
+        UserProfile.objects.create(user=agent, role='agent', is_approved=True)
+        person = Person.objects.create(name='Cliente Mig 0021', phone='98981112233', assigned_agent=agent)
+        pipeline = Pipeline.objects.create(name='Funil P5 Mig', is_default=True)
+        stage_open = Stage.objects.create(pipeline=pipeline, name='Novo P5', order=1, stage_type='open')
+        lead = PropertyLead.objects.create(
+            title='Lead Mig P5',
+            client=person,
+            pipeline=pipeline,
+            stage=stage_open,
+            agent=agent,
+        )
+
+        now = timezone.now()
+        prop_a = Property.objects.create(
+            code='P5M01',
+            title='Imóvel Sem Custódia',
+            neighborhood='Calhau',
+            sale_price=500000,
+            captured_by=agent,
+        )
+        visit_old = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop_a,
+            agent=agent,
+            scheduled_date=now - timedelta(days=3),
+            status='scheduled',
+            key_status='with_agent',
+            key_withdrawn_at=now - timedelta(days=3),
+        )
+        visit_new = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop_a,
+            agent=agent,
+            scheduled_date=now - timedelta(days=1),
+            status='scheduled',
+            key_status='with_agent',
+            key_withdrawn_at=now - timedelta(days=1),
+        )
+
+        prop_b = Property.objects.create(
+            code='P5M02',
+            title='Imóvel Custódia Available',
+            neighborhood='Renascença',
+            sale_price=600000,
+            captured_by=agent,
+        )
+        custody_b = PropertyKeyCustody.objects.create(property=prop_b, status='available')
+        visit_b_stale = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop_b,
+            agent=agent,
+            scheduled_date=now - timedelta(days=2),
+            status='scheduled',
+            key_status='with_agent',
+            key_withdrawn_at=now - timedelta(days=2),
+        )
+
+        from types import SimpleNamespace
+        fake_schema_editor = SimpleNamespace(
+            connection=connection,
+            quote_name=connection.ops.quote_name,
+        )
+        mod_0021.backfill_documents_and_legacy_key_custody(django_apps, fake_schema_editor)
+
+        custody_a = PropertyKeyCustody.objects.get(property=prop_a)
+        self.assertEqual(custody_a.status, 'with_agent')
+        self.assertEqual(custody_a.current_visit_id, visit_new.id)
+        self.assertEqual(custody_a.current_holder_id, agent.id)
+
+        visit_old.refresh_from_db()
+        visit_new.refresh_from_db()
+        self.assertEqual(visit_old.key_status, 'returned')
+        self.assertIsNotNone(visit_old.key_returned_at)
+        self.assertIn('Reconciliação automática 0021', visit_old.key_notes)
+        self.assertEqual(visit_new.key_status, 'with_agent')
+
+        custody_b.refresh_from_db()
+        visit_b_stale.refresh_from_db()
+        self.assertEqual(custody_b.status, 'available')
+        self.assertEqual(visit_b_stale.key_status, 'returned')
+        self.assertIsNotNone(visit_b_stale.key_returned_at)
+        self.assertIn('Reconciliação automática 0021', visit_b_stale.key_notes)
+
+        wd_with_lead = WebhookDelivery.objects.create(
+            source='portal_test',
+            external_event_id='legacy-1',
+            status='processing',
+            lead=lead,
+            lead_id_snapshot=None,
+        )
+        wd_without_lead = WebhookDelivery.objects.create(
+            source='portal_test',
+            external_event_id='legacy-2',
+            status='processing',
+            lead=None,
+            lead_id_snapshot=None,
+        )
+        mod_0022.backfill_legacy_webhook_deliveries(django_apps, None)
+
+        wd_with_lead.refresh_from_db()
+        wd_without_lead.refresh_from_db()
+        self.assertEqual(wd_with_lead.status, 'processed')
+        self.assertEqual(wd_with_lead.lead_id_snapshot, lead.id)
+        self.assertEqual(wd_without_lead.status, 'processed')
+        self.assertIsNone(wd_without_lead.lead_id_snapshot)
+
+        status_field = WebhookDelivery._meta.get_field('status')
+        self.assertEqual(status_field.db_default, 'processed')
+        self.assertEqual(status_field.default, 'processing')
+
+        safe_deploy_text = (Path(active_settings.BASE_DIR) / 'scripts' / 'safe_deploy.sh').read_text(
+            encoding='utf-8'
+        )
+        self.assertIn('MIGRATIONS_APPLIED', safe_deploy_text)
+        self.assertIn('/health/', safe_deploy_text)
+        self.assertIn('check_health 10', safe_deploy_text)
+        self.assertIn('restaure o snapshot', safe_deploy_text.lower())
+        self.assertIn('RDS', safe_deploy_text)
+
+    def test_api_lead_patch_lock_prevents_stale_status_reversion(self):
+        from decimal import Decimal
+        from core.services.lead_transitions import transition_lead_stage
+
+        agent = User.objects.create_user(username='p5_patch_agent', password='StrongPassword!123')
+        UserProfile.objects.create(user=agent, role='agent', is_approved=True)
+        person = Person.objects.create(name='Cliente Patch P5', phone='98981113344', assigned_agent=agent)
+        pipeline = Pipeline.objects.create(name='Funil Patch P5', is_default=True)
+        stage_open = Stage.objects.create(pipeline=pipeline, name='1. Novo P5', order=1, stage_type='open')
+        stage_won = Stage.objects.create(pipeline=pipeline, name='5. Ganho P5', order=5, stage_type='won')
+
+        lead = PropertyLead.objects.create(
+            title='Lead Patch Concorrente',
+            client=person,
+            pipeline=pipeline,
+            stage=stage_open,
+            agent=agent,
+            status='open',
+            budget=Decimal('500000.00'),
+        )
+        stale_lead = PropertyLead.objects.get(pk=lead.pk)
+
+        transition_lead_stage(
+            lead,
+            stage_won,
+            user=agent,
+            closed_value=Decimal('500000.00'),
+        )
+
+        self.client.force_login(agent)
+        with patch('core.views.PropertyLeadViewSet.get_object', return_value=stale_lead):
+            res = self.client.patch(
+                f'/api/leads/{lead.id}/',
+                data=json.dumps({'notes': 'Anotação concorrente pós-ganho'}),
+                content_type='application/json',
+            )
+
+        self.assertEqual(res.status_code, 200)
+        lead.refresh_from_db()
+        self.assertEqual(lead.status, 'won')
+        self.assertEqual(lead.stage_id, stage_won.id)
+        self.assertEqual(lead.closed_value, Decimal('500000.00'))
+        self.assertEqual(lead.notes, 'Anotação concorrente pós-ganho')
+
+    def test_fail_closed_user_approval_across_security_drf_and_web_middleware(self):
+        import base64
+        from core.security import is_user_approved
+
+        user_sem_perfil = User.objects.create_user(
+            username='p5_no_profile',
+            password='StrongPassword!123',
+            is_active=True,
+        )
+        user_pendente = User.objects.create_user(
+            username='p5_pending',
+            password='StrongPassword!123',
+            is_active=True,
+        )
+        UserProfile.objects.create(user=user_pendente, role='agent', is_approved=False)
+
+        user_aprovado = User.objects.create_user(
+            username='p5_approved',
+            password='StrongPassword!123',
+            is_active=True,
+        )
+        approved_profile = UserProfile.objects.create(user=user_aprovado, role='agent', is_approved=True)
+
+        superuser_sem_perfil = User.objects.create_superuser(
+            username='p5_super_no_prof',
+            email='super_p5@crm.local',
+            password='StrongPassword!123',
+        )
+
+        self.assertFalse(is_user_approved(user_sem_perfil))
+        self.assertFalse(is_user_approved(user_pendente))
+        self.assertTrue(is_user_approved(user_aprovado))
+        self.assertTrue(is_user_approved(superuser_sem_perfil))
+
+        drf_endpoints = ['/api/leads/', '/api/persons/', '/api/properties/', '/api/stages/']
+        for target_user in (user_sem_perfil, user_pendente):
+            cache.clear()
+            creds = base64.b64encode(f'{target_user.username}:StrongPassword!123'.encode('utf-8')).decode('ascii')
+            basic_client = Client()
+            for ep in drf_endpoints:
+                res_basic = basic_client.get(ep, HTTP_AUTHORIZATION=f'Basic {creds}')
+                self.assertEqual(res_basic.status_code, 403, f'Basic Auth deveria retornar 403 em {ep}')
+
+            sess_client = Client()
+            sess_client.force_login(target_user)
+            for ep in drf_endpoints:
+                res_sess = sess_client.get(ep)
+                self.assertEqual(res_sess.status_code, 403, f'Session Auth deveria retornar 403 em {ep}')
+
+        web_client = Client()
+        web_client.force_login(user_aprovado)
+        res_ok = web_client.get(reverse('kanban'))
+        self.assertEqual(res_ok.status_code, 200)
+
+        approved_profile.is_approved = False
+        approved_profile.save(update_fields=['is_approved'])
+
+        res_revoked = web_client.get(reverse('kanban'))
+        self.assertEqual(res_revoked.status_code, 302)
+        self.assertIn('/login/', res_revoked['Location'])
+        self.assertNotIn('_auth_user_id', web_client.session)
+        self.assertEqual(web_client.get(reverse('crm_login')).status_code, 200)
+
+        hx_client = Client()
+        hx_client.force_login(user_sem_perfil)
+        res_hx = hx_client.get(reverse('kanban'), HTTP_HX_REQUEST='true')
+        self.assertEqual(res_hx.status_code, 403)
+        self.assertNotIn('_auth_user_id', hx_client.session)
+
+        pending_exempt_client = Client()
+        pending_exempt_client.force_login(user_pendente)
+        self.assertEqual(pending_exempt_client.get(reverse('healthcheck')).status_code, 200)
+        self.assertEqual(pending_exempt_client.get(reverse('privacy_policy')).status_code, 200)
+
+        anon_client = Client()
+        self.assertEqual(anon_client.get(reverse('crm_login')).status_code, 200)
+        self.assertEqual(anon_client.get(reverse('healthcheck')).status_code, 200)
+        self.assertEqual(anon_client.get(reverse('privacy_policy')).status_code, 200)
+        self.assertEqual(anon_client.get(reverse('portal_xml_feed') + '?raw=1').status_code, 200)
+
+    def test_secondary_calendar_id_preserved_across_pending_deletions_and_retry(self):
+        from unittest.mock import MagicMock
+        from core.calendar_sync import (
+            anonymize_person_google_calendar_events,
+            delete_visit_from_google,
+            resolve_pending_calendar_deletions,
+        )
+        from core.models import PendingCalendarDeletion
+
+        secondary_cal = 'work-secondary@group.calendar.google.com'
+        agent = User.objects.create_user(username='p5_cal_agent', password='StrongPassword!123')
+        UserProfile.objects.create(user=agent, role='agent', is_approved=True)
+        integration = CalendarIntegration.objects.create(
+            user=agent,
+            google_calendar_id=secondary_cal,
+            google_connected=True,
+            google_access_token='tok',
+            google_refresh_token='ref',
+        )
+
+        person = Person.objects.create(name='Cliente Cal P5', phone='98981114455', assigned_agent=agent)
+        pipeline = Pipeline.objects.create(name='Funil Cal P5', is_default=True)
+        stage = Stage.objects.create(pipeline=pipeline, name='Visita P5', order=1, stage_type='open')
+        prop = Property.objects.create(
+            code='P5C01',
+            title='Imóvel Cal P5',
+            neighborhood='Calhau',
+            sale_price=700000,
+            captured_by=agent,
+        )
+        lead = PropertyLead.objects.create(
+            title='Lead Cal P5',
+            client=person,
+            pipeline=pipeline,
+            stage=stage,
+            agent=agent,
+        )
+        visit_del = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop,
+            agent=agent,
+            scheduled_date=timezone.now() + timedelta(days=1),
+            status='confirmed',
+            google_event_id='evt-p5-503',
+        )
+
+        mock_503_svc = MagicMock()
+        mock_503_svc.events.return_value.delete.return_value.execute.side_effect = RuntimeError('API 503')
+        with patch('core.calendar_sync.get_calendar_service_for_user', return_value=(mock_503_svc, integration)):
+            ok_503 = delete_visit_from_google(agent, 'evt-p5-503', visit=visit_del, reason='visit_canceled')
+        self.assertFalse(ok_503)
+
+        with patch('core.calendar_sync.get_calendar_service_for_user', return_value=(None, None)):
+            ok_off = delete_visit_from_google(agent, 'evt-p5-offline', visit=visit_del, reason='agent_reassignment')
+        self.assertFalse(ok_off)
+
+        visit_lgpd_off = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop,
+            agent=agent,
+            scheduled_date=timezone.now() + timedelta(days=2),
+            status='confirmed',
+            google_event_id='evt-p5-lgpd-off',
+        )
+        visit_del.google_event_id = ''
+        visit_del.save(update_fields=['google_event_id'])
+
+        with patch('core.calendar_sync.get_calendar_service_for_user', return_value=(None, None)):
+            anonymize_person_google_calendar_events(person)
+
+        visit_lgpd_off.google_event_id = ''
+        visit_lgpd_off.save(update_fields=['google_event_id'])
+        PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop,
+            agent=agent,
+            scheduled_date=timezone.now() + timedelta(days=3),
+            status='confirmed',
+            google_event_id='evt-p5-lgpd-503',
+        )
+        with patch('core.calendar_sync.get_calendar_service_for_user', return_value=(mock_503_svc, integration)):
+            anonymize_person_google_calendar_events(person)
+
+        pendings = PendingCalendarDeletion.objects.filter(user=agent, resolved=False)
+        self.assertEqual(pendings.count(), 4)
+        self.assertEqual(
+            set(pendings.values_list('google_event_id', flat=True)),
+            {'evt-p5-503', 'evt-p5-offline', 'evt-p5-lgpd-off', 'evt-p5-lgpd-503'},
+        )
+        for p in pendings:
+            self.assertEqual(p.calendar_id, secondary_cal)
+
+        mock_ok_svc = MagicMock()
+        mock_ok_svc.events.return_value.delete.return_value.execute.return_value = {}
+        with patch('core.calendar_sync.get_calendar_service_for_user', return_value=(mock_ok_svc, integration)):
+            resolved_count = resolve_pending_calendar_deletions(agent)
+
+        self.assertEqual(resolved_count, 4)
+        self.assertEqual(PendingCalendarDeletion.objects.filter(user=agent, resolved=False).count(), 0)
+        self.assertEqual(PendingCalendarDeletion.objects.filter(user=agent, resolved=True).count(), 4)
+        for call in mock_ok_svc.events.return_value.delete.call_args_list:
+            self.assertEqual(call.kwargs['calendarId'], secondary_cal)
+
+    @override_settings(PORTAL_CONTACT_EMAIL='comercial@imobiliaria.com.br')
+    def test_vrsync_portal_contact_email_and_realized_only_vgv_fechado(self):
+        from decimal import Decimal
+
+        agent = User.objects.create_user(username='p5_vgv_agent', password='StrongPassword!123')
+        UserProfile.objects.create(
+            user=agent,
+            role='agent',
+            is_approved=True,
+            monthly_goal=Decimal('1000000.00'),
+        )
+        Property.objects.create(
+            code='P5FEED01',
+            title='Apartamento Feed Email P5',
+            property_type='apartment',
+            transaction_type='sale',
+            sale_price=Decimal('550000.00'),
+            neighborhood='Renascença',
+            captured_by=agent,
+            status='available',
+        )
+
+        res_xml = self.client.get(reverse('portal_xml_feed') + '?raw=1')
+        self.assertEqual(res_xml.status_code, 200)
+        xml_body = res_xml.content.decode('utf-8')
+        self.assertGreaterEqual(xml_body.count('<Email>comercial@imobiliaria.com.br</Email>'), 2)
+
+        person = Person.objects.create(name='Cliente VGV P5', phone='98981115566', assigned_agent=agent)
+        pipeline = Pipeline.objects.create(name='Funil VGV P5', is_default=True)
+        stage_won = Stage.objects.create(pipeline=pipeline, name='Ganho VGV P5', order=5, stage_type='won')
+
+        PropertyLead.objects.create(
+            title='Ganho Realizado P5',
+            client=person,
+            pipeline=pipeline,
+            stage=stage_won,
+            agent=agent,
+            status='won',
+            budget=Decimal('250000.00'),
+            closed_value=Decimal('250000.00'),
+            closed_at=timezone.now(),
+        )
+        PropertyLead.objects.create(
+            title='Ganho Estimado P5',
+            client=person,
+            pipeline=pipeline,
+            stage=stage_won,
+            agent=agent,
+            status='won',
+            budget=Decimal('400000.00'),
+            closed_value=None,
+            closed_at=timezone.now(),
+        )
+
+        self.client.force_login(agent)
+        res_dash = self.client.get(reverse('dashboard'))
+        self.assertEqual(res_dash.status_code, 200)
+        self.assertEqual(res_dash.context['vgv_fechado_mes'], Decimal('250000.00'))
+        self.assertEqual(res_dash.context['vgv_estimado_ganhos_mes'], Decimal('400000.00'))
+        self.assertEqual(res_dash.context['meta_progress_percent'], 25.0)
+
+    def test_database_cache_atomic_rate_limit(self):
+        from django.core.cache import caches
+        from django.core.management import call_command
+        from django.test import RequestFactory
+        from core.security import _increment_database_cache_counter, check_rate_limit
+
+        table_name = 'test_p5_rl_cache'
+        with override_settings(
+            CACHES={
+                'default': {
+                    'BACKEND': 'django.core.cache.backends.db.DatabaseCache',
+                    'LOCATION': table_name,
+                }
+            }
+        ):
+            caches.close_all()
+            call_command('createcachetable', table_name)
+            try:
+                rf = RequestFactory()
+                req = rf.get('/', REMOTE_ADDR='198.51.100.77')
+                q_table = connection.ops.quote_name(table_name)
+
+                res1 = check_rate_limit(req, 'p5_db_rl', max_requests=3, window_seconds=60, scope='ip')
+                self.assertIsNone(res1)
+                with connection.cursor() as cur:
+                    cur.execute(f'SELECT expires FROM {q_table}')
+                    row1 = cur.fetchone()
+                self.assertIsNotNone(row1)
+                expires_1 = row1[0]
+
+                res2 = check_rate_limit(req, 'p5_db_rl', max_requests=3, window_seconds=60, scope='ip')
+                res3 = check_rate_limit(req, 'p5_db_rl', max_requests=3, window_seconds=60, scope='ip')
+                self.assertIsNone(res2)
+                self.assertIsNone(res3)
+
+                res4 = check_rate_limit(req, 'p5_db_rl', max_requests=3, window_seconds=60, scope='ip')
+                self.assertIsNotNone(res4)
+                self.assertEqual(res4.status_code, 429)
+
+                with connection.cursor() as cur:
+                    cur.execute(f'SELECT expires FROM {q_table}')
+                    row4 = cur.fetchone()
+                self.assertIsNotNone(row4)
+                self.assertEqual(row4[0], expires_1)
+
+                # Simula corrida IntegrityError na inserção inicial do bucket em DatabaseCache
+                backend = caches['default']
+                race_key = 'p5_race_rl_key'
+                first_count = _increment_database_cache_counter(backend, race_key, 60)
+                self.assertEqual(first_count, 1)
+
+                full_race_key = backend.make_and_validate_key(race_key)
+                with connection.cursor() as cur:
+                    cur.execute(
+                        f"SELECT expires FROM {q_table} WHERE cache_key = %s",
+                        [full_race_key],
+                    )
+                    race_expires_before = cur.fetchone()[0]
+
+                orig_cursor_fn = connection.cursor
+
+                class _RaceCursorProxy:
+                    def __init__(self, inner):
+                        self._inner = inner
+                        self._first_fetchone_done = False
+
+                    def __enter__(self):
+                        self._inner.__enter__()
+                        return self
+
+                    def __exit__(self, exc_type, exc_val, exc_tb):
+                        return self._inner.__exit__(exc_type, exc_val, exc_tb)
+
+                    def execute(self, sql, params=None):
+                        return self._inner.execute(sql, params)
+
+                    def fetchone(self):
+                        if not self._first_fetchone_done:
+                            self._first_fetchone_done = True
+                            return None
+                        return self._inner.fetchone()
+
+                    def __getattr__(self, name):
+                        return getattr(self._inner, name)
+
+                with patch.object(connection, 'cursor', side_effect=lambda: _RaceCursorProxy(orig_cursor_fn())):
+                    race_count = _increment_database_cache_counter(backend, race_key, 60)
+
+                self.assertEqual(race_count, 2)
+                with connection.cursor() as cur:
+                    cur.execute(
+                        f"SELECT expires FROM {q_table} WHERE cache_key = %s",
+                        [full_race_key],
+                    )
+                    race_expires_after = cur.fetchone()[0]
+                self.assertEqual(race_expires_after, race_expires_before)
+            finally:
+                caches.close_all()
+                with connection.cursor() as cur:
+                    cur.execute(f'DROP TABLE IF EXISTS {connection.ops.quote_name(table_name)}')
+
 
 
 

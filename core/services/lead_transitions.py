@@ -59,7 +59,7 @@ def transition_lead_stage(
     """Realiza transição atômica e validada de etapa de um PropertyLead."""
     with transaction.atomic():
         locked_lead = (
-            PropertyLead.objects.select_for_update()
+            PropertyLead.objects.select_for_update(of=('self',))
             .select_related('stage', 'pipeline')
             .get(pk=lead.pk)
         )

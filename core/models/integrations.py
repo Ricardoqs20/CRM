@@ -160,6 +160,7 @@ class WebhookDelivery(models.Model):
         max_length=20,
         choices=STATUS_CHOICES,
         default='processing',
+        db_default='processed',
         db_index=True,
         verbose_name='Estado da Entrega',
     )

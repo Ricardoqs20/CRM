@@ -1,4 +1,14 @@
-from .security import check_rate_limit, get_rate_limit_response_if_blocked
+from django.contrib import messages
+from django.contrib.auth import logout
+from django.http import JsonResponse
+from django.shortcuts import redirect
+
+from .security import (
+    check_rate_limit,
+    get_rate_limit_response_if_blocked,
+    is_user_approved,
+    log_security_event,
+)
 
 
 class AuthenticatedNoStoreMiddleware:
@@ -101,3 +111,89 @@ class AuthRateLimitMiddleware:
                     return limited
 
         return response
+
+
+class ApprovedUserMiddleware:
+    """
+    Revoga automaticamente sessões autenticadas cujo usuário não esteja aprovado
+    (is_user_approved fail-closed), impedindo acesso de contas pendentes ou sem perfil.
+    """
+
+    EXEMPT_EXACT_PATHS = {
+        '/favicon.ico',
+        '/robots.txt',
+        '/sw.js',
+        '/manifest.json',
+    }
+
+    EXEMPT_PREFIXES = (
+        '/login/',
+        '/logout/',
+        '/health/',
+        '/privacidade/',
+        '/login/google/',
+        '/auth/google/',
+        '/admin/login/',
+        '/admin/logout/',
+        '/static/',
+        '/webhook/',
+        '/portais/',
+    )
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    @classmethod
+    def _is_exempt_path(cls, path: str) -> bool:
+        if path in cls.EXEMPT_EXACT_PATHS:
+            return True
+        for prefix in cls.EXEMPT_PREFIXES:
+            if path.startswith(prefix) or path == prefix.rstrip('/'):
+                return True
+        return False
+
+    def __call__(self, request):
+        path = getattr(request, 'path', '') or ''
+        user = getattr(request, 'user', None)
+
+        if (
+            user is not None
+            and getattr(user, 'is_authenticated', False)
+            and not self._is_exempt_path(path)
+            and not is_user_approved(user)
+        ):
+            log_security_event(
+                action='unauthorized_access',
+                target=f'session_revoked:{getattr(user, "username", user.pk)}',
+                details='Sessão encerrada automaticamente: conta pendente de aprovação ou sem UserProfile.',
+                request=request,
+            )
+            logout(request)
+
+            headers = getattr(request, 'headers', {}) or {}
+            hx_request = headers.get('HX-Request') if hasattr(headers, 'get') else None
+            accept_header = (headers.get('Accept') or '') if hasattr(headers, 'get') else ''
+            if (
+                path.startswith('/api/')
+                or hx_request == 'true'
+                or 'application/json' in accept_header
+            ):
+                response = JsonResponse(
+                    {'detail': 'Sua conta aguarda aprovação de um administrador.'},
+                    status=403,
+                )
+                response['Cache-Control'] = 'no-store'
+                return response
+
+            try:
+                messages.error(
+                    request,
+                    'Sua conta aguarda aprovação de um administrador para acessar o CRM.',
+                )
+            except Exception:
+                pass
+            response = redirect('crm_login')
+            response['Cache-Control'] = 'no-store'
+            return response
+
+        return self.get_response(request)

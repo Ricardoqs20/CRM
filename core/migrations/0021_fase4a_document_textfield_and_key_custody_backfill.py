@@ -1,6 +1,7 @@
 import core.crypto
 from django.db import migrations
 from django.db.models import F
+from django.utils import timezone
 
 from core.crypto import compute_blind_index, decrypt_value, is_encrypted, reencrypt_value
 
@@ -101,14 +102,29 @@ def _backfill_remaining_documents(schema_editor) -> None:
 def _backfill_legacy_key_custody(apps) -> None:
     """
     Popula PropertyKeyCustody e PropertyKeyMovement de forma idempotente para
-    visitas legadas com key_status='with_agent', usando a visita mais recente por imóvel.
+    visitas legadas com key_status='with_agent', consolidando múltiplas visitas
+    conflitantes no mesmo imóvel e preservando custódias pré-existentes.
     """
     PropertyVisit = apps.get_model('core', 'PropertyVisit')
     PropertyKeyCustody = apps.get_model('core', 'PropertyKeyCustody')
     PropertyKeyMovement = apps.get_model('core', 'PropertyKeyMovement')
 
-    seen_property_ids: set[int] = set()
-    visits = (
+    existing_custody_by_prop = {
+        c.property_id: c for c in PropertyKeyCustody.objects.all()
+    }
+    now = timezone.now()
+    handled_properties: set[int] = set()
+
+    def _reconcile_stale_visit(visit, note_text: str, returned_at) -> None:
+        visit.key_status = 'returned'
+        visit.key_returned_at = visit.key_returned_at or returned_at
+        existing_notes = visit.key_notes or ''
+        if note_text not in existing_notes:
+            combined = f"{existing_notes}\n{note_text}" if existing_notes else note_text
+            visit.key_notes = combined[:255]
+        visit.save(update_fields=['key_status', 'key_returned_at', 'key_notes'])
+
+    active_visits = (
         PropertyVisit.objects
         .filter(key_status='with_agent')
         .order_by(
@@ -120,28 +136,41 @@ def _backfill_legacy_key_custody(apps) -> None:
         .iterator(chunk_size=200)
     )
 
-    for visit in visits:
-        if visit.visit_property_id in seen_property_ids:
+    for visit in active_visits:
+        if visit.visit_property_id in handled_properties:
+            _reconcile_stale_visit(
+                visit,
+                '[Reconciliação automática 0021] Custódia ativa consolidada na visita mais recente.',
+                now,
+            )
             continue
-        seen_property_ids.add(visit.visit_property_id)
 
-        effective_withdrawn_at = visit.key_withdrawn_at or visit.scheduled_date or visit.created_at
-        custody, created = PropertyKeyCustody.objects.get_or_create(
+        handled_properties.add(visit.visit_property_id)
+        existing = existing_custody_by_prop.get(visit.visit_property_id)
+
+        if existing is not None:
+            if existing.status != 'with_agent' or (
+                existing.current_visit_id is not None
+                and existing.current_visit_id != visit.id
+            ):
+                _reconcile_stale_visit(
+                    visit,
+                    '[Reconciliação automática 0021] Custódia já registrada em estado posterior no imóvel.',
+                    existing.updated_at or now,
+                )
+            elif existing.status == 'with_agent' and existing.current_visit_id is None:
+                existing.current_visit_id = visit.id
+                existing.save(update_fields=['current_visit'])
+            continue
+
+        custody = PropertyKeyCustody.objects.create(
             property_id=visit.visit_property_id,
+            status='with_agent',
+            current_holder_id=visit.agent_id,
+            current_visit_id=visit.id,
+            withdrawn_at=visit.key_withdrawn_at or visit.scheduled_date or visit.created_at or now,
         )
-
-        if created or custody.status != 'with_agent' or custody.current_visit_id is None:
-            custody.status = 'with_agent'
-            custody.current_holder_id = visit.agent_id
-            custody.current_visit_id = visit.id
-            custody.withdrawn_at = effective_withdrawn_at
-            custody.save(update_fields=[
-                'status',
-                'current_holder',
-                'current_visit',
-                'withdrawn_at',
-                'updated_at',
-            ])
+        existing_custody_by_prop[visit.visit_property_id] = custody
 
         if not PropertyKeyMovement.objects.filter(
             custody=custody,
@@ -155,7 +184,7 @@ def _backfill_legacy_key_custody(apps) -> None:
                 action='withdraw',
                 actor_id=visit.agent_id,
                 holder_id=visit.agent_id,
-                notes='Backfill automático de chave em circulação (migração 0021)',
+                notes=(visit.key_notes or 'Backfill automático de chave em circulação (migração 0021)')[:255],
             )
 
 

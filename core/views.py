@@ -21,7 +21,6 @@ from django.core.paginator import Paginator
 from django.db import IntegrityError, connection, transaction
 from django.db.models import Avg, Case, Count, Prefetch, Q, Sum, When
 from django.db.models.deletion import ProtectedError
-from django.db.models.functions import Coalesce
 from django.http import (
     FileResponse,
     Http404,
@@ -79,6 +78,7 @@ from .security import (
     get_accessible_persons_qs,
     get_permitted_owners_qs,
     get_safe_redirect_url,
+    IsApprovedUser,
     is_user_approved,
     is_user_manager,
     log_security_event,
@@ -114,7 +114,7 @@ from .utils import format_brl, normalize_phone, parse_brl_decimal, parse_split_d
 class PersonViewSet(viewsets.ModelViewSet):
     queryset = Person.objects.all()
     serializer_class = PersonSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsApprovedUser]
 
     def get_queryset(self):
         return get_accessible_persons_qs(self.request.user).select_related('assigned_agent', 'preferences')
@@ -186,7 +186,7 @@ class PersonViewSet(viewsets.ModelViewSet):
 class StageViewSet(viewsets.ModelViewSet):
     queryset = Stage.objects.all()
     serializer_class = StageSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsApprovedUser]
 
     def check_permissions(self, request):
         super().check_permissions(request)
@@ -206,7 +206,7 @@ class StageViewSet(viewsets.ModelViewSet):
 class PropertyLeadViewSet(viewsets.ModelViewSet):
     queryset = PropertyLead.objects.all()
     serializer_class = PropertyLeadSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsApprovedUser]
 
     def get_queryset(self):
         if is_user_manager(self.request.user):
@@ -229,18 +229,22 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         with transaction.atomic():
-            instance = serializer.instance
-            old_stage_id = instance.stage_id
+            locked_lead = (
+                PropertyLead.objects.select_for_update(of=('self',))
+                .select_related('stage', 'pipeline')
+                .get(pk=serializer.instance.pk)
+            )
+            old_stage_id = locked_lead.stage_id
+            validated = dict(serializer.validated_data)
 
-            extra = {}
             if not is_user_manager(self.request.user):
-                client = serializer.validated_data.get('client')
+                client = validated.get('client')
                 if client is not None and not can_access_person(self.request.user, client):
                     raise PermissionDenied('Você não tem permissão para vincular este contato.')
-                extra['agent'] = self.request.user
+                validated['agent'] = self.request.user
 
-            requested_stage = serializer.validated_data.pop('stage', None)
-            requested_status = serializer.validated_data.pop('status', None)
+            requested_stage = validated.pop('stage', None)
+            requested_status = validated.pop('status', None)
 
             if (
                 requested_stage is not None
@@ -249,9 +253,9 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
             ):
                 raise DRFValidationError({'status': 'O status informado diverge do tipo da etapa de destino.'})
 
-            if requested_stage is None and requested_status is not None and requested_status != instance.status:
-                target_pipeline = serializer.validated_data.get('pipeline')
-                pipeline_id = target_pipeline.id if target_pipeline is not None else instance.pipeline_id
+            if requested_stage is None and requested_status is not None and requested_status != locked_lead.status:
+                target_pipeline = validated.get('pipeline')
+                pipeline_id = target_pipeline.id if target_pipeline is not None else locked_lead.pipeline_id
                 target_stage = (
                     Stage.objects.filter(pipeline_id=pipeline_id, stage_type=requested_status)
                     .order_by('order')
@@ -264,25 +268,62 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
 
             has_transition_fields = (
                 requested_status is not None
-                or 'closed_value' in serializer.validated_data
-                or 'commission_rate' in serializer.validated_data
-                or 'lost_reason' in serializer.validated_data
+                or 'closed_value' in validated
+                or 'commission_rate' in validated
+                or 'lost_reason' in validated
             )
-            lost_reason = serializer.validated_data.get('lost_reason', '') or ''
-            closed_value = serializer.validated_data.get('closed_value')
-            commission_rate = serializer.validated_data.get('commission_rate')
+            lost_reason = (
+                (validated.get('lost_reason') or '')
+                if 'lost_reason' in validated
+                else (locked_lead.lost_reason or '')
+            )
+            closed_value = validated.get('closed_value', locked_lead.closed_value)
+            commission_rate = validated.get('commission_rate', locked_lead.commission_rate)
 
-            lead = serializer.save(**extra)
+            m2m_field_names = {f.name for f in PropertyLead._meta.many_to_many}
+            m2m_updates = {}
+            concrete_update_fields = []
+            for field_name, field_value in validated.items():
+                if field_name in m2m_field_names:
+                    m2m_updates[field_name] = field_value
+                else:
+                    setattr(locked_lead, field_name, field_value)
+                    concrete_update_fields.append(field_name)
+
+            if concrete_update_fields:
+                if 'updated_at' not in concrete_update_fields:
+                    concrete_update_fields.append('updated_at')
+                locked_lead.save(update_fields=concrete_update_fields)
+
+            for m2m_name, m2m_values in m2m_updates.items():
+                getattr(locked_lead, m2m_name).set(m2m_values)
+
+            serializer.instance = locked_lead
+
+            transition_stage = None
+            record_transition_log = True
             if target_stage is not None and (target_stage.id != old_stage_id or has_transition_fields):
+                transition_stage = target_stage
+                record_transition_log = True
+            elif (
+                target_stage is None
+                and has_transition_fields
+                and locked_lead.stage is not None
+                and locked_lead.stage.stage_type in ('won', 'lost')
+            ):
+                transition_stage = locked_lead.stage
+                record_transition_log = False
+
+            if transition_stage is not None:
                 try:
                     lead, _old_id, _old_name = transition_lead_stage(
-                        lead,
-                        target_stage,
+                        locked_lead,
+                        transition_stage,
                         user=self.request.user,
                         lost_reason=lost_reason,
                         closed_value=closed_value,
                         commission_rate=commission_rate,
-                        record_log=True,
+                        record_log=record_transition_log,
                         allow_reopen=True,
                     )
                     serializer.instance = lead
@@ -352,7 +393,7 @@ class PropertyViewSet(viewsets.ModelViewSet):
         'captured_by', 'captured_by__profile', 'owner'
     ).prefetch_related('images').order_by('-created_at')
     serializer_class = PropertySerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsApprovedUser]
     pagination_class = StandardPropertyPagination
 
     def perform_create(self, serializer):
@@ -1779,7 +1820,7 @@ def visit_update_status_view(request, visit_id):
 
     with transaction.atomic():
         visit = (
-            PropertyVisit.objects.select_for_update()
+            PropertyVisit.objects.select_for_update(of=('self',))
             .select_related('lead', 'visit_property', 'agent')
             .filter(pk=visit_id)
             .first()
@@ -2169,20 +2210,20 @@ def dashboard_view(request):
         Q(closed_at__gte=start_of_month, closed_at__lt=end_of_month)
         | Q(closed_at__isnull=True, created_at__gte=start_of_month, created_at__lt=end_of_month)
     )
-    realized_value_expr = Coalesce('closed_value', 'budget')
+    won_realized_month_q = won_month_q & Q(closed_value__isnull=False)
 
     base_kpis = leads_base_qs.aggregate(
-        vgv_vendas_mes=Sum(realized_value_expr, filter=won_month_q & Q(transaction_type='buy')),
-        vgv_locacao_mes=Sum(realized_value_expr, filter=won_month_q & Q(transaction_type='rent')),
+        vgv_vendas_mes=Sum('closed_value', filter=won_realized_month_q & Q(transaction_type='buy')),
+        vgv_locacao_mes=Sum('closed_value', filter=won_realized_month_q & Q(transaction_type='rent')),
     )
     vgv_vendas_mes = base_kpis['vgv_vendas_mes'] or Decimal('0.00')
     vgv_locacao_mes = base_kpis['vgv_locacao_mes'] or Decimal('0.00')
 
     filtered_kpis = leads_filtered_qs.aggregate(
         vgv_pipeline=Sum('budget', filter=Q(status='open')),
-        vgv_realizado_mes=Sum('closed_value', filter=won_month_q & Q(closed_value__isnull=False)),
+        vgv_realizado_mes=Sum('closed_value', filter=won_realized_month_q),
         vgv_estimado_ganhos_mes=Sum('budget', filter=won_month_q & Q(closed_value__isnull=True)),
-        ticket_medio=Avg(realized_value_expr, filter=Q(status='won')),
+        ticket_medio=Avg('closed_value', filter=Q(status='won', closed_value__isnull=False)),
         total_leads_count=Count('id'),
         total_won=Count('id', filter=Q(status='won')),
         total_lost=Count('id', filter=Q(status='lost')),
@@ -2190,7 +2231,7 @@ def dashboard_view(request):
     vgv_pipeline = filtered_kpis['vgv_pipeline'] or Decimal('0.00')
     vgv_realizado_mes = filtered_kpis['vgv_realizado_mes'] or Decimal('0.00')
     vgv_estimado_ganhos_mes = filtered_kpis['vgv_estimado_ganhos_mes'] or Decimal('0.00')
-    vgv_fechado_mes = vgv_realizado_mes + vgv_estimado_ganhos_mes
+    vgv_fechado_mes = vgv_realizado_mes
     ticket_medio = filtered_kpis['ticket_medio'] or Decimal('0.00')
     total_leads_count = filtered_kpis['total_leads_count'] or 0
     total_won = filtered_kpis['total_won'] or 0
@@ -2276,8 +2317,9 @@ def dashboard_view(request):
         status='won',
         closed_at__gte=month_buckets[0][1],
         closed_at__lt=month_buckets[-1][2],
+        closed_value__isnull=False,
     ).aggregate(**{
-        key: Sum(realized_value_expr, filter=Q(closed_at__gte=m_start, closed_at__lt=m_end))
+        key: Sum('closed_value', filter=Q(closed_at__gte=m_start, closed_at__lt=m_end, closed_value__isnull=False))
         for key, m_start, m_end in month_buckets
     })
     vgv_monthly_data = [float(monthly_aggs[key] or Decimal('0.00')) for key, _, _ in month_buckets]
@@ -2299,7 +2341,7 @@ def dashboard_view(request):
             row['agent_id']: row
             for row in PropertyLead.objects.filter(agent__isnull=False).values('agent_id').annotate(
                 active=Count('id', filter=Q(status='open')),
-                vgv_won=Sum(realized_value_expr, filter=won_month_q),
+                vgv_won=Sum('closed_value', filter=won_realized_month_q),
                 won_count=Count('id', filter=Q(status='won')),
                 lost_count=Count('id', filter=Q(status='lost')),
             )
@@ -2574,7 +2616,7 @@ def lead_webhook_ingest_view(request):
 
     with transaction.atomic():
         existing = (
-            WebhookDelivery.objects.select_for_update()
+            WebhookDelivery.objects.select_for_update(of=('self',))
             .select_related('lead', 'lead__agent', 'lead__stage')
             .filter(source=source, external_event_id=external_event_id)
             .first()
@@ -2599,7 +2641,7 @@ def lead_webhook_ingest_view(request):
                     )
             except IntegrityError:
                 existing_race = (
-                    WebhookDelivery.objects.select_for_update()
+                    WebhookDelivery.objects.select_for_update(of=('self',))
                     .select_related('lead', 'lead__agent', 'lead__stage')
                     .filter(source=source, external_event_id=external_event_id)
                     .first()
@@ -2791,7 +2833,7 @@ def portal_xml_feed_view(request):
         'rural': 'Residential / Farm Ranch',
     }
     portal_media_base = getattr(settings, 'PORTAL_MEDIA_BASE_URL', '').rstrip('/')
-    contact_email = getattr(settings, 'PORTAL_CONTACT_EMAIL', '') or 'contato@imobicrm.com.br'
+    contact_email = (getattr(settings, 'PORTAL_CONTACT_EMAIL', '') or '').strip() or 'contato@imobicrm.com.br'
 
     xml_lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
