@@ -1733,14 +1733,72 @@ class MultiAgentKanbanSplitDateAndReportsTests(TestCase):
 
     def test_compact_kanban_and_base_global_features(self):
         self.client.force_login(self.agent_a)
+        stage_lost = Stage.objects.create(
+            pipeline=self.pipeline,
+            name='Perdido',
+            order=3,
+            stage_type='lost',
+        )
+
         res = self.client.get(reverse('kanban'))
         self.assertEqual(res.status_code, 200)
-        self.assertContains(res, 'openLeadDrawer(')
-        self.assertContains(res, 'handleDragStart(')
-        self.assertContains(res, 'handleDrop(')
-        self.assertContains(res, 'lostModalOpen')
-        self.assertContains(res, 'sortAllSelects(')
+        html = res.content.decode('utf-8')
+
+        # Card acessível e arrastável no Kanban
+        self.assertIn(f'id="lead-card-{self.lead_a.id}"', html)
+        self.assertIn('draggable="true"', html)
+        self.assertIn('tabindex="0"', html)
+        self.assertIn('role="button"', html)
+        self.assertIn('@keydown.enter.prevent', html)
+        self.assertIn('@keydown.space.prevent', html)
+
+        # Modais com contratos de acessibilidade e rolagem em viewport reduzida
+        self.assertIn('lostModalOpen', html)
+        self.assertIn('quickLeadModal', html)
+        self.assertIn('role="dialog"', html)
+        self.assertIn('aria-modal="true"', html)
+        self.assertIn('max-h-[92vh]', html)
+
+        # Ordenação global opt-in de selects e navegação para Relatórios
+        self.assertIn('select[data-sort="alpha"]', html)
         self.assertContains(res, reverse('reports_index'))
+
+        # Movimentação real via POST em estágio normal
+        res_move_ok = self.client.post(
+            reverse('lead_move_stage', kwargs={'pk': self.lead_a.id}),
+            data=json.dumps({'stage_id': self.stage_visit.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_move_ok.status_code, 200)
+        self.assertTrue(res_move_ok.json().get('success'))
+        self.lead_a.refresh_from_db()
+        self.assertEqual(self.lead_a.stage_id, self.stage_visit.id)
+
+        # Movimentação para estágio 'lost' exige lost_reason
+        res_lost_missing = self.client.post(
+            reverse('lead_move_stage', kwargs={'pk': self.lead_a.id}),
+            data=json.dumps({'stage_id': stage_lost.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_lost_missing.status_code, 400)
+        self.assertFalse(res_lost_missing.json().get('success'))
+        self.lead_a.refresh_from_db()
+        self.assertEqual(self.lead_a.stage_id, self.stage_visit.id)
+
+        res_lost_ok = self.client.post(
+            reverse('lead_move_stage', kwargs={'pk': self.lead_a.id}),
+            data=json.dumps({
+                'stage_id': stage_lost.id,
+                'lost_reason': 'Orçamento insuficiente',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_lost_ok.status_code, 200)
+        self.assertTrue(res_lost_ok.json().get('success'))
+        self.lead_a.refresh_from_db()
+        self.assertEqual(self.lead_a.stage_id, stage_lost.id)
+        self.assertEqual(self.lead_a.status, 'lost')
+        self.assertEqual(self.lead_a.lost_reason, 'Orçamento insuficiente')
 
         res_drawer = self.client.get(reverse('lead_detail_drawer', kwargs={'pk': self.lead_a.id}))
         self.assertEqual(res_drawer.status_code, 200)
@@ -2306,6 +2364,536 @@ class Phase1CAuditTestCase(TestCase):
         res_sel_props = self.client.get(reverse('selector_properties_search'), {'q': 'SEL035'})
         self.assertEqual(res_sel_props.status_code, 200)
         self.assertEqual(res_sel_props.json()['results'][0]['code'], 'SEL035')
+
+
+class Phase3BUXAndRegressionTests(TestCase):
+    """Testes comportamentais e de regressão da Fase 3B (B1, B2, B4, B5, B6, M17)."""
+
+    def setUp(self):
+        self.client = Client()
+        self.manager = User.objects.create_user(
+            username='p3b_manager',
+            password='123',
+            first_name='Gestor',
+            last_name='Fase3B',
+        )
+        UserProfile.objects.create(user=self.manager, role='manager', is_approved=True)
+
+        self.agent_a = User.objects.create_user(
+            username='p3b_agent_a',
+            password='123',
+            first_name='Corretor',
+            last_name='Alfa',
+        )
+        UserProfile.objects.create(user=self.agent_a, role='agent', is_approved=True)
+
+        self.agent_b = User.objects.create_user(
+            username='p3b_agent_b',
+            password='123',
+            first_name='Corretor',
+            last_name='Beta',
+        )
+        UserProfile.objects.create(user=self.agent_b, role='agent', is_approved=True)
+
+        self.pipeline = Pipeline.objects.create(name='Funil Fase 3B', is_default=True)
+        self.stage_open = Stage.objects.create(
+            pipeline=self.pipeline,
+            name='Novo Lead',
+            order=1,
+            stage_type='open',
+        )
+        self.stage_lost = Stage.objects.create(
+            pipeline=self.pipeline,
+            name='Perdido',
+            order=2,
+            stage_type='lost',
+        )
+
+        self.person_a = Person.objects.create(
+            name='Cliente Alfa 3B',
+            phone='(98) 98111-1111',
+            document='111.222.333-44',
+            cpf='111.222.333-44',
+            assigned_agent=self.agent_a,
+        )
+        self.prop_a = Property.objects.create(
+            code='B1PROP01',
+            title='Apartamento B1 Vista Mar',
+            property_type='apartment',
+            transaction_type='sale',
+            sale_price=Decimal('550000.00'),
+            neighborhood='Renascença',
+            city='São Luís',
+            state='MA',
+            bedrooms=3,
+            bathrooms=2,
+            parking_spaces=2,
+            usable_area=Decimal('95.00'),
+            owner=self.person_a,
+            captured_by=self.agent_a,
+            status='available',
+        )
+        self.lead_a = PropertyLead.objects.create(
+            title='Lead 3B Vista Mar',
+            client=self.person_a,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+            budget=Decimal('550000.00'),
+            origin='whatsapp',
+        )
+
+    def test_b1_properties_view_mode_htmx_trigger_and_table_grid_response(self):
+        import re
+
+        self.client.force_login(self.agent_a)
+        res = self.client.get(reverse('property_list'))
+        self.assertEqual(res.status_code, 200)
+        html = res.content.decode('utf-8')
+
+        form_match = re.search(r'<form\b[^>]*id="filter-form"[^>]*>', html, re.DOTALL)
+        self.assertIsNotNone(form_match, '#filter-form não encontrado em /properties/')
+        form_tag = form_match.group(0)
+        trigger_match = re.search(r'hx-trigger="([^"]+)"', form_tag)
+        self.assertIsNotNone(trigger_match, 'hx-trigger ausente em #filter-form')
+        self.assertIn('viewModeChanged', trigger_match.group(1))
+
+        self.assertIn("htmx.trigger('#filter-form', 'viewModeChanged')", html)
+        self.assertIn(":aria-pressed=\"(viewMode === 'grid').toString()\"", html)
+        self.assertIn(":aria-pressed=\"(viewMode === 'table').toString()\"", html)
+        self.assertIn('aria-label="Visualizar em cards"', html)
+        self.assertIn('aria-label="Visualizar em tabela"', html)
+
+        res_table = self.client.get(
+            reverse('property_list'),
+            {'view_mode': 'table'},
+            HTTP_HX_REQUEST='true',
+        )
+        self.assertEqual(res_table.status_code, 200)
+        table_html = res_table.content.decode('utf-8')
+        self.assertIn('<table', table_html)
+        self.assertIn('B1PROP01', table_html)
+        self.assertIn('Apartamento B1 Vista Mar', table_html)
+
+        res_grid = self.client.get(
+            reverse('property_list'),
+            {'view_mode': 'grid'},
+            HTTP_HX_REQUEST='true',
+        )
+        self.assertEqual(res_grid.status_code, 200)
+        grid_html = res_grid.content.decode('utf-8')
+        self.assertNotIn('<table', grid_html)
+        self.assertIn('B1PROP01', grid_html)
+        self.assertIn('Apartamento B1 Vista Mar', grid_html)
+
+    def test_b2_task_toggle_updates_counters_and_sections_oob(self):
+        import re
+
+        self.client.force_login(self.agent_a)
+        now_local = timezone.localtime()
+        end_of_today = now_local.replace(hour=23, minute=59, second=59, microsecond=999999)
+        today_due = min(now_local + timedelta(hours=1), end_of_today - timedelta(seconds=10))
+        if today_due <= now_local:
+            today_due = end_of_today
+
+        task_today = Activity.objects.create(
+            title='Ligar Cliente Hoje B2',
+            task_type='call',
+            priority='high',
+            due_date=today_due,
+            assigned_to=self.agent_a,
+            lead=self.lead_a,
+        )
+        Activity.objects.create(
+            title='Ligar Cliente Atrasada B2',
+            task_type='call',
+            priority='medium',
+            due_date=now_local - timedelta(hours=2),
+            assigned_to=self.agent_a,
+            lead=self.lead_a,
+        )
+        Activity.objects.create(
+            title='Ligar Cliente Próxima B2',
+            task_type='call',
+            priority='low',
+            due_date=now_local + timedelta(days=2),
+            assigned_to=self.agent_a,
+            lead=self.lead_a,
+        )
+        Activity.objects.create(
+            title='Conferir Documento Outra Categoria B2',
+            task_type='document',
+            priority='medium',
+            due_date=today_due,
+            assigned_to=self.agent_a,
+            lead=self.lead_a,
+        )
+
+        def extract_kpi(html_text, kpi_id):
+            match = re.search(rf'id="{kpi_id}"[^>]*>\s*(\d+)\s*<', html_text)
+            self.assertIsNotNone(match, f'KPI {kpi_id} não encontrado no HTML')
+            return int(match.group(1))
+
+        res_list = self.client.get(reverse('task_list'))
+        self.assertEqual(res_list.status_code, 200)
+        self.assertEqual(extract_kpi(res_list.content.decode('utf-8'), 'kpi-today-tasks'), 2)
+
+        res_done = self.client.post(
+            reverse('task_toggle_complete', kwargs={'task_id': task_today.id}),
+            {'completed': 'true', 'category': 'call'},
+            HTTP_HX_REQUEST='true',
+        )
+        self.assertEqual(res_done.status_code, 200)
+        task_today.refresh_from_db()
+        self.assertTrue(task_today.is_completed)
+        self.assertIsNotNone(task_today.completed_at)
+
+        done_html = res_done.content.decode('utf-8')
+        self.assertIn('id="tasks-sections"', done_html)
+        self.assertRegex(done_html, r'id="tasks-kpis"[^>]*hx-swap-oob="outerHTML"')
+        self.assertEqual(extract_kpi(done_html, 'kpi-today-tasks'), 0)
+        self.assertEqual(extract_kpi(done_html, 'kpi-overdue-tasks'), 1)
+        self.assertEqual(extract_kpi(done_html, 'kpi-upcoming-tasks'), 1)
+        self.assertEqual(extract_kpi(done_html, 'kpi-completed-today'), 1)
+
+        res_reopen = self.client.post(
+            reverse('task_toggle_complete', kwargs={'task_id': task_today.id}),
+            {'completed': 'false', 'category': 'call'},
+            HTTP_HX_REQUEST='true',
+        )
+        self.assertEqual(res_reopen.status_code, 200)
+        task_today.refresh_from_db()
+        self.assertFalse(task_today.is_completed)
+        self.assertIsNone(task_today.completed_at)
+
+        reopen_html = res_reopen.content.decode('utf-8')
+        self.assertRegex(reopen_html, r'id="tasks-kpis"[^>]*hx-swap-oob="outerHTML"')
+        self.assertEqual(extract_kpi(reopen_html, 'kpi-today-tasks'), 1)
+        self.assertEqual(extract_kpi(reopen_html, 'kpi-completed-today'), 0)
+
+    def test_b4_keyboard_and_modal_accessibility_contracts(self):
+        import re
+
+        def assert_all_labels_have_targets(html_text, label_context):
+            for_targets = re.findall(r'<label\b[^>]*\bfor="([^"]+)"', html_text)
+            ids_present = set(re.findall(r'\bid="([^"]+)"', html_text))
+            self.assertTrue(for_targets, f'Nenhum <label for="..."> encontrado em {label_context}')
+            missing = [target for target in for_targets if target not in ids_present]
+            self.assertEqual(missing, [], f'Labels sem id correspondente em {label_context}: {missing}')
+
+        self.client.force_login(self.agent_a)
+        res_kanban = self.client.get(reverse('kanban'))
+        self.assertEqual(res_kanban.status_code, 200)
+        kanban_html = res_kanban.content.decode('utf-8')
+
+        card_match = re.search(rf'<div id="lead-card-{self.lead_a.id}"[^>]*>', kanban_html, re.DOTALL)
+        self.assertIsNotNone(card_match, 'Card do lead não encontrado no Kanban')
+        card_tag = card_match.group(0)
+        for attr in ('tabindex="0"', 'role="button"', 'draggable="true"', '@keydown.enter.prevent', '@keydown.space.prevent', 'focus:ring-2'):
+            self.assertIn(attr, card_tag)
+
+        for modal_var in ('lostModalOpen', 'quickLeadModal'):
+            modal_match = re.search(
+                rf'<div x-show="{modal_var}"[^>]*>.*?<div [^>]*class="[^"]*max-h-\[92vh\][^"]*overflow-y-auto[^"]*"',
+                kanban_html,
+                re.DOTALL,
+            )
+            self.assertIsNotNone(modal_match, f'Contrato de acessibilidade/scroll ausente no modal {modal_var}')
+            modal_snippet = modal_match.group(0)
+            self.assertIn('role="dialog"', modal_snippet)
+            self.assertIn('aria-modal="true"', modal_snippet)
+
+        assert_all_labels_have_targets(kanban_html, 'kanban')
+
+        res_create = self.client.get(reverse('contact_create'))
+        self.assertEqual(res_create.status_code, 200)
+        assert_all_labels_have_targets(res_create.content.decode('utf-8'), 'contact_create (agent)')
+
+        res_edit = self.client.get(reverse('contact_edit', kwargs={'pk': self.person_a.id}))
+        self.assertEqual(res_edit.status_code, 200)
+        assert_all_labels_have_targets(res_edit.content.decode('utf-8'), 'contact_edit (agent)')
+
+        self.client.force_login(self.manager)
+        res_mgr_create = self.client.get(reverse('contact_create'))
+        self.assertEqual(res_mgr_create.status_code, 200)
+        assert_all_labels_have_targets(res_mgr_create.content.decode('utf-8'), 'contact_create (manager)')
+
+    def test_b5_contact_assigned_agent_ui_and_unassigned_creation(self):
+        # 1. Corretor comum não vê o seletor e não pode atribuir outro corretor via POST
+        self.client.force_login(self.agent_a)
+        res_agent_get_create = self.client.get(reverse('contact_create'))
+        self.assertEqual(res_agent_get_create.status_code, 200)
+        self.assertNotContains(res_agent_get_create, 'name="assigned_agent"')
+
+        res_agent_get_edit = self.client.get(reverse('contact_edit', kwargs={'pk': self.person_a.id}))
+        self.assertEqual(res_agent_get_edit.status_code, 200)
+        self.assertNotContains(res_agent_get_edit, 'name="assigned_agent"')
+
+        res_agent_post = self.client.post(
+            reverse('contact_create'),
+            {
+                'name': 'Contato Corretor Forcado',
+                'phone': '98981230001',
+                'assigned_agent': str(self.agent_b.id),
+            },
+        )
+        self.assertEqual(res_agent_post.status_code, 302)
+        forced_person = Person.objects.get(name='Contato Corretor Forcado')
+        self.assertEqual(forced_person.assigned_agent_id, self.agent_a.id)
+
+        # 2. Gestor vê o seletor e pode criar sem corretor (vazio explícito) ou atribuir a um corretor
+        self.client.force_login(self.manager)
+        res_mgr_get_create = self.client.get(reverse('contact_create'))
+        self.assertEqual(res_mgr_get_create.status_code, 200)
+        self.assertContains(res_mgr_get_create, 'name="assigned_agent"')
+
+        res_mgr_unassigned = self.client.post(
+            reverse('contact_create'),
+            {
+                'name': 'Contato Sem Corretor B5',
+                'phone': '98981230002',
+                'assigned_agent': '',
+            },
+        )
+        self.assertEqual(res_mgr_unassigned.status_code, 302)
+        unassigned_person = Person.objects.get(name='Contato Sem Corretor B5')
+        self.assertIsNone(unassigned_person.assigned_agent)
+
+        res_mgr_assigned = self.client.post(
+            reverse('contact_create'),
+            {
+                'name': 'Contato Atribuido B5',
+                'phone': '98981230003',
+                'assigned_agent': str(self.agent_a.id),
+            },
+        )
+        self.assertEqual(res_mgr_assigned.status_code, 302)
+        assigned_person = Person.objects.get(name='Contato Atribuido B5')
+        self.assertEqual(assigned_person.assigned_agent_id, self.agent_a.id)
+
+        # 3. Gestor consegue limpar assigned_agent para None na edição
+        res_mgr_clear = self.client.post(
+            reverse('contact_edit', kwargs={'pk': assigned_person.id}),
+            {
+                'name': 'Contato Atribuido B5',
+                'phone': '98981230003',
+                'assigned_agent': '',
+            },
+        )
+        self.assertEqual(res_mgr_clear.status_code, 302)
+        assigned_person.refresh_from_db()
+        self.assertIsNone(assigned_person.assigned_agent)
+
+    def test_b6_xlsx_native_dates_formula_safety_and_local_chartjs(self):
+        from datetime import date, datetime, time
+        from io import BytesIO
+        from pathlib import Path
+        import openpyxl
+        from django.conf import settings as django_settings
+        from core.services.report_exporter import build_report_data, export_report_xlsx
+
+        now = timezone.now()
+        Person.objects.create(
+            name='=SUM(A1:A2)',
+            phone='98989990000',
+            assigned_agent=self.agent_a,
+        )
+        PropertyVisit.objects.create(
+            lead=self.lead_a,
+            visit_property=self.prop_a,
+            agent=self.agent_a,
+            scheduled_date=now + timedelta(hours=3),
+            status='confirmed',
+        )
+        Activity.objects.create(
+            title='Tarefa Pendente XLSX',
+            task_type='call',
+            priority='high',
+            due_date=now + timedelta(hours=4),
+            assigned_to=self.agent_a,
+            lead=self.lead_a,
+            related_property=self.prop_a,
+            is_completed=False,
+            completed_at=None,
+        )
+        Activity.objects.create(
+            title='Tarefa Concluida XLSX',
+            task_type='document',
+            priority='medium',
+            due_date=now + timedelta(hours=5),
+            assigned_to=self.agent_a,
+            lead=self.lead_a,
+            related_property=self.prop_a,
+            is_completed=True,
+            completed_at=now,
+        )
+
+        saw_formula_sanitized = False
+        saw_empty_completed_dash = False
+
+        for ds in ('leads', 'properties', 'contacts', 'visits', 'tasks'):
+            report_data = build_report_data(self.manager, {'dataset': ds})
+            xlsx_bytes = export_report_xlsx(report_data, self.manager)
+            wb = openpyxl.load_workbook(BytesIO(xlsx_bytes), data_only=False)
+            ws = wb.active
+
+            columns = report_data['columns']
+            col_types = report_data['col_types']
+            excel_rows = report_data['excel_rows']
+            self.assertGreater(len(excel_rows), 0, f'Dataset {ds} sem linhas para validar XLSX')
+
+            # Verifica tipos nativos brutos em excel_rows antes da serialização
+            for raw_row in excel_rows:
+                for col_idx, ctype in enumerate(col_types):
+                    raw_val = raw_row[col_idx]
+                    if ctype == 'date' and raw_val is not None:
+                        self.assertIs(type(raw_val), date, f'{ds}: coluna date deve ser date puro')
+                    elif ctype == 'datetime' and raw_val is not None:
+                        self.assertIsInstance(raw_val, datetime, f'{ds}: coluna datetime deve ser datetime')
+                        self.assertIsNone(raw_val.tzinfo, f'{ds}: datetime no Excel deve ser naive')
+
+            # Localiza cabeçalho da tabela na planilha
+            header_row_idx = None
+            for r_idx in range(1, ws.max_row + 1):
+                row_vals = [ws.cell(row=r_idx, column=c_idx).value for c_idx in range(1, len(columns) + 1)]
+                if row_vals == columns:
+                    header_row_idx = r_idx
+                    break
+            self.assertIsNotNone(header_row_idx, f'Cabeçalho não encontrado na planilha {ds}')
+
+            for r_offset in range(len(excel_rows)):
+                excel_r = header_row_idx + 1 + r_offset
+                for c_idx, (col_name, ctype) in enumerate(zip(columns, col_types), start=1):
+                    cell = ws.cell(row=excel_r, column=c_idx)
+                    if isinstance(cell.value, str):
+                        self.assertFalse(
+                            cell.value.startswith('='),
+                            f'Formula injection não neutralizada em {ds} ({col_name}): {cell.value}',
+                        )
+                        if cell.value == "'=SUM(A1:A2)":
+                            saw_formula_sanitized = True
+
+                    if ctype == 'date' and cell.value not in (None, '-'):
+                        self.assertIsInstance(cell.value, date)
+                        self.assertNotIsInstance(cell.value, str)
+                        self.assertEqual(cell.data_type, 'd')
+                        self.assertEqual(cell.number_format, 'DD/MM/YYYY')
+                        if isinstance(cell.value, datetime):
+                            self.assertEqual(cell.value.time(), time(0, 0))
+                    elif ctype == 'datetime':
+                        if ds == 'tasks' and col_name == 'Concluída em' and excel_rows[r_offset][c_idx - 1] is None:
+                            self.assertEqual(cell.value, '-')
+                            self.assertEqual(cell.data_type, 's')
+                            saw_empty_completed_dash = True
+                        elif cell.value not in (None, '-'):
+                            self.assertIsInstance(cell.value, datetime)
+                            self.assertNotIsInstance(cell.value, str)
+                            self.assertIsNone(cell.value.tzinfo)
+                            self.assertEqual(cell.data_type, 'd')
+                            self.assertEqual(cell.number_format, 'DD/MM/YYYY HH:MM')
+
+        self.assertTrue(saw_formula_sanitized, 'Payload =SUM(A1:A2) não encontrado neutralizado no XLSX')
+        self.assertTrue(saw_empty_completed_dash, 'Célula vazia de "Concluída em" não validada como "-"')
+
+        # Dashboard carrega Chart.js local e sem CDN externo
+        self.client.force_login(self.manager)
+        res_dash = self.client.get(reverse('dashboard'))
+        self.assertEqual(res_dash.status_code, 200)
+        self.assertContains(res_dash, '/static/js/vendor/chart.umd.min.js')
+        self.assertNotContains(res_dash, 'cdn.jsdelivr.net/npm/chart.js')
+
+        chartjs_path = Path(django_settings.BASE_DIR) / 'static' / 'js' / 'vendor' / 'chart.umd.min.js'
+        self.assertTrue(chartjs_path.is_file(), f'Arquivo local Chart.js ausente: {chartjs_path}')
+
+    @override_settings(DEBUG=True)
+    def test_m17_management_commands_preserve_real_records(self):
+        from io import StringIO
+        from django.core.management import call_command
+
+        custom_pipeline = Pipeline.objects.create(
+            name='Funil Customizado Real M17',
+            is_default=False,
+            is_active=True,
+        )
+        custom_stage = Stage.objects.create(
+            pipeline=custom_pipeline,
+            name='Etapa Customizada Real M17',
+            order=1,
+            stage_type='open',
+        )
+        real_person = Person.objects.create(
+            name='Cliente Real M17',
+            phone='(98) 98888-7777',
+            email='cliente.real.m17@empresa.com.br',
+            assigned_agent=self.agent_a,
+        )
+        real_prop = Property.objects.create(
+            code='REALM17',
+            title='Imóvel Real M17',
+            property_type='house',
+            transaction_type='sale',
+            sale_price=Decimal('920000.00'),
+            neighborhood='Calhau',
+            city='São Luís',
+            state='MA',
+            owner=real_person,
+            captured_by=self.agent_a,
+            status='available',
+        )
+        real_lead = PropertyLead.objects.create(
+            title='Lead Real M17',
+            client=real_person,
+            pipeline=custom_pipeline,
+            stage=custom_stage,
+            agent=self.agent_a,
+            budget=Decimal('920000.00'),
+        )
+        real_visit = PropertyVisit.objects.create(
+            lead=real_lead,
+            visit_property=real_prop,
+            agent=self.agent_a,
+            scheduled_date=timezone.now() + timedelta(days=1),
+            meeting_point='Portaria Real M17',
+        )
+        real_activity = Activity.objects.create(
+            title='Atividade Real M17',
+            task_type='call',
+            priority='high',
+            due_date=timezone.now() + timedelta(hours=2),
+            assigned_to=self.agent_a,
+            lead=real_lead,
+            related_property=real_prop,
+        )
+        real_tpl = WhatsAppTemplate.objects.create(
+            title='Template Real M17',
+            category='welcome',
+            content='Olá, {primeiro_nome}!',
+            created_by=self.agent_a,
+        )
+
+        call_command('setup_funnel', stdout=StringIO())
+        call_command('seed_ricardo', stdout=StringIO())
+        call_command('seed_demo_ricardo', stdout=StringIO())
+
+        custom_pipeline.refresh_from_db()
+        custom_stage.refresh_from_db()
+        real_person.refresh_from_db()
+        real_prop.refresh_from_db()
+        real_lead.refresh_from_db()
+        real_visit.refresh_from_db()
+        real_activity.refresh_from_db()
+        real_tpl.refresh_from_db()
+
+        self.assertEqual(custom_pipeline.name, 'Funil Customizado Real M17')
+        self.assertEqual(custom_stage.name, 'Etapa Customizada Real M17')
+        self.assertEqual(real_person.name, 'Cliente Real M17')
+        self.assertEqual(real_prop.title, 'Imóvel Real M17')
+        self.assertEqual(real_lead.title, 'Lead Real M17')
+        self.assertEqual(real_lead.stage_id, custom_stage.id)
+        self.assertEqual(real_visit.meeting_point, 'Portaria Real M17')
+        self.assertEqual(real_activity.title, 'Atividade Real M17')
+        self.assertEqual(real_tpl.title, 'Template Real M17')
+
 
 
 

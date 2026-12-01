@@ -109,23 +109,25 @@
     </div>
 
     <!-- Modal de Motivo de Perda Obrigatório -->
-    <div x-show="lostModalOpen" x-cloak 
-         class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
-        <div @click.away="lostModalOpen = false" class="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-slate-200">
+    <div x-show="lostModalOpen" x-cloak
+         role="dialog" aria-modal="true" aria-labelledby="lost-modal-title"
+         @keydown.escape.window="lostModalOpen = false"
+         class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 overflow-y-auto">
+        <div @click.away="lostModalOpen = false" class="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-slate-200 max-h-[92vh] overflow-y-auto my-auto">
             <div class="flex items-center gap-2 mb-3">
                 <span class="w-8 h-8 rounded-lg bg-red-100 text-red-600 flex items-center justify-center font-bold text-sm">
                     <i data-lucide="x-circle" class="w-4 h-4"></i>
                 </span>
                 <div>
-                    <h3 class="text-base font-bold text-slate-800">Motivo do Arquivamento / Perda</h3>
+                    <h3 id="lost-modal-title" class="text-base font-bold text-slate-800">Motivo do Arquivamento / Perda</h3>
                     <p class="text-xs text-slate-500">Obrigatório para alimentar as métricas de conversão</p>
                 </div>
             </div>
 
             <form id="lost-reason-form" @submit.prevent="submitLostReason()">
                 <div class="space-y-3 my-4">
-                    <label class="block text-xs font-semibold text-slate-700">Por que o negócio não foi fechado?</label>
-                    <select id="lost-reason-select" required class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none font-medium">
+                    <label for="lost-reason-select" class="block text-xs font-semibold text-slate-700">Por que o negócio não foi fechado?</label>
+                    <select id="lost-reason-select" required class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B] font-medium">
                         <option value="Comprou / Alugou com Concorrente">Comprou / Alugou com Concorrente</option>
                         <option value="Orçamento Insuficiente / Reprovou Financiamento">Orçamento Insuficiente / Reprovou Financiamento</option>
                         <option value="Desistiu da Compra por Motivos Pessoais">Desistiu da Compra por Motivos Pessoais</option>
@@ -134,8 +136,9 @@
                         <option value="Outro Motivo">Outro Motivo</option>
                     </select>
 
+                    <label for="lost-reason-other" class="sr-only">Detalhes adicionais</label>
                     <input type="text" id="lost-reason-other" placeholder="Detalhes adicionais (opcional)..." 
-                           class="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg outline-none">
+                           class="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
 
                     <p x-show="lostReasonError" x-text="lostReasonError" x-cloak
                        class="text-xs font-semibold text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2"></p>
@@ -152,47 +155,49 @@
     </div>
 
     <!-- Modal de Cadastro Rápido de Novo Lead -->
-    <div x-show="quickLeadModal" x-cloak 
-         class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
-        <div @click.away="quickLeadModal = false" class="bg-white rounded-2xl p-6 max-w-lg w-full shadow-2xl border border-slate-200">
+    <div x-show="quickLeadModal" x-cloak
+         role="dialog" aria-modal="true" aria-labelledby="quick-lead-modal-title"
+         @keydown.escape.window="quickLeadModal = false"
+         class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 overflow-y-auto">
+        <div @click.away="quickLeadModal = false" class="bg-white rounded-2xl p-6 max-w-lg w-full shadow-2xl border border-slate-200 max-h-[92vh] overflow-y-auto my-auto">
             <div class="flex items-center justify-between pb-3 border-b border-slate-100 mb-4">
                 <div class="flex items-center gap-2">
                     <span class="w-8 h-8 rounded-lg bg-emerald-100 text-emerald-600 flex items-center justify-center font-bold text-sm">
                         <i data-lucide="user-plus" class="w-4 h-4"></i>
                     </span>
                     <div>
-                        <h3 class="text-base font-bold text-slate-800">Novo Lead / Oportunidade</h3>
+                        <h3 id="quick-lead-modal-title" class="text-base font-bold text-slate-800">Novo Lead / Oportunidade</h3>
                         <p class="text-xs text-slate-500">Cadastrar novo contato na etapa inicial do funil</p>
                     </div>
                 </div>
-                <button @click="quickLeadModal = false" class="text-slate-400 hover:text-slate-600"><i data-lucide="x" class="w-5 h-5"></i></button>
+                <button type="button" aria-label="Fechar" @click="quickLeadModal = false" class="text-slate-400 hover:text-slate-600"><i data-lucide="x" class="w-5 h-5"></i></button>
             </div>
 
             <form action="{% url 'lead_quick_create' %}" method="POST" class="space-y-3">
                 {% csrf_token %}
                 <div>
-                    <label class="block text-xs font-semibold text-slate-700 mb-1">Título do Interesse *</label>
-                    <input type="text" name="title" required placeholder="Ex: Busca Apartamento 3 quartos no Renascença" 
-                           class="w-full px-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-emerald-500">
+                    <label for="quick-lead-title" class="block text-xs font-semibold text-slate-700 mb-1">Título do Interesse *</label>
+                    <input id="quick-lead-title" type="text" name="title" required placeholder="Ex: Busca Apartamento 3 quartos no Renascença" 
+                           class="w-full px-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
                 </div>
 
                 <div class="grid grid-cols-2 gap-3">
                     <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Nome do Cliente *</label>
-                        <input type="text" name="client_name" required placeholder="Nome Completo" 
-                               class="w-full px-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-lg outline-none">
+                        <label for="quick-lead-client-name" class="block text-xs font-semibold text-slate-700 mb-1">Nome do Cliente *</label>
+                        <input id="quick-lead-client-name" type="text" name="client_name" required placeholder="Nome Completo" 
+                               class="w-full px-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
                     </div>
                     <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">WhatsApp / Telefone *</label>
-                        <input type="text" name="client_phone" required placeholder="(98) 99999-9999" 
-                               class="w-full px-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-lg outline-none">
+                        <label for="quick-lead-client-phone" class="block text-xs font-semibold text-slate-700 mb-1">WhatsApp / Telefone *</label>
+                        <input id="quick-lead-client-phone" type="text" name="client_phone" required placeholder="(98) 99999-9999" 
+                               class="w-full px-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
                     </div>
                 </div>
 
                 <div class="grid grid-cols-2 gap-3">
                     <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Finalidade</label>
-                        <select name="transaction_type" class="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg outline-none">
+                        <label for="quick-lead-transaction-type" class="block text-xs font-semibold text-slate-700 mb-1">Finalidade</label>
+                        <select id="quick-lead-transaction-type" name="transaction_type" class="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
                             <option value="buy">Compra</option>
                             <option value="rent">Locação</option>
                             <option value="invest">Investimento</option>
@@ -201,8 +206,8 @@
 
                     </div>
                     <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Tipo de Imóvel</label>
-                        <select name="property_type" class="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg outline-none">
+                        <label for="quick-lead-property-type" class="block text-xs font-semibold text-slate-700 mb-1">Tipo de Imóvel</label>
+                        <select id="quick-lead-property-type" name="property_type" class="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
                             <option value="apartment">Apartamento</option>
                             <option value="house">Casa / Sobrado</option>
                             <option value="penthouse">Cobertura</option>
@@ -216,13 +221,13 @@
 
                 <div class="grid grid-cols-2 gap-3">
                     <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Orçamento Previsto (R$)</label>
-                        <input type="text" inputmode="decimal" data-money-input name="budget" placeholder="Ex: 750.000" 
-                               class="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg outline-none tabular-nums">
+                        <label for="quick-lead-budget" class="block text-xs font-semibold text-slate-700 mb-1">Orçamento Previsto (R$)</label>
+                        <input id="quick-lead-budget" type="text" inputmode="decimal" data-money-input name="budget" placeholder="Ex: 750.000" 
+                               class="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B] tabular-nums">
                     </div>
                     <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Origem do Lead</label>
-                        <select name="origin" class="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg outline-none">
+                        <label for="quick-lead-origin" class="block text-xs font-semibold text-slate-700 mb-1">Origem do Lead</label>
+                        <select id="quick-lead-origin" name="origin" class="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
                             {% for val, label in origin_choices %}
                             <option value="{{ val }}" {% if val == 'whatsapp' %}selected{% endif %}>{{ label }}</option>
                             {% endfor %}

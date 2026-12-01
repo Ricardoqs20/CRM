@@ -1,0 +1,41 @@
+<div id="tasks-kpis"{% if oob %} hx-swap-oob="outerHTML"{% endif %} class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+    <div class="bg-white rounded-xl p-4 border border-slate-200 shadow-xs flex items-center justify-between gap-3">
+        <div>
+            <p class="text-xs font-semibold uppercase text-slate-500 tracking-wider">Para Hoje</p>
+            <h3 id="kpi-today-tasks" class="text-2xl font-bold text-[#01125B] mt-1 tabular-nums">{{ today_tasks_count }}</h3>
+        </div>
+        <div class="w-10 h-10 rounded-xl bg-slate-100 text-[#01125B] flex items-center justify-center shrink-0">
+            <i data-lucide="clock" class="w-5 h-5"></i>
+        </div>
+    </div>
+
+    <div class="bg-white rounded-xl p-4 border {% if overdue_tasks_count > 0 %}border-red-200 bg-red-50/30{% else %}border-slate-200{% endif %} shadow-xs flex items-center justify-between gap-3">
+        <div>
+            <p class="text-xs font-semibold uppercase {% if overdue_tasks_count > 0 %}text-red-700{% else %}text-slate-500{% endif %} tracking-wider">Atrasadas</p>
+            <h3 id="kpi-overdue-tasks" class="text-2xl font-bold {% if overdue_tasks_count > 0 %}text-red-600{% else %}text-slate-700{% endif %} mt-1 tabular-nums">{{ overdue_tasks_count }}</h3>
+        </div>
+        <div class="w-10 h-10 rounded-xl {% if overdue_tasks_count > 0 %}bg-red-100 text-red-600{% else %}bg-slate-100 text-slate-500{% endif %} flex items-center justify-center shrink-0">
+            <i data-lucide="alert-circle" class="w-5 h-5"></i>
+        </div>
+    </div>
+
+    <div class="bg-white rounded-xl p-4 border border-slate-200 shadow-xs flex items-center justify-between gap-3">
+        <div>
+            <p class="text-xs font-semibold uppercase text-slate-500 tracking-wider">Próximos 7 Dias</p>
+            <h3 id="kpi-upcoming-tasks" class="text-2xl font-bold text-[#01125B] mt-1 tabular-nums">{{ upcoming_tasks_count }}</h3>
+        </div>
+        <div class="w-10 h-10 rounded-xl bg-slate-100 text-[#01125B] flex items-center justify-center shrink-0">
+            <i data-lucide="calendar" class="w-5 h-5"></i>
+        </div>
+    </div>
+
+    <div class="bg-white rounded-xl p-4 border border-slate-200 shadow-xs flex items-center justify-between gap-3">
+        <div>
+            <p class="text-xs font-semibold uppercase text-slate-500 tracking-wider">Concluídas Hoje</p>
+            <h3 id="kpi-completed-today" class="text-2xl font-bold text-emerald-700 mt-1 tabular-nums">{{ completed_today_count }}</h3>
+        </div>
+        <div class="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-100 flex items-center justify-center shrink-0">
+            <i data-lucide="check-circle-2" class="w-5 h-5"></i>
+        </div>
+    </div>
+</div>

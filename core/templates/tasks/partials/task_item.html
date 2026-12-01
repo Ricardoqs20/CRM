@@ -4,14 +4,16 @@
 
     <!-- Checkbox de Conclusão via HTMX -->
     <div class="pt-0.5 shrink-0">
-        <input type="checkbox"
+        <input id="task-checkbox-{{ task.id }}"
+               type="checkbox"
                {% if task.is_completed %}checked{% endif %}
                hx-post="{% url 'task_toggle_complete' task.id %}"
                hx-vals='{"completed": "{% if task.is_completed %}false{% else %}true{% endif %}"}'
-               hx-target="#task-item-{{ task.id }}"
+               hx-include="#tasks-filter-form"
+               hx-target="#tasks-sections"
                hx-swap="outerHTML"
                class="w-4 h-4 text-[#01125B] rounded border-slate-300 focus:ring-[#01125B] cursor-pointer"
-               aria-label="Concluir tarefa">
+               aria-label="Concluir tarefa {{ task.title|clean_demo_text }}">
     </div>
 
     <!-- Conteúdo da Tarefa -->

@@ -1797,12 +1797,9 @@ def visit_whatsapp_confirm_view(request, visit_id):
 # FASE 5: TAREFAS & FOLLOW-UPS DO DIA
 # ==========================================
 
-@login_required(login_url='crm_login')
-def task_list_view(request):
-    """Tela 'Minhas Tarefas & Follow-ups do Dia' com separação por Atrasadas, Hoje e Próximos 7 Dias"""
+def _build_tasks_board_context(request, selected_category='', selected_agent=''):
+    """Monta o contexto do quadro de tarefas com isolamento por carteira e contadores."""
     user_is_mgr = is_user_manager(request.user)
-    selected_category = request.GET.get('category', '')
-    selected_agent = request.GET.get('agent', '')
 
     now = timezone.localtime()
     today = now.date()
@@ -1814,8 +1811,8 @@ def task_list_view(request):
 
     if not user_is_mgr:
         base_qs = base_qs.filter(assigned_to=request.user)
-    elif selected_agent:
-        base_qs = base_qs.filter(assigned_to_id=selected_agent)
+    elif selected_agent and str(selected_agent).isdigit():
+        base_qs = base_qs.filter(assigned_to_id=int(selected_agent))
 
     if selected_category:
         base_qs = base_qs.filter(task_type=selected_category)
@@ -1834,14 +1831,7 @@ def task_list_view(request):
         completed_at__lte=end_of_today,
     ).count()
 
-    agents = User.objects.filter(is_active=True).order_by('first_name', 'username')
-    leads_qs = PropertyLead.objects.filter(status='open').select_related('client')
-    if not user_is_mgr:
-        leads_qs = leads_qs.filter(agent=request.user)
-    active_leads = leads_qs.order_by('-created_at')
-    available_properties = Property.objects.filter(status__in=['available', 'reserved']).order_by('code')
-
-    context = {
+    return {
         'overdue_tasks': overdue_tasks,
         'today_tasks': today_tasks,
         'upcoming_tasks': upcoming_tasks,
@@ -1851,12 +1841,36 @@ def task_list_view(request):
         'overdue_tasks_count': overdue_tasks_count,
         'upcoming_tasks_count': upcoming_tasks_count,
         'completed_today_count': completed_today_count,
-        'agents': agents,
         'selected_agent': selected_agent,
         'selected_category': selected_category,
+    }
+
+
+@login_required(login_url='crm_login')
+def task_list_view(request):
+    """Tela 'Minhas Tarefas & Follow-ups do Dia' com separação por Atrasadas, Hoje e Próximos 7 Dias"""
+    user_is_mgr = is_user_manager(request.user)
+    selected_category = (request.GET.get('category') or '').strip()
+    selected_agent = (request.GET.get('agent') or '').strip()
+
+    context = _build_tasks_board_context(
+        request,
+        selected_category=selected_category,
+        selected_agent=selected_agent,
+    )
+
+    agents = User.objects.filter(is_active=True).order_by('first_name', 'username')
+    leads_qs = PropertyLead.objects.filter(status='open').select_related('client')
+    if not user_is_mgr:
+        leads_qs = leads_qs.filter(agent=request.user)
+    active_leads = leads_qs.order_by('-created_at')
+    available_properties = Property.objects.filter(status__in=['available', 'reserved']).order_by('code')
+
+    context.update({
+        'agents': agents,
         'active_leads': active_leads,
         'available_properties': available_properties,
-    }
+    })
 
     return render(request, 'tasks/list.html', context)
 
@@ -1961,7 +1975,16 @@ def task_toggle_complete_view(request, task_id):
             task.completed_at = None
         task.save()
 
-    return render(request, 'tasks/partials/task_item.html', {'task': task})
+    selected_category = (request.POST.get('category') or request.GET.get('category') or '').strip()
+    selected_agent = (request.POST.get('agent') or request.GET.get('agent') or '').strip()
+    context = _build_tasks_board_context(
+        request,
+        selected_category=selected_category,
+        selected_agent=selected_agent,
+    )
+    context['task'] = task
+
+    return render(request, 'tasks/partials/task_toggle_response.html', context)
 
 
 # ==========================================
@@ -2883,7 +2906,6 @@ def contact_create_view(request):
         birth_date = _parse_optional_date(request.POST.get('birth_date'))
         client_type = (request.POST.get('client_type') or '').strip() or 'buyer'
         notes = request.POST.get('notes', '').strip() or None
-        agent_id = request.POST.get('assigned_agent') or None
         lgpd_origin = (request.POST.get('lgpd_origin') or request.POST.get('origin') or '').strip()
 
         lgpd_consent = parse_strict_bool(request.POST.get('lgpd_consent'), default=False)
@@ -2898,8 +2920,21 @@ def contact_create_view(request):
             messages.error(request, 'Nome e telefone são obrigatórios.')
             return redirect('contact_create')
 
-        if user_is_mgr and agent_id:
-            agent = User.objects.filter(pk=agent_id).first() or request.user
+        if user_is_mgr:
+            if 'assigned_agent' in request.POST:
+                raw_agent_id = (request.POST.get('assigned_agent') or '').strip()
+                if raw_agent_id == '':
+                    agent = None
+                elif raw_agent_id.isdigit():
+                    agent = User.objects.filter(pk=int(raw_agent_id), is_active=True).first()
+                    if agent is None:
+                        messages.error(request, 'Corretor selecionado é inválido ou inativo.')
+                        return redirect('contact_create')
+                else:
+                    messages.error(request, 'Corretor selecionado é inválido.')
+                    return redirect('contact_create')
+            else:
+                agent = request.user
         else:
             agent = request.user
 
@@ -2999,9 +3034,19 @@ def contact_edit_view(request, pk):
             person.client_type = 'buyer'
         person.notes = request.POST.get('notes', '').strip() or None
 
-        if user_is_mgr:
-            agent_id = request.POST.get('assigned_agent') or None
-            person.assigned_agent = User.objects.filter(pk=agent_id).first() if agent_id else None
+        if user_is_mgr and 'assigned_agent' in request.POST:
+            raw_agent_id = (request.POST.get('assigned_agent') or '').strip()
+            if raw_agent_id == '':
+                person.assigned_agent = None
+            elif raw_agent_id.isdigit():
+                selected_agent = User.objects.filter(pk=int(raw_agent_id), is_active=True).first()
+                if selected_agent is None:
+                    messages.error(request, 'Corretor selecionado é inválido ou inativo.')
+                    return redirect('contact_edit', pk=person.pk)
+                person.assigned_agent = selected_agent
+            else:
+                messages.error(request, 'Corretor selecionado é inválido.')
+                return redirect('contact_edit', pk=person.pk)
 
         prev_consent = person.lgpd_consent
         if 'lgpd_form_present' in request.POST or 'lgpd_consent' in request.POST:

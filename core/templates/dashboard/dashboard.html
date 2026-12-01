@@ -1,11 +1,11 @@
 {% extends 'base.html' %}
-{% load crm_filters %}
+{% load static crm_filters %}
 
 {% block title %}Painel de Indicadores & BI - ImobiCRM{% endblock %}
 
 {% block extra_head %}
-<!-- Chart.js CDN -->
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<!-- Chart.js local (v4.4.7) -->
+<script src="{% static 'js/vendor/chart.umd.min.js' %}"></script>
 {% endblock %}
 
 {% block header_title %}

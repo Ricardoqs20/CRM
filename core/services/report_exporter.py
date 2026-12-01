@@ -1,6 +1,6 @@
 import io
 import re
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from xml.sax.saxutils import escape as xml_escape
 
@@ -181,6 +181,19 @@ def _format_dt(dt_val, with_time=True):
             dt_val = timezone.localtime(dt_val)
         return dt_val.strftime('%d/%m/%Y %H:%M' if with_time else '%d/%m/%Y')
     return dt_val.strftime('%d/%m/%Y')
+
+
+def _to_excel_dt(dt_val, with_time=True):
+    if not dt_val:
+        return None
+    if isinstance(dt_val, datetime):
+        if timezone.is_aware(dt_val):
+            dt_val = timezone.localtime(dt_val)
+        dt_val = dt_val.replace(tzinfo=None)
+        return dt_val if with_time else dt_val.date()
+    if isinstance(dt_val, date):
+        return dt_val
+    return None
 
 
 def _format_money(val):
@@ -879,7 +892,7 @@ def _build_leads_dataset(
             location,
             budget,
             lead.get_origin_display(),
-            created_str,
+            _to_excel_dt(lead.created_at, with_time=True),
         ]
         return row, excel_row
 
@@ -1000,7 +1013,7 @@ def _build_properties_dataset(
             _user_display(prop.captured_by),
             owner_name,
             owner_doc,
-            created_str,
+            _to_excel_dt(prop.created_at, with_time=False),
         ]
         return row, excel_row
 
@@ -1082,7 +1095,7 @@ def _build_contacts_dataset(
             _user_display(person.assigned_agent),
             consent_str,
             person.lgpd_origin or '-',
-            created_str,
+            _to_excel_dt(person.created_at, with_time=False),
         ]
         return row, excel_row
 
@@ -1163,7 +1176,7 @@ def _build_visits_dataset(
         ]
         excel_row = [
             int(visit.id),
-            sched_str,
+            _to_excel_dt(visit.scheduled_date, with_time=True),
             prop_label,
             neigh,
             client_name,
@@ -1265,9 +1278,9 @@ def _build_tasks_dataset(
             _user_display(task.assigned_to),
             lead_info,
             prop_info,
-            due_str,
+            _to_excel_dt(task.due_date, with_time=True),
             status_str,
-            completed_str,
+            _to_excel_dt(task.completed_at, with_time=True),
         ]
         return row, excel_row
 
@@ -1552,6 +1565,21 @@ def export_report_xlsx(report_data: dict, generated_by) -> bytes:
                     continue
                 except (TypeError, ValueError):
                     pass
+            elif ctype in ('date', 'datetime'):
+                if raw_val in (None, ''):
+                    cell.value = '-'
+                    cell.data_type = 's'
+                    cell.alignment = Alignment(horizontal='left', vertical='center')
+                    continue
+                if isinstance(raw_val, (datetime, date)):
+                    if isinstance(raw_val, datetime) and timezone.is_aware(raw_val):
+                        raw_val = timezone.localtime(raw_val).replace(tzinfo=None)
+                    if ctype == 'date' and isinstance(raw_val, datetime):
+                        raw_val = raw_val.date()
+                    cell.value = raw_val
+                    cell.number_format = 'DD/MM/YYYY HH:MM' if ctype == 'datetime' else 'DD/MM/YYYY'
+                    cell.alignment = Alignment(horizontal='left', vertical='center')
+                    continue
 
             cell.value = sanitize_excel_text(raw_val)
             cell.data_type = 's'

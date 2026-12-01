@@ -2,9 +2,14 @@
 <!-- Card Compacto de Lead Imobiliário -->
 <div id="lead-card-{{ lead.id }}"
      draggable="true"
+     tabindex="0"
+     role="button"
+     aria-label="Abrir detalhes do lead {{ lead.title|clean_demo_text }} - {{ lead.client.name }}"
      ondragstart="handleDragStart(event, {{ lead.id }})"
      @click="openLeadDrawer({{ lead.id }})"
-     class="p-2 rounded-lg bg-white border cursor-grab active:cursor-grabbing hover:border-[#01125B]/40 hover:shadow-xs transition space-y-1 {% if lead.is_followup_overdue %}border-red-300 bg-red-50/20{% else %}border-slate-200{% endif %}">
+     @keydown.enter.prevent="openLeadDrawer({{ lead.id }})"
+     @keydown.space.prevent="openLeadDrawer({{ lead.id }})"
+     class="p-2 rounded-lg bg-white border cursor-grab active:cursor-grabbing hover:border-[#01125B]/40 hover:shadow-xs outline-none focus:ring-2 focus:ring-[#01125B] transition space-y-1 {% if lead.is_followup_overdue %}border-red-300 bg-red-50/20{% else %}border-slate-200{% endif %}">
 
     <!-- Linha 1: Nome do cliente + indicador discreto de atraso (>48h) -->
     <div class="flex items-center justify-between gap-1.5">
