@@ -150,3 +150,28 @@ def parse_split_datetime(post_data, field_name: str, *, required: bool = True):
     if timezone.is_naive(dt):
         dt = timezone.make_aware(dt, timezone.get_current_timezone())
     return dt
+
+
+def parse_strict_bool(value, default: bool = False) -> bool:
+    """
+    Converte valores textuais, numéricos ou booleanos de forma estrita,
+    evitando que strings como "false" ou "0" sejam avaliadas como True.
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        return default
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if s in ('true', '1', 'yes', 'sim', 'on'):
+            return True
+        if s in ('false', '0', 'no', 'nao', 'não', 'off', ''):
+            return False
+        return default
+    return default

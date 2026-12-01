@@ -26,7 +26,7 @@
               hx-get="{% url 'contact_list' %}"
               hx-trigger="keyup changed delay:300ms from:input[name=q], change from:select"
               hx-target="#contact-results"
-              hx-push-url="true">
+              hx-history="false">
             <div class="sm:col-span-2 relative">
                 <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"></i>
                 <input type="text" name="q" value="{{ q }}" placeholder="Buscar por nome, telefone, e-mail ou documento..."
@@ -54,7 +54,7 @@
     </div>
 
     <!-- Tabela -->
-    <div class="bg-white border border-slate-200 rounded-xl overflow-hidden" id="contact-results">
+    <div class="bg-white border border-slate-200 rounded-xl overflow-hidden" id="contact-results" hx-history="false">
         {% include 'contacts/partials/contact_rows.html' %}
     </div>
 

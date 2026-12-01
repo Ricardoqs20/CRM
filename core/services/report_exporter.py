@@ -982,6 +982,21 @@ def build_report_data(user, params) -> dict:
     }
 
 
+def sanitize_excel_text(value) -> str:
+    """Neutraliza Formula Injection (Excel/LibreOffice DDE) em células textuais."""
+    if value is None:
+        return '-'
+    text = str(value)
+    if text == '' or text == '-':
+        return text
+    stripped = text.lstrip()
+    if text[0] in ('=', '+', '-', '@', '\t', '\r', '\n') or (
+        stripped and stripped[0] in ('=', '+', '@')
+    ):
+        return "'" + text
+    return text
+
+
 def _sanitize_sheet_title(title: str) -> str:
     cleaned = re.sub(r'[:\\/?*\[\]]', '-', title or 'Relatorio').strip()
     return (cleaned or 'Relatorio')[:31]
@@ -1017,19 +1032,26 @@ def export_report_xlsx(report_data: dict, generated_by) -> bytes:
 
     # Cabeçalho do relatório
     ws.merge_cells(f'A1:{last_col_letter}1')
-    ws['A1'] = f"ImobiCRM — {report_data.get('dataset_label', 'Relatório')}"
+    ws['A1'].value = sanitize_excel_text(f"ImobiCRM — {report_data.get('dataset_label', 'Relatório')}")
+    ws['A1'].data_type = 's'
     ws['A1'].font = Font(name='Calibri', size=14, bold=True, color=NAVY_HEX)
     ws['A1'].alignment = Alignment(horizontal='left', vertical='center')
     ws.row_dimensions[1].height = 26
 
     ws.merge_cells(f'A2:{last_col_letter}2')
-    ws['A2'] = f"Emissor: {issuer} | Emitido em: {now_str} | Total de registros: {report_data.get('total_count', 0)}"
+    ws['A2'].value = sanitize_excel_text(
+        f"Emissor: {issuer} | Emitido em: {now_str} | Total de registros: {report_data.get('total_count', 0)}"
+    )
+    ws['A2'].data_type = 's'
     ws['A2'].font = Font(name='Calibri', size=10, color=MUTED_HEX)
     ws['A2'].alignment = Alignment(horizontal='left', vertical='center')
     ws.row_dimensions[2].height = 18
 
     ws.merge_cells(f'A3:{last_col_letter}3')
-    ws['A3'] = f"Filtros aplicados: {filter_text}" if filter_text else "Filtros aplicados: Nenhum"
+    ws['A3'].value = sanitize_excel_text(
+        f"Filtros aplicados: {filter_text}" if filter_text else "Filtros aplicados: Nenhum"
+    )
+    ws['A3'].data_type = 's'
     ws['A3'].font = Font(name='Calibri', size=9, italic=True, color='64748B')
     ws['A3'].alignment = Alignment(horizontal='left', vertical='center', wrap_text=True)
     ws.row_dimensions[3].height = 22
@@ -1042,13 +1064,17 @@ def export_report_xlsx(report_data: dict, generated_by) -> bytes:
         for idx, card in enumerate(summary_cards):
             col_idx = (idx % total_cols) + 1
             row_offset = (idx // total_cols) * 2
-            lbl_cell = ws.cell(row=current_row + row_offset, column=col_idx, value=str(card.get('label', '')))
+            lbl_cell = ws.cell(row=current_row + row_offset, column=col_idx)
+            lbl_cell.value = sanitize_excel_text(card.get('label', ''))
+            lbl_cell.data_type = 's'
             lbl_cell.font = Font(name='Calibri', size=8, bold=True, color=MUTED_HEX)
             lbl_cell.fill = card_fill
             lbl_cell.border = cell_border
             lbl_cell.alignment = Alignment(horizontal='left', vertical='center')
 
-            val_cell = ws.cell(row=current_row + row_offset + 1, column=col_idx, value=str(card.get('value', '')))
+            val_cell = ws.cell(row=current_row + row_offset + 1, column=col_idx)
+            val_cell.value = sanitize_excel_text(card.get('value', ''))
+            val_cell.data_type = 's'
             val_cell.font = Font(name='Calibri', size=11, bold=True, color=NAVY_HEX)
             val_cell.fill = white_fill
             val_cell.border = cell_border
@@ -1061,7 +1087,9 @@ def export_report_xlsx(report_data: dict, generated_by) -> bytes:
     header_row_idx = current_row
     ws.row_dimensions[header_row_idx].height = 24
     for col_idx, col_name in enumerate(columns, start=1):
-        hcell = ws.cell(row=header_row_idx, column=col_idx, value=col_name)
+        hcell = ws.cell(row=header_row_idx, column=col_idx)
+        hcell.value = sanitize_excel_text(col_name)
+        hcell.data_type = 's'
         hcell.fill = navy_fill
         hcell.font = Font(name='Calibri', size=10, bold=True, color='FFFFFF')
         hcell.border = cell_border
@@ -1107,17 +1135,16 @@ def export_report_xlsx(report_data: dict, generated_by) -> bytes:
                 except (TypeError, ValueError):
                     pass
 
-            cell.value = '-' if raw_val is None else str(raw_val)
+            cell.value = sanitize_excel_text(raw_val)
+            cell.data_type = 's'
             cell.alignment = Alignment(horizontal='left', vertical='center', wrap_text=True)
 
     if not excel_rows and columns:
         empty_row_idx = header_row_idx + 1
         ws.merge_cells(f'A{empty_row_idx}:{get_column_letter(len(columns))}{empty_row_idx}')
-        ecell = ws.cell(
-            row=empty_row_idx,
-            column=1,
-            value='Nenhum registro encontrado para os filtros selecionados.',
-        )
+        ecell = ws.cell(row=empty_row_idx, column=1)
+        ecell.value = 'Nenhum registro encontrado para os filtros selecionados.'
+        ecell.data_type = 's'
         ecell.font = Font(name='Calibri', size=10, italic=True, color=MUTED_HEX)
         ecell.alignment = Alignment(horizontal='center', vertical='center')
         ws.row_dimensions[empty_row_idx].height = 24

@@ -359,10 +359,13 @@ class Command(BaseCommand):
         ]
 
         for title, cat, content in templates_data:
-            WhatsAppTemplate.objects.get_or_create(
+            tmpl, created = WhatsAppTemplate.objects.get_or_create(
                 title=title,
-                defaults={'category': cat, 'content': content, 'is_active': True}
+                defaults={'category': cat, 'content': content, 'is_active': True, 'is_global': True}
             )
+            if not created and not tmpl.is_global and tmpl.created_by_id is None:
+                tmpl.is_global = True
+                tmpl.save(update_fields=['is_global', 'updated_at'])
 
         self.stdout.write(self.style.SUCCESS('Carga de dados de demonstração e modelos de WhatsApp concluída com sucesso!'))
 

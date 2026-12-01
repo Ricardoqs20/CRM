@@ -56,6 +56,7 @@ class WhatsAppTemplate(models.Model):
         User, on_delete=models.SET_NULL, null=True, blank=True,
         related_name='whatsapp_templates', verbose_name='Criado por'
     )
+    is_global = models.BooleanField(default=False, verbose_name='Modelo Global da Imobiliária')
     is_active = models.BooleanField(default=True, verbose_name='Ativo')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

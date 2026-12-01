@@ -76,12 +76,12 @@
         <p class="text-slate-800 mt-0.5">{{ contact.email|default:"—" }}</p>
       </div>
       <div>
-        <p class="text-[11px] uppercase tracking-wide text-slate-400 font-medium">Documento (Mascarado)</p>
-        <p class="text-slate-800 mt-0.5 font-mono text-xs">{{ contact.masked_document|default:"—" }}</p>
+        <p class="text-[11px] uppercase tracking-wide text-slate-400 font-medium">Documento{% if not revealed_document %} (Mascarado){% endif %}</p>
+        <p class="text-slate-800 mt-0.5 font-mono text-xs tabular-nums">{% if revealed_document %}{{ revealed_document }}{% else %}{{ contact.masked_document|default:"—" }}{% endif %}</p>
       </div>
       <div>
-        <p class="text-[11px] uppercase tracking-wide text-slate-400 font-medium">CPF</p>
-        <p class="text-slate-800 mt-0.5 font-mono text-xs tabular-nums">{{ contact.cpf|default:"—" }}</p>
+        <p class="text-[11px] uppercase tracking-wide text-slate-400 font-medium">CPF{% if not revealed_cpf %} (Mascarado){% endif %}</p>
+        <p class="text-slate-800 mt-0.5 font-mono text-xs tabular-nums">{% if revealed_cpf %}{{ revealed_cpf }}{% else %}{{ contact.masked_cpf|default:"—" }}{% endif %}</p>
       </div>
       <div>
         <p class="text-[11px] uppercase tracking-wide text-slate-400 font-medium">Profissão</p>
@@ -100,8 +100,14 @@
         {% else %}
         <span class="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 mt-0.5">Revogado / Pendente</span>
         {% endif %}
+        {% if contact.lgpd_legal_basis %}
+        <p class="text-[11px] text-slate-500 mt-0.5">Base Legal: {{ contact.get_lgpd_legal_basis_display }}</p>
+        {% endif %}
         {% if contact.lgpd_origin %}
         <p class="text-[11px] text-slate-400 mt-0.5">Origem: {{ contact_origin_label|default:contact.lgpd_origin }}{% if contact.lgpd_consent_at %} ({{ contact.lgpd_consent_at|date:"d/m/Y" }}){% endif %}</p>
+        {% endif %}
+        {% if contact.lgpd_revoked_at %}
+        <p class="text-[11px] text-amber-700 mt-0.5">Revogado em: {{ contact.lgpd_revoked_at|date:"d/m/Y H:i" }}</p>
         {% endif %}
       </div>
     </div>

@@ -596,7 +596,7 @@ class DashboardAnalyticsTestCase(TestCase):
             budget=600000.00,
             origin='instagram_ads',
             status='won',
-            closed_at=timezone.now() - timedelta(days=10)
+            closed_at=timezone.now()
         )
         self.lead_won1.interested_properties.add(prop_won1)
 
@@ -612,7 +612,7 @@ class DashboardAnalyticsTestCase(TestCase):
             origin='portal_zap',
             status='lost',
             lost_reason='Preço acima do orçamento',
-            closed_at=timezone.now() - timedelta(days=5)
+            closed_at=timezone.now()
         )
 
         # Lead Ganho do Corretor 2 (R$ 300.000 com taxa efetiva 4% = R$ 12.000)
@@ -627,7 +627,7 @@ class DashboardAnalyticsTestCase(TestCase):
             commission_rate=Decimal('4.00'),
             origin='referral',
             status='won',
-            closed_at=timezone.now() - timedelta(days=2)
+            closed_at=timezone.now()
         )
 
     def test_dashboard_view_loads_for_manager(self):
@@ -719,7 +719,8 @@ class IntegrationsTestCase(TestCase):
         self.tpl_welcome = WhatsAppTemplate.objects.create(
             title='Boas-vindas Portal',
             category='welcome',
-            content='Olá, {nome_cliente}! Sou o {nome_corretor}. Vi seu interesse no imóvel [{codigo_imovel}] no {bairro} ({valor}).'
+            content='Olá, {nome_cliente}! Sou o {nome_corretor}. Vi seu interesse no imóvel [{codigo_imovel}] no {bairro} ({valor}).',
+            is_global=True,
         )
 
     def test_webhook_unauthorized_without_valid_api_key(self):
@@ -1555,7 +1556,8 @@ class ContactExtraFieldsAndBirthdayScheduleTests(TestCase):
         self.assertEqual(p_full.birth_date.strftime('%Y-%m-%d'), '1992-05-14')
 
         res_detail = self.client.get(reverse('contact_detail', kwargs={'pk': p_full.id}))
-        self.assertContains(res_detail, '123.456.789-00')
+        self.assertContains(res_detail, '***.456.789-**')
+        self.assertNotContains(res_detail, '123.456.789-00')
         self.assertContains(res_detail, 'Arquiteta')
         self.assertContains(res_detail, '14/05/1992')
 

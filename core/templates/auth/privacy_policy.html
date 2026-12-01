@@ -56,7 +56,7 @@
         Para prevenir acessos não autorizados, vazamentos ou alterações indevidas, o ImobiCRM implementa medidas de segurança desde a concepção (<em>Privacy by Design</em>):
       </p>
       <ul class="list-disc pl-5 space-y-1 text-xs sm:text-sm text-slate-600">
-        <li><strong>Criptografia em Repouso:</strong> Documentos sensíveis (CPF/CNPJ) e credenciais de integração OAuth são armazenados cifrados com criptografia autenticada (Fernet / AES-128-CBC + HMAC-SHA256) e exibidos com mascaramento;</li>
+        <li><strong>Criptografia em Repouso e Controle de Exibição:</strong> Documentos sensíveis (CPF/CNPJ) e tokens/credenciais de integração OAuth são armazenados cifrados com versionamento e suporte a rotação de chaves (MultiFernet / AES-128-CBC + HMAC-SHA256), exibidos com mascaramento por padrão em tela, formulários e API, e com acesso ao valor completo restrito a perfis autorizados sob permissão explícita e trilha de auditoria;</li>
         <li><strong>Isolamento de Carteira:</strong> Corretores acessam exclusivamente os contatos, leads, visitas e atividades vinculados à sua própria carteira de atendimento;</li>
         <li><strong>Trilha de Auditoria e Proteção de Rede:</strong> Eventos críticos de segurança são auditados com endereços IP anonimizados, tráfego sob HTTPS/HSTS e limitação automática contra ataques de força bruta.</li>
       </ul>

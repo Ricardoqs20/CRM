@@ -4,13 +4,18 @@ import json
 import logging
 import re
 from django.core.cache import cache
+from django.db import transaction
 from django.db.models import Case, IntegerField, Q, When
 from django.http import HttpResponse, JsonResponse
+from django.utils import timezone
 from django.utils.http import url_has_allowed_host_and_scheme
 from core.models import (
+    Activity,
+    InteractionLog,
     Person,
     Property,
     PropertyLead,
+    PropertyVisit,
     SecurityAuditLog,
     UserProfile,
 )
@@ -18,6 +23,10 @@ from core.models import (
 logger = logging.getLogger(__name__)
 
 _ICAL_FEED_UUID_RE = re.compile(r'(/visits/feed/)[0-9a-f-]+(\.ics)', re.IGNORECASE)
+_RECEIVED_MSG_RE = re.compile(
+    r"(Mensagem recebida:\s*)(?:'[^']*'|\"[^\"]*\"|[^\n]+)",
+    re.IGNORECASE,
+)
 
 
 def sanitize_audit_text(text: str) -> str:
@@ -88,49 +97,193 @@ def log_security_event(
         return None
 
 
+def _collect_digit_variants(*values: str) -> list[str]:
+    """Extrai variantes somente dígitos (telefone/CPF/CNPJ) com >= 8 dígitos para scrubbing."""
+    variants: set[str] = set()
+    for val in values:
+        digits = re.sub(r'\D', '', str(val or ''))
+        if len(digits) < 8:
+            continue
+        variants.add(digits)
+        if len(digits) in (12, 13) and digits.startswith('55'):
+            variants.add(digits[2:])
+        elif len(digits) in (10, 11):
+            variants.add(f'55{digits}')
+    return sorted(variants, key=len, reverse=True)
+
+
+def _scrub_pii_text(
+    text: str | None,
+    *,
+    anonymized_label: str,
+    old_name: str,
+    literal_pii: list[str],
+    digit_patterns: list[re.Pattern],
+    redact_received_message: bool = False,
+) -> str | None:
+    """Remove ocorrências de PII (nome, e-mail, telefones, CPF/CNPJ e mensagens recebidas)."""
+    if not text:
+        return text
+
+    result = str(text)
+    if redact_received_message:
+        result = _RECEIVED_MSG_RE.sub(r"\1'[CONTEÚDO ANONIMIZADO LGPD]'", result)
+
+    if old_name and len(old_name) >= 2 and not old_name.startswith('Titular Anonimizado #'):
+        result = re.sub(re.escape(old_name), anonymized_label, result, flags=re.IGNORECASE)
+
+    for pii_val in literal_pii:
+        result = re.sub(re.escape(pii_val), '[ANONIMIZADO LGPD]', result, flags=re.IGNORECASE)
+
+    for pattern in digit_patterns:
+        result = pattern.sub('[ANONIMIZADO LGPD]', result)
+
+    return result
+
+
 def anonymize_person_lgpd(person: Person, actor=None, request=None, ip_address: str = '') -> Person:
     """
     Anonimiza dados pessoais do titular (Person) atendendo ao Art. 18 da LGPD,
-    preservando integralmente os registros históricos e métricas financeiras (VGV, funil, conversões).
+    higienizando registros derivados (preferências, leads, histórico de interações,
+    atividades e visitas) de forma atômica e acionando a limpeza de eventos no Google Calendar,
+    preservando integralmente as métricas financeiras e estatísticas do CRM.
     """
-    old_name = person.name or ''
+    from core.calendar_sync import anonymize_person_google_calendar_events
+
+    old_name = (person.name or '').strip()
+    old_phone = (person.phone or '').strip()
+    old_secondary_phone = (person.secondary_phone or '').strip()
+    old_email = (person.email or '').strip()
+    old_document = (person.document or '').strip()
+    old_cpf = (person.cpf or '').strip()
     anonymized_label = f'Titular Anonimizado #{person.id}'
 
-    person.name = anonymized_label
-    person.phone = ''
-    person.secondary_phone = None
-    person.email = None
-    person.document = None
-    person.cpf = None
-    person.profession = None
-    person.birth_date = None
-    person.notes = None
-    person.lgpd_consent = False
-    person.lgpd_origin = 'anonimizado_lgpd'
-    person.save()
+    literal_pii = sorted(
+        {
+            v for v in (old_email, old_phone, old_secondary_phone, old_document, old_cpf)
+            if v and len(v) >= 4
+        },
+        key=len,
+        reverse=True,
+    )
+    digit_variants = _collect_digit_variants(old_phone, old_secondary_phone, old_document, old_cpf)
+    digit_patterns = [
+        re.compile(r'(?<!\d)' + r'[\s.\-/()]*'.join(re.escape(ch) for ch in digits) + r'(?!\d)')
+        for digits in digit_variants
+    ]
 
-    # Limpa observações comportamentais mantendo estrutura estatística de preferências
-    prefs = getattr(person, 'preferences', None)
-    if prefs is not None and prefs.notes:
-        prefs.notes = None
-        prefs.save(update_fields=['notes', 'updated_at'])
+    with transaction.atomic():
+        person.name = anonymized_label
+        person.phone = ''
+        person.secondary_phone = None
+        person.email = None
+        person.document = None
+        person.cpf = None
+        person.profession = None
+        person.birth_date = None
+        person.notes = None
+        person.lgpd_consent = False
+        person.lgpd_revoked_at = timezone.now()
+        person.lgpd_legal_basis = ''
+        person.lgpd_origin = 'anonimizado_lgpd'
+        person.save()
 
-    # Higieniza notas pessoais e referências nominais nos leads vinculados sem apagar métricas de CRM
-    for lead in person.leads.all():
-        updated_fields = []
-        if lead.notes:
-            lead.notes = None
-            updated_fields.append('notes')
-        if old_name and old_name in (lead.title or ''):
-            lead.title = lead.title.replace(old_name, anonymized_label)
-            updated_fields.append('title')
-        if updated_fields:
-            lead.save(update_fields=updated_fields + ['updated_at'])
+        # Limpa observações comportamentais mantendo estrutura estatística de preferências
+        prefs = getattr(person, 'preferences', None)
+        if prefs is not None and prefs.notes:
+            prefs.notes = None
+            prefs.save(update_fields=['notes', 'updated_at'])
 
+        # Higieniza notas pessoais e referências PII nos leads vinculados sem apagar métricas de CRM
+        for lead in person.leads.all():
+            updated_fields = []
+            if lead.notes:
+                lead.notes = None
+                updated_fields.append('notes')
+            if lead.title:
+                scrubbed_title = _scrub_pii_text(
+                    lead.title,
+                    anonymized_label=anonymized_label,
+                    old_name=old_name,
+                    literal_pii=literal_pii,
+                    digit_patterns=digit_patterns,
+                )
+                if scrubbed_title != lead.title:
+                    lead.title = scrubbed_title
+                    updated_fields.append('title')
+            if updated_fields:
+                lead.save(update_fields=updated_fields + ['updated_at'])
+
+        # Higieniza timeline de interações (incluindo mensagens recebidas via webhook/WhatsApp)
+        for log_entry in InteractionLog.objects.filter(lead__client=person):
+            scrubbed_content = _scrub_pii_text(
+                log_entry.content,
+                anonymized_label=anonymized_label,
+                old_name=old_name,
+                literal_pii=literal_pii,
+                digit_patterns=digit_patterns,
+                redact_received_message=True,
+            )
+            if scrubbed_content != log_entry.content:
+                log_entry.content = scrubbed_content
+                log_entry.save(update_fields=['content'])
+
+        # Higieniza títulos e descrições de tarefas/atividades vinculadas
+        for activity in Activity.objects.filter(lead__client=person):
+            updated_fields = []
+            if activity.title:
+                scrubbed_title = _scrub_pii_text(
+                    activity.title,
+                    anonymized_label=anonymized_label,
+                    old_name=old_name,
+                    literal_pii=literal_pii,
+                    digit_patterns=digit_patterns,
+                )
+                if scrubbed_title != activity.title:
+                    activity.title = scrubbed_title
+                    updated_fields.append('title')
+            if activity.description:
+                scrubbed_desc = _scrub_pii_text(
+                    activity.description,
+                    anonymized_label=anonymized_label,
+                    old_name=old_name,
+                    literal_pii=literal_pii,
+                    digit_patterns=digit_patterns,
+                )
+                if scrubbed_desc != activity.description:
+                    activity.description = scrubbed_desc
+                    updated_fields.append('description')
+            if updated_fields:
+                activity.save(update_fields=updated_fields)
+
+        # Limpa anotações livres de visitas vinculadas preservando métricas de visitas
+        for visit in PropertyVisit.objects.filter(lead__client=person):
+            updated_fields = []
+            if visit.feedback_notes:
+                visit.feedback_notes = None
+                updated_fields.append('feedback_notes')
+            if visit.proposal_details:
+                visit.proposal_details = None
+                updated_fields.append('proposal_details')
+            if visit.key_notes:
+                visit.key_notes = None
+                updated_fields.append('key_notes')
+            if updated_fields:
+                visit.save(update_fields=updated_fields + ['updated_at'])
+
+    # Limpeza externa no Google Calendar fora da transação local para não reverter anonimização local
+    ext_status = anonymize_person_google_calendar_events(person)
+    person._lgpd_external_status = ext_status
+
+    pending_count = len(ext_status.get('pending') or [])
     log_security_event(
         action='lgpd_anonymize',
         target=f'Person #{person.id}',
-        details=f'Titular anonimizado para "{anonymized_label}" preservando histórico estatístico do CRM.',
+        details=(
+            f'Titular anonimizado para "{anonymized_label}" preservando histórico estatístico do CRM. '
+            f"Limpeza Google Calendar: status={ext_status.get('status')}, "
+            f"removidos={ext_status.get('removed', 0)}, pendentes={pending_count}."
+        ),
         user=actor,
         request=request,
         ip_address=ip_address,
@@ -337,7 +490,7 @@ def can_edit_whatsapp_template(user, template) -> bool:
         return False
     if is_user_manager(user):
         return True
-    return template.created_by_id == user.id
+    return not getattr(template, 'is_global', False) and template.created_by_id == user.id
 
 
 # ==========================================

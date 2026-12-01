@@ -48,16 +48,38 @@
 
         <div>
           <label class="block text-xs font-medium text-slate-600 mb-1">CPF / CNPJ</label>
-          <input type="text" name="document" value="{{ contact.document|default:'' }}"
+          {% if contact and contact.document %}
+          <input type="hidden" name="document_masked_present" value="1">
+          <input type="text" name="document" value="" autocomplete="off"
+                 class="w-full px-3 py-2 text-sm border border-slate-300 rounded-md outline-none"
+                 placeholder="{{ contact.masked_document }} (preencha para alterar)">
+          <label class="inline-flex items-center gap-1.5 mt-1.5 text-[11px] text-slate-500 cursor-pointer">
+            <input type="checkbox" name="clear_document" value="1" class="rounded text-primary-900 focus:ring-primary-500">
+            <span>Limpar documento</span>
+          </label>
+          {% else %}
+          <input type="text" name="document" value="" autocomplete="off"
                  class="w-full px-3 py-2 text-sm border border-slate-300 rounded-md outline-none"
                  placeholder="000.000.000-00">
+          {% endif %}
         </div>
 
         <div>
           <label class="block text-xs font-medium text-slate-600 mb-1">CPF</label>
-          <input type="text" name="cpf" value="{{ contact.cpf|default:'' }}"
+          {% if contact and contact.cpf %}
+          <input type="hidden" name="cpf_masked_present" value="1">
+          <input type="text" name="cpf" value="" autocomplete="off"
+                 class="w-full px-3 py-2 text-sm border border-slate-300 rounded-md outline-none"
+                 placeholder="{{ contact.masked_cpf }} (preencha para alterar)">
+          <label class="inline-flex items-center gap-1.5 mt-1.5 text-[11px] text-slate-500 cursor-pointer">
+            <input type="checkbox" name="clear_cpf" value="1" class="rounded text-primary-900 focus:ring-primary-500">
+            <span>Limpar CPF</span>
+          </label>
+          {% else %}
+          <input type="text" name="cpf" value="" autocomplete="off"
                  class="w-full px-3 py-2 text-sm border border-slate-300 rounded-md outline-none"
                  placeholder="000.000.000-00">
+          {% endif %}
         </div>
 
         <div>
@@ -101,27 +123,38 @@
                     placeholder="Preferências, histórico, detalhes...">{{ contact.notes|default:'' }}</textarea>
         </div>
 
-        <div class="sm:col-span-2 p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+        <div class="sm:col-span-2 p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5">
           <input type="hidden" name="lgpd_form_present" value="1">
           <label class="flex items-start gap-2 cursor-pointer">
             <input type="checkbox" name="lgpd_consent"
-                   {% if not contact or contact.lgpd_consent %}checked{% endif %}
+                   {% if contact and contact.lgpd_consent %}checked{% endif %}
                    class="mt-0.5 rounded text-primary-900 focus:ring-primary-500">
             <span class="text-xs text-slate-700">
               <strong>Consentimento LGPD Ativo:</strong> O titular autorizou o tratamento dos dados pessoais para intermediação imobiliária e contato comercial, conforme a <a href="{% url 'privacy_policy' %}" target="_blank" class="text-[#01125B] underline">Política de Privacidade</a>.
             </span>
           </label>
-          <div>
-            <label class="block text-[11px] font-medium text-slate-500 mb-1">Origem do Contato / Canal do Consentimento</label>
-            <select name="lgpd_origin" class="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md outline-none font-medium">
-              <option value="" {% if not selected_origin %}selected{% endif %}>— Opcional —</option>
-              {% for val, label in origin_choices %}
-              <option value="{{ val }}" {% if selected_origin == val %}selected{% endif %}>{{ label }}</option>
-              {% endfor %}
-              {% if origin_is_custom %}
-              <option value="{{ selected_origin }}" selected>{{ selected_origin }}</option>
-              {% endif %}
-            </select>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block text-[11px] font-medium text-slate-500 mb-1">Base Legal LGPD</label>
+              <select name="lgpd_legal_basis" class="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md outline-none font-medium">
+                <option value="" {% if not selected_legal_basis and not contact.lgpd_legal_basis %}selected{% endif %}>— Selecione a base legal —</option>
+                {% for val, label in legal_basis_choices %}
+                <option value="{{ val }}" {% if selected_legal_basis == val or contact and contact.lgpd_legal_basis == val %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div>
+              <label class="block text-[11px] font-medium text-slate-500 mb-1">Origem do Contato / Canal do Consentimento</label>
+              <select name="lgpd_origin" class="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md outline-none font-medium">
+                <option value="" {% if not selected_origin %}selected{% endif %}>— Opcional —</option>
+                {% for val, label in origin_choices %}
+                <option value="{{ val }}" {% if selected_origin == val %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+                {% if origin_is_custom %}
+                <option value="{{ selected_origin }}" selected>{{ selected_origin }}</option>
+                {% endif %}
+              </select>
+            </div>
           </div>
         </div>
       </div>

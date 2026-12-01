@@ -24,6 +24,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
 
+    <meta name="htmx-config" content='{"historyCacheSize": 0, "refreshOnHistoryMiss": true}'>
     <link rel="stylesheet" href="{% static 'css/app.css' %}?v=20261127">
     <script defer src="{% static 'js/vendor/htmx.min.js' %}?v=20261127"></script>
     <script defer src="{% static 'js/vendor/alpine.min.js' %}?v=20261127"></script>
@@ -81,6 +82,7 @@
           }
       }"
       :class="{ 'menu-open': mobileMenuOpen }"
+      hx-history="false"
       hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'>
 
     <!-- Overlay Mobile para Drawer Lateral -->
@@ -235,7 +237,7 @@
                         <i data-lucide="users" class="w-4 h-4 text-slate-400"></i> Meus Contatos
                     </a>
                     <div class="border-t border-slate-100 my-1"></div>
-                    <a href="{% url 'crm_logout' %}"
+                    <a href="{% url 'crm_logout' %}" data-logout-link="true"
                        class="flex items-center gap-2 px-3 py-2 text-red-600 hover:bg-red-50 transition">
                         <i data-lucide="log-out" class="w-4 h-4"></i> Sair do Sistema
                     </a>
@@ -541,10 +543,39 @@
             });
         }
 
+        function clearBrowserAuthState() {
+            try {
+                localStorage.removeItem('htmx-history-cache');
+            } catch (e) {}
+            try {
+                sessionStorage.clear();
+            } catch (e) {}
+            try {
+                if ('caches' in window) {
+                    caches.keys().then(function(keys) {
+                        return Promise.all(keys.map(function(k) { return caches.delete(k); }));
+                    }).catch(function() {});
+                }
+            } catch (e) {}
+            try {
+                if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+                    navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_AUTH_CACHES' });
+                }
+            } catch (e) {}
+        }
+
         document.addEventListener('DOMContentLoaded', function() {
+            try {
+                localStorage.removeItem('htmx-history-cache');
+            } catch (e) {}
             renderLucideIcons();
             initMoneyInputs(document);
             sortAllSelects(document);
+            document.querySelectorAll('[data-logout-link="true"]').forEach(function(link) {
+                link.addEventListener('click', function() {
+                    clearBrowserAuthState();
+                });
+            });
         });
 
         document.body.addEventListener('htmx:afterSwap', function(evt) {

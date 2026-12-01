@@ -423,15 +423,15 @@ class PropertyVisitAdmin(admin.ModelAdmin):
 
 @admin.register(WhatsAppTemplate)
 class WhatsAppTemplateAdmin(admin.ModelAdmin):
-    list_display = ['title', 'category', 'created_by', 'is_active', 'created_at']
-    list_filter = ['category', 'is_active']
+    list_display = ['title', 'category', 'created_by', 'is_global', 'is_active', 'created_at']
+    list_filter = ['category', 'is_global', 'is_active']
     search_fields = ['title', 'content']
 
     def get_queryset(self, request):
         qs = super().get_queryset(request)
         if is_user_manager(request.user):
             return qs
-        return qs.filter(created_by=request.user)
+        return qs.filter(created_by=request.user, is_global=False)
 
     def has_view_permission(self, request, obj=None):
         if obj is None:

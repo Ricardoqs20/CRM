@@ -22,18 +22,21 @@ class ClientPreferenceSerializer(serializers.ModelSerializer):
 class PersonSerializer(serializers.ModelSerializer):
     preferences = ClientPreferenceSerializer(read_only=True)
     masked_document = serializers.CharField(read_only=True)
+    masked_cpf = serializers.CharField(read_only=True)
 
     class Meta:
         model = Person
         fields = [
             'id', 'name', 'email', 'phone', 'secondary_phone',
-            'document', 'masked_document', 'cpf', 'profession', 'birth_date',
+            'document', 'masked_document', 'cpf', 'masked_cpf', 'profession', 'birth_date',
             'client_type', 'assigned_agent',
             'notes', 'lgpd_consent', 'lgpd_consent_at', 'lgpd_origin',
+            'lgpd_legal_basis', 'lgpd_revoked_at',
             'preferences', 'created_at', 'updated_at',
         ]
         extra_kwargs = {
             'document': {'write_only': True},
+            'cpf': {'write_only': True},
             'phone': {'required': True, 'allow_blank': False},
         }
 

@@ -175,3 +175,67 @@ def initial_sync_future_visits(user):
             synced_count += 1
 
     return synced_count
+
+
+def anonymize_person_google_calendar_events(person) -> dict:
+    """
+    Remove eventos sincronizados no Google Calendar vinculados às visitas do titular
+    durante o fluxo de anonimização LGPD. Em caso de credencial ausente/revogada ou erro
+    de API, registra a pendência sem interromper a anonimização local.
+    """
+    visits = (
+        PropertyVisit.objects.filter(lead__client=person)
+        .exclude(google_event_id__isnull=True)
+        .exclude(google_event_id='')
+        .select_related('agent', 'visit_property', 'lead', 'lead__client')
+    )
+
+    total = 0
+    removed = 0
+    pending: list[dict] = []
+
+    for visit in visits:
+        total += 1
+        event_id = visit.google_event_id
+
+        if not visit.agent:
+            pending.append({
+                'visit_id': visit.id,
+                'google_event_id': event_id,
+                'reason': 'google_calendar_unavailable',
+            })
+            continue
+
+        service, integration = get_calendar_service_for_user(visit.agent)
+        if not service or not integration:
+            pending.append({
+                'visit_id': visit.id,
+                'google_event_id': event_id,
+                'reason': 'google_calendar_unavailable',
+            })
+            continue
+
+        calendar_id = integration.google_calendar_id or 'primary'
+        try:
+            service.events().delete(calendarId=calendar_id, eventId=event_id).execute()
+            PropertyVisit.objects.filter(pk=visit.pk).update(google_event_id=None)
+            removed += 1
+        except Exception as exc:
+            logger.warning(
+                'Falha ao remover evento Google Calendar na anonimização LGPD (visit_id=%s, event_id=%s): %s',
+                visit.id,
+                event_id,
+                exc,
+            )
+            pending.append({
+                'visit_id': visit.id,
+                'google_event_id': event_id,
+                'reason': str(exc),
+            })
+
+    return {
+        'total_synced_events': total,
+        'removed': removed,
+        'pending': pending,
+        'status': 'completed' if not pending else 'pending_external_cleanup',
+    }

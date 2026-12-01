@@ -12,13 +12,20 @@ class Person(models.Model):
         ('investor', 'Investidor'),
         ('partner', 'Parceiro / Outro'),
     ]
+    LEGAL_BASIS_CHOICES = [
+        ('', 'Não informada'),
+        ('consent', 'Consentimento do Titular (Art. 7º, I)'),
+        ('contract_execution', 'Execução de Contrato / Procedimentos Preliminares (Art. 7º, V)'),
+        ('legitimate_interest', 'Legítimo Interesse (Art. 7º, IX)'),
+        ('legal_obligation', 'Cumprimento de Obrigação Legal (Art. 7º, II)'),
+    ]
 
     name = models.CharField(max_length=255, verbose_name='Nome Completo')
     email = models.EmailField(blank=True, null=True, verbose_name='E-mail')
     phone = models.CharField(max_length=50, blank=True, default='', verbose_name='Telefone / WhatsApp')
     secondary_phone = models.CharField(max_length=50, blank=True, null=True, verbose_name='Telefone Secundário')
     document = EncryptedCharField(max_length=255, blank=True, null=True, verbose_name='CPF / CNPJ')
-    cpf = models.CharField(max_length=20, blank=True, null=True, verbose_name='CPF')
+    cpf = EncryptedCharField(max_length=255, blank=True, null=True, verbose_name='CPF')
     profession = models.CharField(max_length=120, blank=True, null=True, verbose_name='Profissão')
     birth_date = models.DateField(blank=True, null=True, verbose_name='Data de Nascimento')
     client_type = models.CharField(max_length=20, choices=CLIENT_TYPES, default='buyer', blank=True, verbose_name='Tipo de Contato')
@@ -30,9 +37,11 @@ class Person(models.Model):
     notes = models.TextField(blank=True, null=True, verbose_name='Observações Gerais')
 
     # Rastreabilidade de Consentimento LGPD (Lei nº 13.709/2018)
-    lgpd_consent = models.BooleanField(default=True, verbose_name='Consentimento LGPD')
+    lgpd_consent = models.BooleanField(default=False, verbose_name='Consentimento LGPD')
     lgpd_consent_at = models.DateTimeField(null=True, blank=True, verbose_name='Data do Consentimento LGPD')
     lgpd_origin = models.CharField(max_length=100, blank=True, default='', verbose_name='Origem do Consentimento LGPD')
+    lgpd_legal_basis = models.CharField(max_length=40, choices=LEGAL_BASIS_CHOICES, blank=True, default='', verbose_name='Base Legal LGPD')
+    lgpd_revoked_at = models.DateTimeField(null=True, blank=True, verbose_name='Data da Revogação LGPD')
 
     created_at = models.DateTimeField(auto_now_add=True, verbose_name='Criado em')
     updated_at = models.DateTimeField(auto_now=True, verbose_name='Atualizado em')
@@ -48,7 +57,12 @@ class Person(models.Model):
     @property
     def masked_document(self) -> str:
         """Retorna o CPF/CNPJ mascarado para exibição segura."""
-        return mask_document(self.document)
+        return mask_document(self.document or self.cpf)
+
+    @property
+    def masked_cpf(self) -> str:
+        """Retorna o CPF mascarado para exibição segura."""
+        return mask_document(self.cpf or self.document)
 
     @property
     def is_anonymized(self) -> bool:

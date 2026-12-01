@@ -75,6 +75,8 @@ DEBUG = os.environ.get('DEBUG', 'False').strip().lower() in ('1', 'true', 'yes',
 SECRET_KEY = os.environ.get('SECRET_KEY', DEV_DEFAULT_SECRET_KEY)
 WEBHOOK_API_KEY = os.environ.get('WEBHOOK_API_KEY', DEV_DEFAULT_WEBHOOK_KEY)
 FIELD_ENCRYPTION_KEY = os.environ.get('FIELD_ENCRYPTION_KEY', '').strip()
+FIELD_ENCRYPTION_KEY_VERSION = os.environ.get('FIELD_ENCRYPTION_KEY_VERSION', 'v1').strip() or 'v1'
+FIELD_ENCRYPTION_KEYS = [k.strip() for k in os.environ.get('FIELD_ENCRYPTION_KEYS', '').split(',') if k.strip()]
 
 validate_production_secrets(DEBUG, SECRET_KEY, WEBHOOK_API_KEY)
 
@@ -103,6 +105,7 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'core.middleware.AuthenticatedNoStoreMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]

@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#01125B">
+    <title>Sem conexão - ImobiCRM</title>
+    <style>
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+        html, body {
+            height: 100%;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+            background-color: #F8FAFC;
+            color: #1E293B;
+            -webkit-font-smoothing: antialiased;
+        }
+        .wrapper {
+            min-height: 100%;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            padding: 1.5rem;
+        }
+        .card {
+            width: 100%;
+            max-width: 26rem;
+            background-color: #FFFFFF;
+            border: 1px solid #E2E8F0;
+            border-radius: 1rem;
+            overflow: hidden;
+            box-shadow: 0 4px 16px rgba(1, 18, 91, 0.08);
+            text-align: center;
+        }
+        .card-header {
+            background-color: #01125B;
+            color: #FFFFFF;
+            padding: 1.5rem;
+        }
+        .brand {
+            font-size: 1.25rem;
+            font-weight: 700;
+            letter-spacing: -0.02em;
+        }
+        .brand span {
+            color: #93C5FD;
+        }
+        .subtitle {
+            font-size: 0.7rem;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            color: rgba(255, 255, 255, 0.7);
+            margin-top: 0.25rem;
+        }
+        .card-body {
+            padding: 2rem 1.5rem;
+        }
+        .icon-circle {
+            width: 3.5rem;
+            height: 3.5rem;
+            margin: 0 auto 1.25rem;
+            border-radius: 9999px;
+            background-color: #F1F5F9;
+            color: #01125B;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        h1 {
+            font-size: 1.125rem;
+            font-weight: 700;
+            color: #0F172A;
+            margin-bottom: 0.5rem;
+        }
+        p {
+            font-size: 0.875rem;
+            line-height: 1.5;
+            color: #475569;
+            margin-bottom: 1.5rem;
+        }
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 0.5rem;
+            width: 100%;
+            background-color: #01125B;
+            color: #FFFFFF;
+            border: none;
+            border-radius: 0.75rem;
+            padding: 0.75rem 1.25rem;
+            font-size: 0.875rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: background-color 0.15s ease;
+        }
+        .btn:hover {
+            background-color: #021A80;
+        }
+        .btn:active {
+            background-color: #000D47;
+        }
+        .note {
+            margin-top: 1rem;
+            font-size: 0.75rem;
+            color: #64748B;
+        }
+    </style>
+</head>
+<body>
+    <main class="wrapper">
+        <section class="card" role="status" aria-live="polite">
+            <div class="card-header">
+                <div class="brand">Imobi<span>CRM</span></div>
+                <div class="subtitle">Gestão Imobiliária</div>
+            </div>
+            <div class="card-body">
+                <div class="icon-circle" aria-hidden="true">
+                    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <line x1="2" y1="2" x2="22" y2="22"></line>
+                        <path d="M8.5 16.5a5 5 0 0 1 7 0"></path>
+                        <path d="M2 8.82a15 15 0 0 1 4.17-2.65"></path>
+                        <path d="M10.66 5c4.01-.36 8.14.9 11.34 3.76"></path>
+                        <path d="M16.85 11.25a10 10 0 0 1 2.22 1.68"></path>
+                        <path d="M5 13a10 10 0 0 1 5.24-2.76"></path>
+                        <line x1="12" y1="20" x2="12.01" y2="20"></line>
+                    </svg>
+                </div>
+                <h1>Sem conexão com a internet</h1>
+                <p>
+                    Não foi possível conectar ao ImobiCRM no momento. Verifique sua rede Wi-Fi ou dados móveis e tente novamente.
+                </p>
+                <button type="button" class="btn" onclick="window.location.reload()">
+                    Tentar novamente
+                </button>
+                <p class="note">
+                    Por segurança e privacidade (LGPD), dados autenticados não ficam armazenados offline neste dispositivo.
+                </p>
+            </div>
+        </section>
+    </main>
+</body>
+</html>

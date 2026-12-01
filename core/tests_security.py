@@ -92,7 +92,7 @@ class SecurityHardeningLGPDTestCase(TestCase):
             transaction_type='buy',
             status='won',
             notes='Anotação confidencial do financiamento.',
-            closed_at=timezone.now() - timedelta(days=1),
+            closed_at=timezone.now(),
         )
 
         self.visit_a = PropertyVisit.objects.create(
@@ -115,6 +115,7 @@ class SecurityHardeningLGPDTestCase(TestCase):
             category='welcome',
             content='Olá {nome_cliente}',
             created_by=None,
+            is_global=True,
         )
         self.agent_a_tpl = WhatsAppTemplate.objects.create(
             title='Modelo Exclusivo Agente A',
@@ -1153,4 +1154,537 @@ class Phase1BSecurityTests(TestCase):
              patch.object(http.client.HTTPSConnection, 'getresponse', return_value=redirect_resp):
             with self.assertRaises(SSRFBlockedError):
                 fetch_and_extract_property('https://www.zapimoveis.com.br/imovel/redirect-ssrf/')
+
+
+class Phase2ALGPDComplianceTests(TestCase):
+    """Testes de aceitação da Fase 2A (A7-A9, A11-A12, M2, M13, M18)."""
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+
+        self.manager = User.objects.create_user(username='p2a_manager', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.manager, role='manager')
+
+        self.agent_a = User.objects.create_user(username='p2a_agent_a', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_a, role='agent')
+
+        self.agent_b = User.objects.create_user(username='p2a_agent_b', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_b, role='agent')
+
+        self.pipeline = Pipeline.objects.create(name='Funil Fase 2A', is_default=True)
+        self.stage_open = Stage.objects.create(pipeline=self.pipeline, name='1. Novo', order=1, stage_type='open')
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_a7_cpf_encrypted_in_db_masked_in_detail_api_and_audited_reveal(self):
+        person = Person.objects.create(
+            name='Titular CPF Sigiloso',
+            phone='(98) 98888-1122',
+            cpf='123.456.789-00',
+            document='123.456.789-00',
+            assigned_agent=self.agent_a,
+        )
+
+        with connection.cursor() as cur:
+            cur.execute("SELECT cpf, document FROM core_person WHERE id = %s", [person.id])
+            raw_cpf, raw_doc = cur.fetchone()
+
+        self.assertTrue(raw_cpf.startswith('enc::'))
+        self.assertTrue(raw_doc.startswith('enc::'))
+        self.assertNotIn('123.456.789-00', raw_cpf)
+
+        # Corretor vê CPF mascarado e NÃO pode revelar CPF completo mesmo com ?reveal_document=1
+        self.client.force_login(self.agent_a)
+        res_agent = self.client.get(reverse('contact_detail', kwargs={'pk': person.id}) + '?reveal_document=1')
+        self.assertEqual(res_agent.status_code, 200)
+        self.assertContains(res_agent, '***.456.789-**')
+        self.assertNotContains(res_agent, '123.456.789-00')
+
+        # Formulário de edição não despeja CPF cru em claro
+        res_edit_form = self.client.get(reverse('contact_edit', kwargs={'pk': person.id}))
+        self.assertEqual(res_edit_form.status_code, 200)
+        self.assertNotContains(res_edit_form, '123.456.789-00')
+        self.assertContains(res_edit_form, 'cpf_masked_present')
+
+        # API DRF retorna masked_cpf e omite cpf em claro
+        res_api = self.client.get(f'/api/persons/{person.id}/')
+        self.assertEqual(res_api.status_code, 200)
+        api_data = res_api.json()
+        self.assertEqual(api_data['masked_cpf'], '***.456.789-**')
+        self.assertNotIn('cpf', api_data)
+
+        # Gestor padrão também vê mascarado; com ?reveal_document=1 revela e gera auditoria
+        self.client.force_login(self.manager)
+        res_mgr_default = self.client.get(reverse('contact_detail', kwargs={'pk': person.id}))
+        self.assertContains(res_mgr_default, '***.456.789-**')
+        self.assertNotContains(res_mgr_default, '123.456.789-00')
+
+        res_mgr_reveal = self.client.get(reverse('contact_detail', kwargs={'pk': person.id}) + '?reveal_document=1')
+        self.assertContains(res_mgr_reveal, '123.456.789-00')
+        self.assertTrue(
+            SecurityAuditLog.objects.filter(
+                action='data_export',
+                target=f'Person #{person.id}',
+                user=self.manager,
+            ).exists()
+        )
+
+    def test_m2_key_rotation_reencryption_and_decryption_error_on_invalid_key(self):
+        from io import StringIO
+        from django.core.management import call_command
+        from core.crypto import DecryptionError
+
+        with override_settings(
+            FIELD_ENCRYPTION_KEYS=['chave-antiga-2025'],
+            FIELD_ENCRYPTION_KEY='chave-antiga-2025',
+            FIELD_ENCRYPTION_KEY_VERSION='v1',
+        ):
+            person = Person.objects.create(
+                name='Rotacao Chave',
+                phone='98991112233',
+                cpf='321.654.987-00',
+                document='321.654.987-00',
+                assigned_agent=self.agent_a,
+            )
+            with connection.cursor() as cur:
+                cur.execute("SELECT cpf FROM core_person WHERE id = %s", [person.id])
+                old_cipher = cur.fetchone()[0]
+            self.assertTrue(old_cipher.startswith('enc::v1::'))
+
+        # Sem a chave antiga, falha explicitamente com DecryptionError (nunca devolve o texto cifrado)
+        with override_settings(
+            FIELD_ENCRYPTION_KEYS=['chave-totalmente-errada'],
+            FIELD_ENCRYPTION_KEY='chave-totalmente-errada',
+            FIELD_ENCRYPTION_KEY_VERSION='v2',
+        ):
+            with self.assertRaises(DecryptionError):
+                decrypt_value(old_cipher)
+
+        # Com [nova, antiga], lê normalmente e o comando reencrypt_sensitive_fields migra para v2
+        with override_settings(
+            FIELD_ENCRYPTION_KEYS=['chave-nova-2026', 'chave-antiga-2025'],
+            FIELD_ENCRYPTION_KEY='chave-nova-2026',
+            FIELD_ENCRYPTION_KEY_VERSION='v2',
+        ):
+            self.assertEqual(decrypt_value(old_cipher), '321.654.987-00')
+            out = StringIO()
+            call_command('reencrypt_sensitive_fields', stdout=out)
+            self.assertIn('[APLICADO]', out.getvalue())
+            self.assertIn('0 falhas', out.getvalue())
+
+            with connection.cursor() as cur:
+                cur.execute("SELECT cpf FROM core_person WHERE id = %s", [person.id])
+                rotated_cipher = cur.fetchone()[0]
+            self.assertTrue(rotated_cipher.startswith('enc::v2::'))
+
+        # Agora apenas com a nova chave consegue ler os dados re-cifrados
+        with override_settings(
+            FIELD_ENCRYPTION_KEYS=['chave-nova-2026'],
+            FIELD_ENCRYPTION_KEY='chave-nova-2026',
+            FIELD_ENCRYPTION_KEY_VERSION='v2',
+        ):
+            person.refresh_from_db()
+            self.assertEqual(person.cpf, '321.654.987-00')
+
+    def test_a8_atomic_anonymization_scrubs_interactions_and_tracks_google_calendar(self):
+        from unittest.mock import MagicMock
+        from core.models import InteractionLog
+        from core.security import anonymize_person_lgpd
+
+        person = Person.objects.create(
+            name='Carlos Henrique Moura',
+            phone='(98) 98444-7788',
+            secondary_phone='(98) 3211-0099',
+            email='carlos.moura@exemplo.com',
+            cpf='444.555.666-77',
+            document='444.555.666-77',
+            profession='Engenheiro Civil',
+            assigned_agent=self.agent_a,
+            lgpd_consent=True,
+            lgpd_consent_at=timezone.now(),
+        )
+        lead = PropertyLead.objects.create(
+            title='Compra Apt - Carlos Henrique Moura (98 98444-7788)',
+            client=person,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+        log_msg = InteractionLog.objects.create(
+            lead=lead,
+            user=self.agent_a,
+            action_type='note',
+            content='Carlos Henrique Moura enviou CPF 444.555.666-77. Mensagem recebida: Me ligue no 98 98444-7788 ou carlos.moura@exemplo.com.',
+        )
+        prop = Property.objects.create(
+            code='A801',
+            title='Cobertura Teste A8',
+            sale_price=750000,
+            captured_by=self.agent_a,
+        )
+        visit = PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop,
+            agent=self.agent_a,
+            scheduled_date=timezone.now() + timedelta(days=2),
+            feedback_notes='Cliente Carlos adorou a vista',
+            proposal_details='Proposta para CPF 444.555.666-77',
+            google_event_id='gcal-evt-pending-1',
+        )
+        act = Activity.objects.create(
+            title='Ligar para Carlos Henrique Moura no 98 98444-7788',
+            description='Confirmar e-mail carlos.moura@exemplo.com',
+            due_date=timezone.now() + timedelta(hours=3),
+            assigned_to=self.agent_a,
+            lead=lead,
+        )
+
+        # Cenário 1: Falha na API do Google Calendar -> anonimização local persiste e status externo fica pendente
+        failing_service = MagicMock()
+        failing_service.events.return_value.delete.return_value.execute.side_effect = RuntimeError('API Google 503')
+        failing_integration = CalendarIntegration.objects.create(
+            user=self.agent_a,
+            google_connected=True,
+            google_access_token='tok-ok',
+            google_refresh_token='ref-ok',
+        )
+        with patch('core.calendar_sync.get_calendar_service_for_user', return_value=(failing_service, failing_integration)):
+            anonymize_person_lgpd(person, actor=self.manager)
+
+        person.refresh_from_db()
+        lead.refresh_from_db()
+        log_msg.refresh_from_db()
+        visit.refresh_from_db()
+        act.refresh_from_db()
+
+        self.assertEqual(person.name, f'Titular Anonimizado #{person.id}')
+        self.assertEqual(person.phone, '')
+        self.assertIsNone(person.cpf)
+        self.assertIsNone(person.email)
+        self.assertIsNotNone(person.lgpd_revoked_at)
+        for sensitive in ('Carlos Henrique Moura', '98444', '444.555.666-77', 'carlos.moura@exemplo.com', 'Me ligue'):
+            self.assertNotIn(sensitive, log_msg.content)
+            self.assertNotIn(sensitive, lead.title)
+            self.assertNotIn(sensitive, act.title)
+            self.assertNotIn(sensitive, act.description)
+        self.assertIsNone(visit.feedback_notes)
+        self.assertIsNone(visit.proposal_details)
+        self.assertEqual(person._lgpd_external_status['status'], 'pending_external_cleanup')
+        self.assertEqual(visit.google_event_id, 'gcal-evt-pending-1')
+        self.assertTrue(
+            SecurityAuditLog.objects.filter(
+                action='lgpd_anonymize',
+                target=f'Person #{person.id}',
+                details__icontains='pending_external_cleanup',
+            ).exists()
+        )
+
+        # Cenário 2: View emite warning quando limpeza externa do Google Calendar falha e success quando funciona
+        person2 = Person.objects.create(
+            name='Outro Titular Calendar',
+            phone='(98) 98777-6655',
+            assigned_agent=self.agent_a,
+        )
+        lead2 = PropertyLead.objects.create(
+            title='Lead Calendar Ok',
+            client=person2,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+        with patch('core.calendar_sync.sync_visit_to_google'):
+            visit2 = PropertyVisit.objects.create(
+                lead=lead2,
+                visit_property=prop,
+                agent=self.agent_a,
+                scheduled_date=timezone.now() + timedelta(days=3),
+                google_event_id='gcal-evt-ok-2',
+            )
+        ok_service = MagicMock()
+        self.client.force_login(self.manager)
+        with patch('core.calendar_sync.get_calendar_service_for_user', return_value=(ok_service, failing_integration)):
+            res_ok = self.client.post(
+                reverse('contact_anonymize_lgpd', kwargs={'pk': person2.id}),
+                follow=True,
+            )
+        self.assertEqual(res_ok.status_code, 200)
+        visit2.refresh_from_db()
+        self.assertIsNone(visit2.google_event_id)
+        ok_msgs = [str(m) for m in res_ok.context['messages']]
+        self.assertTrue(any('removidos do Google Calendar' in m or 'conformidade com a LGPD' in m for m in ok_msgs))
+
+    @override_settings(WEBHOOK_API_KEY='test-webhook-key-p2a')
+    def test_a9_affirmative_lgpd_consent_and_revocation_tracking(self):
+        # 1. Webhook com consent="false" ou lgpd_consent="false" salva False e lgpd_consent_at=None
+        res_wh1 = self.client.post(
+            reverse('webhook_lead_ingest'),
+            data=json.dumps({
+                'name': 'Lead Sem Consentimento',
+                'phone': '98981110001',
+                'consent': 'false',
+            }),
+            content_type='application/json',
+            HTTP_X_API_KEY='test-webhook-key-p2a',
+        )
+        self.assertEqual(res_wh1.status_code, 201)
+        p_wh1 = Person.objects.get(name='Lead Sem Consentimento')
+        self.assertFalse(p_wh1.lgpd_consent)
+        self.assertIsNone(p_wh1.lgpd_consent_at)
+
+        res_wh2 = self.client.post(
+            reverse('webhook_lead_ingest'),
+            data=json.dumps({
+                'name': 'Lead Com Consentimento',
+                'phone': '98981110002',
+                'lgpd_consent': 'true',
+            }),
+            content_type='application/json',
+            HTTP_X_API_KEY='test-webhook-key-p2a',
+        )
+        self.assertEqual(res_wh2.status_code, 201)
+        p_wh2 = Person.objects.get(name='Lead Com Consentimento')
+        self.assertTrue(p_wh2.lgpd_consent)
+        self.assertIsNotNone(p_wh2.lgpd_consent_at)
+        self.assertEqual(p_wh2.lgpd_legal_basis, 'consent')
+
+        # 2. Formulário de criação traz checkbox desmarcado por padrão e POST sem marcar salva False
+        self.client.force_login(self.agent_a)
+        res_form = self.client.get(reverse('contact_create'))
+        self.assertEqual(res_form.status_code, 200)
+        self.assertRegex(
+            res_form.content.decode('utf-8'),
+            r'<input[^>]*name="lgpd_consent"(?![^>]*checked)',
+        )
+
+        res_create = self.client.post(reverse('contact_create'), {
+            'name': 'Contato Sem Checkbox',
+            'phone': '98981110003',
+        })
+        self.assertEqual(res_create.status_code, 302)
+        p_no_chk = Person.objects.get(name='Contato Sem Checkbox')
+        self.assertFalse(p_no_chk.lgpd_consent)
+        self.assertIsNone(p_no_chk.lgpd_consent_at)
+
+        # 3. Revogação na edição registra lgpd_revoked_at
+        res_grant = self.client.post(reverse('contact_edit', kwargs={'pk': p_no_chk.id}), {
+            'name': p_no_chk.name,
+            'phone': p_no_chk.phone,
+            'lgpd_form_present': '1',
+            'lgpd_consent': 'on',
+            'lgpd_legal_basis': 'contract_execution',
+        })
+        self.assertEqual(res_grant.status_code, 302)
+        p_no_chk.refresh_from_db()
+        self.assertTrue(p_no_chk.lgpd_consent)
+        self.assertIsNotNone(p_no_chk.lgpd_consent_at)
+        self.assertEqual(p_no_chk.lgpd_legal_basis, 'contract_execution')
+        self.assertIsNone(p_no_chk.lgpd_revoked_at)
+
+        res_revoke = self.client.post(reverse('contact_edit', kwargs={'pk': p_no_chk.id}), {
+            'name': p_no_chk.name,
+            'phone': p_no_chk.phone,
+            'lgpd_form_present': '1',
+        })
+        self.assertEqual(res_revoke.status_code, 302)
+        p_no_chk.refresh_from_db()
+        self.assertFalse(p_no_chk.lgpd_consent)
+        self.assertIsNotNone(p_no_chk.lgpd_revoked_at)
+
+    def test_a12_excel_export_neutralizes_formula_injection_cells(self):
+        from io import BytesIO
+        from openpyxl import load_workbook
+        from core.services.report_exporter import export_report_xlsx
+
+        payloads = [
+            '=SUM(A1:A2)',
+            '+1+1',
+            '-2+3',
+            '@SUM(1,1)',
+            '\t=CMD()',
+            '  =HYPERLINK("http://evil.example","Clique")',
+        ]
+        report_data = {
+            'dataset_label': '=RelatorioPerigoso',
+            'columns': ['Nome', 'Observação'],
+            'col_types': ['text', 'text'],
+            'excel_rows': [[p, p] for p in payloads],
+            'rows': [[p, p] for p in payloads],
+            'total_count': len(payloads),
+            'filter_summary': ['=FILTER'],
+            'summary_cards': [{'label': '+KPI', 'value': '-99'}],
+        }
+        xlsx_bytes = export_report_xlsx(report_data, generated_by=self.manager)
+        wb = load_workbook(BytesIO(xlsx_bytes), data_only=False)
+        ws = wb.active
+
+        for row in ws.iter_rows():
+            for cell in row:
+                if cell.value not in (None, ''):
+                    self.assertNotEqual(cell.data_type, 'f', f'Fórmula ativa detectada em {cell.coordinate}: {cell.value}')
+                    if isinstance(cell.value, str) and cell.value in [f"'{p}" for p in payloads]:
+                        self.assertEqual(cell.data_type, 's')
+                        self.assertTrue(cell.value.startswith("'"))
+
+        # Verifica explicitamente que =SUM(A1:A2) foi neutralizada para texto
+        cell_values = [c.value for r in ws.iter_rows() for c in r if isinstance(c.value, str)]
+        self.assertIn("'=SUM(A1:A2)", cell_values)
+        self.assertNotIn("=SUM(A1:A2)", cell_values)
+
+    def test_m13_deleted_author_does_not_expose_private_whatsapp_template(self):
+        author = User.objects.create_user(username='p2a_deleted_author', password='StrongPassword!123')
+        UserProfile.objects.create(user=author, role='agent')
+
+        private_tpl = WhatsAppTemplate.objects.create(
+            title='Script Secreto Autor Removido',
+            category='proposal',
+            content='Mensagem privada {nome_cliente}',
+            created_by=author,
+            is_global=False,
+        )
+        person_b = Person.objects.create(
+            name='Cliente Agente B',
+            phone='98982223344',
+            assigned_agent=self.agent_b,
+        )
+        lead_b = PropertyLead.objects.create(
+            title='Lead B M13',
+            client=person_b,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_b,
+        )
+
+        # Exclui o autor (created_by passa para NULL via SET_NULL)
+        author.delete()
+        private_tpl.refresh_from_db()
+        self.assertIsNone(private_tpl.created_by)
+        self.assertFalse(private_tpl.is_global)
+
+        # Outro corretor NÃO vê e NÃO pode disparar este template órfão privado
+        self.client.force_login(self.agent_b)
+        res_list = self.client.get(reverse('whatsapp_template_list'))
+        self.assertEqual(res_list.status_code, 200)
+        self.assertNotContains(res_list, 'Script Secreto Autor Removido')
+
+        res_drawer = self.client.get(reverse('lead_detail_drawer', kwargs={'pk': lead_b.id}))
+        self.assertEqual(res_drawer.status_code, 200)
+        self.assertNotContains(res_drawer, 'Script Secreto Autor Removido')
+
+        res_send = self.client.get(
+            reverse('lead_template_message', kwargs={'lead_id': lead_b.id, 'template_id': private_tpl.id})
+        )
+        self.assertEqual(res_send.status_code, 404)
+
+    def test_m18_lgpd_portability_export_complete_inventory_and_manager_only(self):
+        from datetime import date
+        from core.models import InteractionLog
+
+        person = Person.objects.create(
+            name='Maria Portabilidade Completa',
+            email='maria.lgpd@exemplo.com',
+            phone='98983334455',
+            cpf='777.888.999-00',
+            document='777.888.999-00',
+            profession='Médica',
+            birth_date=date(1989, 7, 20),
+            notes='Prefere contato à tarde.',
+            assigned_agent=self.agent_a,
+            lgpd_consent=True,
+            lgpd_consent_at=timezone.now(),
+            lgpd_legal_basis='consent',
+        )
+        ClientPreference.objects.create(
+            person=person,
+            transaction_type='buy',
+            preferred_locations=['Calhau', 'Renascença'],
+            min_bedrooms=3,
+        )
+        prop_owned = Property.objects.create(
+            code='M18P',
+            title='Apartamento Próprio Maria',
+            neighborhood='Calhau',
+            sale_price=950000,
+            owner=person,
+            captured_by=self.agent_a,
+        )
+        lead = PropertyLead.objects.create(
+            title='Compra Alto Padrão',
+            client=person,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+        InteractionLog.objects.create(
+            lead=lead,
+            user=self.agent_a,
+            action_type='note',
+            content='Visita solicitada para sexta.',
+        )
+        PropertyVisit.objects.create(
+            lead=lead,
+            visit_property=prop_owned,
+            agent=self.agent_a,
+            scheduled_date=timezone.now() + timedelta(days=1),
+            feedback_notes='Gostou da planta.',
+        )
+        Activity.objects.create(
+            title='Enviar ficha do imóvel',
+            description='Encaminhar memorial descritivo.',
+            due_date=timezone.now() + timedelta(days=2),
+            assigned_to=self.agent_a,
+            lead=lead,
+        )
+
+        # Corretor comum recebe 403
+        self.client.force_login(self.agent_a)
+        res_forbidden = self.client.get(reverse('contact_export_lgpd', kwargs={'pk': person.id}))
+        self.assertEqual(res_forbidden.status_code, 403)
+
+        # Gestor recebe inventário completo
+        self.client.force_login(self.manager)
+        res_ok = self.client.get(reverse('contact_export_lgpd', kwargs={'pk': person.id}))
+        self.assertEqual(res_ok.status_code, 200)
+        data = res_ok.json()
+        self.assertEqual(data['birth_date'], '1989-07-20')
+        self.assertEqual(data['profession'], 'Médica')
+        self.assertEqual(data['masked_cpf'], '***.888.999-**')
+        self.assertEqual(data['lgpd_legal_basis'], 'consent')
+        self.assertIsNotNone(data['preferences'])
+        self.assertEqual(data['preferences']['preferred_locations'], ['Calhau', 'Renascença'])
+        self.assertEqual(data['leads_count'], 1)
+        self.assertEqual(len(data['leads']), 1)
+        self.assertEqual(len(data['interactions']), 1)
+        self.assertEqual(len(data['visits']), 1)
+        self.assertEqual(len(data['activities']), 1)
+        self.assertEqual(len(data['owned_properties']), 1)
+        self.assertEqual(data['owned_properties'][0]['code'], 'M18P')
+
+    def test_a11_pwa_scope_htmx_no_cache_and_logout_clear_site_data(self):
+        from pathlib import Path
+        from django.conf import settings as dj_settings
+
+        sw_path = Path(dj_settings.BASE_DIR) / 'static' / 'js' / 'sw.js'
+        sw_content = sw_path.read_text(encoding='utf-8')
+        self.assertNotIn("'/'", sw_content)
+        self.assertNotIn('"/"', sw_content)
+        self.assertIn('/static/offline.html', sw_content)
+        self.assertIn('imobicrm-static-v2', sw_content)
+        self.assertIn('CLEAR_AUTH_CACHES', sw_content)
+
+        self.client.force_login(self.agent_a)
+        res_contacts = self.client.get(reverse('contact_list'))
+        self.assertEqual(res_contacts.status_code, 200)
+        cache_header = res_contacts.headers.get('Cache-Control', '')
+        self.assertIn('no-store', cache_header)
+        self.assertContains(res_contacts, '"historyCacheSize": 0')
+        self.assertContains(res_contacts, 'hx-history="false"')
+
+        res_logout = self.client.get(reverse('crm_logout'))
+        self.assertEqual(res_logout.status_code, 302)
+        self.assertIn('no-store', res_logout.headers.get('Cache-Control', ''))
+        self.assertIn('"cache"', res_logout.headers.get('Clear-Site-Data', ''))
+        self.assertIn('"storage"', res_logout.headers.get('Clear-Site-Data', ''))
+
 

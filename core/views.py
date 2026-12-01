@@ -88,7 +88,7 @@ from .services.match_engine import (
     get_matching_leads_for_property,
     get_matching_properties_for_lead,
 )
-from .utils import format_brl, normalize_phone, parse_brl_decimal, parse_split_datetime
+from .utils import format_brl, normalize_phone, parse_brl_decimal, parse_split_datetime, parse_strict_bool
 
 
 # ==========================================
@@ -107,9 +107,13 @@ class PersonViewSet(viewsets.ModelViewSet):
         extra = {}
         if not is_user_manager(self.request.user):
             extra['assigned_agent'] = self.request.user
-        if serializer.validated_data.get('lgpd_consent', True) and not serializer.validated_data.get('lgpd_consent_at'):
-            extra['lgpd_consent_at'] = timezone.now()
+        lgpd_consent = bool(serializer.validated_data.get('lgpd_consent', False))
+        extra['lgpd_consent'] = lgpd_consent
+        if lgpd_consent:
+            if not serializer.validated_data.get('lgpd_consent_at'):
+                extra['lgpd_consent_at'] = timezone.now()
             extra['lgpd_origin'] = serializer.validated_data.get('lgpd_origin') or 'api_drf'
+            extra['lgpd_legal_basis'] = serializer.validated_data.get('lgpd_legal_basis') or 'consent'
         serializer.save(**extra)
 
     def perform_update(self, serializer):
@@ -118,6 +122,15 @@ class PersonViewSet(viewsets.ModelViewSet):
         extra = {}
         if not is_user_manager(self.request.user):
             extra['assigned_agent'] = serializer.instance.assigned_agent
+        prev_consent = serializer.instance.lgpd_consent
+        if 'lgpd_consent' in serializer.validated_data:
+            new_consent = bool(serializer.validated_data['lgpd_consent'])
+            if prev_consent and not new_consent:
+                extra['lgpd_revoked_at'] = timezone.now()
+            elif not prev_consent and new_consent:
+                extra['lgpd_revoked_at'] = None
+                if not serializer.validated_data.get('lgpd_consent_at') and not serializer.instance.lgpd_consent_at:
+                    extra['lgpd_consent_at'] = timezone.now()
         serializer.save(**extra)
 
     def perform_destroy(self, instance):
@@ -408,7 +421,7 @@ def lead_detail_drawer_view(request, pk):
 
     tpl_qs = WhatsAppTemplate.objects.filter(is_active=True)
     if not user_is_mgr:
-        tpl_qs = tpl_qs.filter(Q(created_by__isnull=True) | Q(created_by=request.user))
+        tpl_qs = tpl_qs.filter(Q(is_global=True) | Q(created_by=request.user))
     active_templates = tpl_qs.order_by('category', 'title')
 
     return render(request, 'kanban/partials/lead_drawer.html', {
@@ -628,8 +641,8 @@ def lead_quick_create_view(request):
                 name=client_name,
                 client_type='buyer' if transaction_type == 'buy' else 'renter',
                 assigned_agent=request.user,
-                lgpd_consent=True,
-                lgpd_consent_at=timezone.now(),
+                lgpd_consent=False,
+                lgpd_consent_at=None,
                 lgpd_origin=origin,
             )
 
@@ -679,7 +692,15 @@ def lead_anonymize_lgpd_view(request, pk):
 
     lead = get_object_or_404(PropertyLead.objects.select_related('client'), pk=pk)
     anonymize_person_lgpd(lead.client, actor=request.user, request=request)
-    messages.success(request, f'Titular vinculado ao negócio #{lead.id} anonimizado conforme a LGPD.')
+    ext_status = getattr(lead.client, '_lgpd_external_status', None)
+    if ext_status and (ext_status.get('status') == 'pending_external_cleanup' or ext_status.get('pending')):
+        messages.warning(
+            request,
+            f'Os dados locais do titular vinculado ao negócio #{lead.id} foram anonimizados conforme a LGPD, '
+            'porém há eventos pendentes de remoção no Google Calendar.',
+        )
+    else:
+        messages.success(request, f'Titular vinculado ao negócio #{lead.id} anonimizado conforme a LGPD.')
     return redirect('kanban')
 
 
@@ -1091,8 +1112,8 @@ def property_quick_create_view(request):
                     name=owner_name or 'Proprietário a Identificar',
                     client_type='owner',
                     assigned_agent=request.user,
-                    lgpd_consent=True,
-                    lgpd_consent_at=timezone.now(),
+                    lgpd_consent=False,
+                    lgpd_consent_at=None,
                     lgpd_origin='captacao_rapida',
                 )
 
@@ -1938,14 +1959,17 @@ def lead_webhook_ingest_view(request):
             client = find_person_by_phone(phone)
 
     if client is None:
+        raw_consent = data.get('lgpd_consent') if 'lgpd_consent' in data else data.get('consent')
+        has_consent = parse_strict_bool(raw_consent, default=False)
         client = Person.objects.create(
             phone=normalized_phone or f"sem-fone-{uuid.uuid4().hex[:8]}",
             name=name,
             email=email or None,
             client_type='buyer' if transaction_type == 'buy' else 'renter',
             assigned_agent=assigned_agent,
-            lgpd_consent=bool(data.get('lgpd_consent', True)),
-            lgpd_consent_at=timezone.now(),
+            lgpd_consent=has_consent,
+            lgpd_consent_at=timezone.now() if has_consent else None,
+            lgpd_legal_basis='consent' if has_consent else '',
             lgpd_origin=f'webhook:{origin}',
         )
 
@@ -2105,7 +2129,7 @@ def whatsapp_template_list_view(request):
     user_is_mgr = is_user_manager(request.user)
     templates_qs = WhatsAppTemplate.objects.all()
     if not user_is_mgr:
-        templates_qs = templates_qs.filter(Q(created_by__isnull=True) | Q(created_by=request.user))
+        templates_qs = templates_qs.filter(Q(is_global=True) | Q(created_by=request.user))
 
     contacts_qs = get_accessible_persons_qs(request.user).exclude(phone='')
     templates_list = list(templates_qs.order_by('category', 'title'))
@@ -2118,6 +2142,7 @@ def whatsapp_template_list_view(request):
                 'category': tpl.category,
                 'content': tpl.content,
                 'is_active': tpl.is_active,
+                'is_global': tpl.is_global,
             }
             for tpl in templates_list
         ],
@@ -2143,6 +2168,10 @@ def whatsapp_template_save_view(request):
         category = raw_category if raw_category in valid_categories else 'welcome'
         content = request.POST.get('content', '')
         is_active = 'is_active' in request.POST or request.POST.get('is_active') == 'true'
+        requested_global = bool(
+            is_user_manager(request.user)
+            and parse_strict_bool(request.POST.get('is_global'), default=False)
+        )
 
         if not title:
             messages.error(request, 'O título do modelo é obrigatório.')
@@ -2162,6 +2191,8 @@ def whatsapp_template_save_view(request):
             tpl.category = category
             tpl.content = content
             tpl.is_active = is_active
+            if is_user_manager(request.user) and 'is_global' in request.POST:
+                tpl.is_global = requested_global
             tpl.save()
             messages.success(request, f'Modelo "{tpl.title}" atualizado com sucesso!')
         else:
@@ -2170,6 +2201,7 @@ def whatsapp_template_save_view(request):
                 category=category,
                 content=content,
                 created_by=request.user,
+                is_global=requested_global,
                 is_active=is_active,
             )
             messages.success(request, f'Modelo "{tpl.title}" cadastrado com sucesso!')
@@ -2205,7 +2237,7 @@ def lead_template_message_view(request, lead_id, template_id):
         raise Http404("Lead não encontrado na sua carteira.")
 
     template = get_object_or_404(WhatsAppTemplate, pk=template_id)
-    if not is_user_manager(request.user) and template.created_by_id not in (None, request.user.id):
+    if not is_user_manager(request.user) and not template.is_global and template.created_by_id != request.user.id:
         raise Http404("Modelo não encontrado.")
 
     wa_url = template.render_url(lead, agent=request.user)
@@ -2251,10 +2283,15 @@ def contact_list_view(request):
         q_digits = re.sub(r'\D', '', q)
         matched_doc_ids = []
         if len(q_digits) >= 3:
-            for person_obj in base_qs.exclude(document__isnull=True).exclude(document=''):
+            for person_obj in base_qs.filter(Q(document__isnull=False) | Q(cpf__isnull=False)):
                 doc_plain = person_obj.document or ''
+                cpf_plain = person_obj.cpf or ''
                 doc_digits = re.sub(r'\D', '', doc_plain)
-                if q.lower() in doc_plain.lower() or q_digits in doc_digits:
+                cpf_digits = re.sub(r'\D', '', cpf_plain)
+                if (
+                    (doc_plain and (q.lower() in doc_plain.lower() or q_digits in doc_digits))
+                    or (cpf_plain and (q.lower() in cpf_plain.lower() or q_digits in cpf_digits))
+                ):
                     matched_doc_ids.append(person_obj.id)
 
         qs = base_qs.filter(
@@ -2298,10 +2335,13 @@ def contact_create_view(request):
         agent_id = request.POST.get('assigned_agent') or None
         lgpd_origin = (request.POST.get('lgpd_origin') or request.POST.get('origin') or '').strip()
 
-        if 'lgpd_form_present' in request.POST:
-            lgpd_consent = 'lgpd_consent' in request.POST
+        lgpd_consent = parse_strict_bool(request.POST.get('lgpd_consent'), default=False)
+        raw_basis = (request.POST.get('lgpd_legal_basis') or '').strip()
+        valid_bases = dict(Person.LEGAL_BASIS_CHOICES)
+        if raw_basis in valid_bases and raw_basis:
+            lgpd_legal_basis = raw_basis
         else:
-            lgpd_consent = True
+            lgpd_legal_basis = 'consent' if lgpd_consent else ''
 
         if not name or not phone:
             messages.error(request, 'Nome e telefone são obrigatórios.')
@@ -2326,6 +2366,7 @@ def contact_create_view(request):
             assigned_agent=agent,
             lgpd_consent=lgpd_consent,
             lgpd_consent_at=timezone.now() if lgpd_consent else None,
+            lgpd_legal_basis=lgpd_legal_basis,
             lgpd_origin=lgpd_origin,
         )
         messages.success(request, f'Contato "{person.name}" cadastrado com sucesso.')
@@ -2341,6 +2382,8 @@ def contact_create_view(request):
         'origin_choices': PropertyLead.ORIGIN_CHOICES,
         'selected_origin': 'manual',
         'origin_is_custom': False,
+        'legal_basis_choices': Person.LEGAL_BASIS_CHOICES,
+        'selected_legal_basis': '',
     })
 
 
@@ -2379,8 +2422,20 @@ def contact_edit_view(request, pk):
         person.phone = phone
         person.email = request.POST.get('email', '').strip() or None
         person.secondary_phone = request.POST.get('secondary_phone', '').strip() or None
-        person.document = request.POST.get('document', '').strip() or None
-        if 'cpf' in request.POST:
+        if request.POST.get('document_masked_present') == '1':
+            if parse_strict_bool(request.POST.get('clear_document'), default=False):
+                person.document = None
+            elif raw_doc := request.POST.get('document', '').strip():
+                person.document = raw_doc
+        elif 'document' in request.POST:
+            person.document = request.POST.get('document', '').strip() or None
+
+        if request.POST.get('cpf_masked_present') == '1':
+            if parse_strict_bool(request.POST.get('clear_cpf'), default=False):
+                person.cpf = None
+            elif raw_cpf := request.POST.get('cpf', '').strip():
+                person.cpf = raw_cpf
+        elif 'cpf' in request.POST:
             person.cpf = request.POST.get('cpf', '').strip() or None
         if 'profession' in request.POST:
             person.profession = request.POST.get('profession', '').strip() or None
@@ -2397,11 +2452,21 @@ def contact_edit_view(request, pk):
             agent_id = request.POST.get('assigned_agent') or None
             person.assigned_agent = User.objects.filter(pk=agent_id).first() if agent_id else None
 
-        if 'lgpd_form_present' in request.POST:
-            new_consent = 'lgpd_consent' in request.POST
-            if new_consent and not person.lgpd_consent_at:
+        prev_consent = person.lgpd_consent
+        if 'lgpd_form_present' in request.POST or 'lgpd_consent' in request.POST:
+            new_consent = parse_strict_bool(request.POST.get('lgpd_consent'), default=False)
+            if not prev_consent and new_consent:
                 person.lgpd_consent_at = timezone.now()
+                person.lgpd_revoked_at = None
+            elif prev_consent and not new_consent:
+                person.lgpd_revoked_at = timezone.now()
             person.lgpd_consent = new_consent
+
+        if 'lgpd_legal_basis' in request.POST:
+            raw_basis = (request.POST.get('lgpd_legal_basis') or '').strip()
+            valid_bases = dict(Person.LEGAL_BASIS_CHOICES)
+            if raw_basis == '' or raw_basis in valid_bases:
+                person.lgpd_legal_basis = raw_basis
 
         if 'lgpd_origin' in request.POST or 'origin' in request.POST:
             person.lgpd_origin = (request.POST.get('lgpd_origin') or request.POST.get('origin') or '').strip()
@@ -2423,6 +2488,8 @@ def contact_edit_view(request, pk):
         'origin_choices': PropertyLead.ORIGIN_CHOICES,
         'selected_origin': selected_origin,
         'origin_is_custom': origin_is_custom,
+        'legal_basis_choices': Person.LEGAL_BASIS_CHOICES,
+        'selected_legal_basis': person.lgpd_legal_basis or '',
     })
 
 
@@ -2443,6 +2510,18 @@ def contact_detail_view(request, pk):
         raise Http404("Contato não encontrado na sua carteira.")
 
     user_is_mgr = is_user_manager(request.user)
+    revealed_document = None
+    revealed_cpf = None
+    if user_is_mgr and request.GET.get('reveal_document') == '1':
+        revealed_document = person.document
+        revealed_cpf = person.cpf
+        log_security_event(
+            action='data_export',
+            target=f'Person #{person.id}',
+            details='Visualização explícita de CPF/documento completo autorizada a gestor.',
+            request=request,
+        )
+
     leads_qs = person.leads.select_related('stage', 'pipeline')
     owned_qs = person.owned_properties.all()
     if not user_is_mgr:
@@ -2458,6 +2537,8 @@ def contact_detail_view(request, pk):
         'owned': owned_qs[:20],
         'is_manager': user_is_mgr,
         'contact_origin_label': _get_origin_label(person.lgpd_origin),
+        'revealed_document': revealed_document,
+        'revealed_cpf': revealed_cpf,
     })
 
 
@@ -2522,7 +2603,15 @@ def contact_anonymize_lgpd_view(request, pk):
 
     person = get_object_or_404(Person, pk=pk)
     anonymize_person_lgpd(person, actor=request.user, request=request)
-    messages.success(request, f'Titular #{person.id} anonimizado com sucesso em conformidade com a LGPD.')
+    ext_status = getattr(person, '_lgpd_external_status', None)
+    if ext_status and (ext_status.get('status') == 'pending_external_cleanup' or ext_status.get('pending')):
+        messages.warning(
+            request,
+            f'Os dados locais do titular #{person.id} foram anonimizados conforme a LGPD, '
+            'porém há eventos pendentes de remoção no Google Calendar.',
+        )
+    else:
+        messages.success(request, f'Titular #{person.id} anonimizado com sucesso em conformidade com a LGPD.')
     return redirect('contact_detail', pk=person.id)
 
 
@@ -2539,7 +2628,18 @@ def contact_export_lgpd_view(request, pk):
         )
         return HttpResponseForbidden('Apenas administradores/gestores podem exportar dados de titulares.')
 
-    person = get_object_or_404(Person.objects.prefetch_related('leads'), pk=pk)
+    person = get_object_or_404(
+        Person.objects.select_related('assigned_agent').prefetch_related(
+            'leads__stage',
+            'leads__pipeline',
+            'leads__agent',
+            'leads__interactions__user',
+            'leads__visits__visit_property',
+            'leads__activities__assigned_to',
+            'owned_properties',
+        ),
+        pk=pk,
+    )
     log_security_event(
         action='data_export',
         target=f'Person #{person.id}',
@@ -2547,19 +2647,119 @@ def contact_export_lgpd_view(request, pk):
         request=request,
     )
 
+    try:
+        prefs = person.preferences
+    except ClientPreference.DoesNotExist:
+        prefs = None
+
+    preferences_data = None
+    if prefs is not None:
+        preferences_data = {
+            'transaction_type': prefs.transaction_type,
+            'property_types': prefs.property_types,
+            'preferred_locations': prefs.preferred_locations,
+            'min_price': str(prefs.min_price) if prefs.min_price is not None else None,
+            'max_price': str(prefs.max_price) if prefs.max_price is not None else None,
+            'payment_method': prefs.payment_method,
+            'min_bedrooms': prefs.min_bedrooms,
+            'min_suites': prefs.min_suites,
+            'min_parking_spaces': prefs.min_parking_spaces,
+            'min_area_m2': str(prefs.min_area_m2) if prefs.min_area_m2 is not None else None,
+            'pets_allowed': prefs.pets_allowed,
+            'gourmet_balcony': prefs.gourmet_balcony,
+            'pool_or_leisure': prefs.pool_or_leisure,
+            'morning_sun': prefs.morning_sun,
+            'elevator': prefs.elevator,
+            'notes': prefs.notes,
+        }
+
+    leads_list = list(person.leads.all())
+    leads_data = []
+    interactions_data = []
+    visits_data = []
+    activities_data = []
+
+    for lead in leads_list:
+        leads_data.append({
+            'id': lead.id,
+            'title': lead.title,
+            'pipeline': lead.pipeline.name if lead.pipeline else None,
+            'stage': lead.stage.name if lead.stage else None,
+            'transaction_type': lead.transaction_type,
+            'property_type': lead.property_type,
+            'budget': str(lead.budget) if lead.budget is not None else None,
+            'origin': lead.origin,
+            'agent': (lead.agent.get_full_name() or lead.agent.username) if lead.agent else None,
+            'created_at': lead.created_at.isoformat(),
+        })
+        for interaction in lead.interactions.all():
+            interactions_data.append({
+                'id': interaction.id,
+                'lead_id': lead.id,
+                'action_type': interaction.action_type,
+                'content': interaction.content,
+                'author': (interaction.user.get_full_name() or interaction.user.username) if interaction.user else None,
+                'created_at': interaction.created_at.isoformat(),
+            })
+        for visit in lead.visits.all():
+            visits_data.append({
+                'id': visit.id,
+                'lead_id': lead.id,
+                'property_code': visit.visit_property.code if visit.visit_property else None,
+                'property_title': visit.visit_property.title if visit.visit_property else None,
+                'scheduled_date': visit.scheduled_date.isoformat() if visit.scheduled_date else None,
+                'status': visit.status,
+                'feedback_notes': visit.feedback_notes,
+                'proposal_details': visit.proposal_details,
+                'key_notes': visit.key_notes,
+            })
+        for activity in lead.activities.all():
+            activities_data.append({
+                'id': activity.id,
+                'lead_id': lead.id,
+                'title': activity.title,
+                'description': activity.description,
+                'due_date': activity.due_date.isoformat() if activity.due_date else None,
+                'is_completed': activity.is_completed,
+            })
+
+    owned_properties_data = [
+        {
+            'id': prop.id,
+            'code': prop.code,
+            'title': prop.title,
+            'neighborhood': prop.neighborhood,
+            'status': prop.status,
+        }
+        for prop in person.owned_properties.all()
+    ]
+
     payload = {
         'id': person.id,
         'name': person.name,
         'email': person.email,
         'phone': person.phone,
         'secondary_phone': person.secondary_phone,
+        'masked_cpf': person.masked_cpf,
         'masked_document': person.masked_document,
+        'profession': person.profession,
+        'birth_date': person.birth_date.isoformat() if person.birth_date else None,
         'client_type': person.get_client_type_display(),
+        'notes': person.notes,
         'lgpd_consent': person.lgpd_consent,
         'lgpd_consent_at': person.lgpd_consent_at.isoformat() if person.lgpd_consent_at else None,
+        'lgpd_revoked_at': person.lgpd_revoked_at.isoformat() if person.lgpd_revoked_at else None,
+        'lgpd_legal_basis': person.lgpd_legal_basis,
         'lgpd_origin': person.lgpd_origin,
         'created_at': person.created_at.isoformat(),
-        'leads_count': person.leads.count(),
+        'updated_at': person.updated_at.isoformat(),
+        'preferences': preferences_data,
+        'leads_count': len(leads_list),
+        'leads': leads_data,
+        'interactions': interactions_data,
+        'visits': visits_data,
+        'activities': activities_data,
+        'owned_properties': owned_properties_data,
     }
     response = JsonResponse(payload, json_dumps_params={'ensure_ascii': False, 'indent': 2})
     response['Content-Disposition'] = f'attachment; filename="titular-{person.id}-lgpd.json"'
@@ -2626,7 +2826,11 @@ def crm_login_view(request):
 def crm_logout_view(request):
     logout(request)
     messages.success(request, 'Você saiu da conta.')
-    return redirect('crm_login')
+    response = redirect('crm_login')
+    response['Cache-Control'] = 'no-store, no-cache, must-revalidate, private, max-age=0'
+    response['Pragma'] = 'no-cache'
+    response['Clear-Site-Data'] = '"cache", "storage"'
+    return response
 
 
 def google_login_start(request):
