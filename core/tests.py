@@ -563,18 +563,19 @@ class DashboardAnalyticsTestCase(TestCase):
     """Testes Automatizados para a Fase 6: Painel de Indicadores & BI"""
     def setUp(self):
         self.client = Client()
+        self.team = Team.objects.create(name='Equipe BI Principal', is_active=True)
 
         # Gestor
         self.manager = User.objects.create_user(username='gestor_bi', password='123', first_name='Carlos Gestor')
-        UserProfile.objects.create(user=self.manager, role='manager', monthly_goal=1000000.00)
+        UserProfile.objects.create(user=self.manager, role='manager', team=self.team, monthly_goal=1000000.00)
 
         # Corretor 1
         self.agent1 = User.objects.create_user(username='corretor1', password='123', first_name='Lucas Corretor')
-        UserProfile.objects.create(user=self.agent1, role='agent', monthly_goal=500000.00)
+        UserProfile.objects.create(user=self.agent1, role='agent', team=self.team, monthly_goal=500000.00)
 
         # Corretor 2
         self.agent2 = User.objects.create_user(username='corretor2', password='123', first_name='Ana Corretora')
-        UserProfile.objects.create(user=self.agent2, role='agent', monthly_goal=400000.00)
+        UserProfile.objects.create(user=self.agent2, role='agent', team=self.team, monthly_goal=400000.00)
 
         self.pipeline = Pipeline.objects.create(name='Vendas', is_default=True)
         self.stage_lead = Stage.objects.create(pipeline=self.pipeline, name='1. Novo Lead', order=1, stage_type='open')
@@ -699,6 +700,123 @@ class DashboardAnalyticsTestCase(TestCase):
 
         lost_labels = json.loads(response.context['lost_reasons_labels_json'])
         self.assertIn('Preço acima do orçamento', lost_labels)
+
+    def test_dashboard_ranking_isolates_by_team_and_explicit_share_permission(self):
+        """Ranking exibe apenas membros da mesma equipe ativa, contas com share_ranking_metrics=True e o próprio usuário."""
+        other_team = Team.objects.create(name='Equipe BI Externa', is_active=True)
+        inactive_team = Team.objects.create(name='Equipe BI Inativa', is_active=False)
+
+        outsider_private = User.objects.create_user(
+            username='corretor_ext_priv',
+            password='123',
+            first_name='Bruno Externo Privado',
+        )
+        UserProfile.objects.create(
+            user=outsider_private,
+            role='agent',
+            team=other_team,
+            share_ranking_metrics=False,
+            monthly_goal=300000.00,
+        )
+
+        outsider_shared = User.objects.create_user(
+            username='corretor_ext_shared',
+            password='123',
+            first_name='Paula Externa Compartilhada',
+        )
+        UserProfile.objects.create(
+            user=outsider_shared,
+            role='agent',
+            team=other_team,
+            share_ranking_metrics=True,
+            monthly_goal=350000.00,
+        )
+
+        no_team_private = User.objects.create_user(
+            username='corretor_sem_equipe',
+            password='123',
+            first_name='Rafael Sem Equipe',
+        )
+        UserProfile.objects.create(
+            user=no_team_private,
+            role='agent',
+            team=None,
+            share_ranking_metrics=False,
+        )
+
+        inactive_team_agent = User.objects.create_user(
+            username='corretor_eq_inativa',
+            password='123',
+            first_name='Juliana Equipe Inativa',
+        )
+        UserProfile.objects.create(
+            user=inactive_team_agent,
+            role='agent',
+            team=inactive_team,
+            share_ranking_metrics=False,
+        )
+
+        # Manager sem equipe não deve ver membros de outras equipes sem permissão explícita
+        manager_no_team = User.objects.create_user(
+            username='gestor_sem_equipe',
+            password='123',
+            first_name='Marcos Gestor Isolado',
+        )
+        UserProfile.objects.create(user=manager_no_team, role='manager', team=None)
+
+        PropertyLead.objects.create(
+            title='Venda Externa Privada',
+            client=self.client3,
+            pipeline=self.pipeline,
+            stage=self.stage_won,
+            agent=outsider_private,
+            transaction_type='buy',
+            budget=900000.00,
+            closed_value=Decimal('900000.00'),
+            status='won',
+            closed_at=timezone.now(),
+        )
+        PropertyLead.objects.create(
+            title='Venda Externa Compartilhada',
+            client=self.client3,
+            pipeline=self.pipeline,
+            stage=self.stage_won,
+            agent=outsider_shared,
+            transaction_type='buy',
+            budget=450000.00,
+            closed_value=Decimal('450000.00'),
+            status='won',
+            closed_at=timezone.now(),
+        )
+
+        # Gestor da equipe principal vê sua equipe + outsider_shared no ranking, nunca outsider_private / no_team / inactive_team
+        self.client.force_login(self.manager)
+        res_team_mgr = self.client.get(reverse('dashboard'))
+        self.assertEqual(res_team_mgr.status_code, 200)
+        ranking_usernames = {row['agent'].username for row in res_team_mgr.context['agents_ranking']}
+        self.assertEqual(
+            ranking_usernames,
+            {'gestor_bi', 'corretor1', 'corretor2', 'corretor_ext_shared'},
+        )
+        team_html = res_team_mgr.content.decode('utf-8')
+        team_ranking_html = team_html[team_html.index('Ranking & Produtividade da Equipe de Vendas'):]
+        self.assertIn('Lucas Corretor', team_ranking_html)
+        self.assertIn('Paula Externa Compartilhada', team_ranking_html)
+        self.assertNotIn('Bruno Externo Privado', team_ranking_html)
+        self.assertNotIn('Rafael Sem Equipe', team_ranking_html)
+        self.assertNotIn('Juliana Equipe Inativa', team_ranking_html)
+
+        # Gestor sem equipe vê apenas a si mesmo + contas com share_ranking_metrics=True no ranking
+        self.client.force_login(manager_no_team)
+        res_no_team_mgr = self.client.get(reverse('dashboard'))
+        self.assertEqual(res_no_team_mgr.status_code, 200)
+        no_team_usernames = {row['agent'].username for row in res_no_team_mgr.context['agents_ranking']}
+        self.assertEqual(no_team_usernames, {'gestor_sem_equipe', 'corretor_ext_shared'})
+        no_team_html = res_no_team_mgr.content.decode('utf-8')
+        no_team_ranking_html = no_team_html[no_team_html.index('Ranking & Produtividade da Equipe de Vendas'):]
+        self.assertIn('Paula Externa Compartilhada', no_team_ranking_html)
+        self.assertNotIn('Bruno Externo Privado', no_team_ranking_html)
+        self.assertNotIn('Lucas Corretor', no_team_ranking_html)
 
 
 @override_settings(WEBHOOK_API_KEY='test_webhook_key')

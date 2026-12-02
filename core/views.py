@@ -86,6 +86,7 @@ from .security import (
     get_accessible_persons_qs,
     get_accessible_properties_qs,
     get_permitted_owners_qs,
+    get_ranking_visible_users_qs,
     get_safe_redirect_url,
     get_user_team_id,
     get_visible_properties_for_user,
@@ -2777,9 +2778,11 @@ def dashboard_view(request):
     all_agents = list(User.objects.filter(is_active=True).select_related('profile').order_by('first_name', 'username'))
     agents_ranking = []
     if is_manager:
+        ranking_users = list(get_ranking_visible_users_qs(user))
+        ranking_user_ids = [ag.id for ag in ranking_users]
         lead_stats_by_agent = {
             row['agent_id']: row
-            for row in PropertyLead.objects.filter(agent__isnull=False).values('agent_id').annotate(
+            for row in PropertyLead.objects.filter(agent_id__in=ranking_user_ids).values('agent_id').annotate(
                 active=Count('id', filter=Q(status='open')),
                 vgv_won=Sum('closed_value', filter=won_realized_month_q),
                 won_count=Count('id', filter=Q(status='won')),
@@ -2789,13 +2792,13 @@ def dashboard_view(request):
         visit_stats_by_agent = {
             row['agent_id']: row['cnt']
             for row in PropertyVisit.objects.filter(
-                agent__isnull=False,
+                agent_id__in=ranking_user_ids,
                 status='completed',
                 scheduled_date__gte=start_of_month,
             ).values('agent_id').annotate(cnt=Count('id'))
         }
 
-        for ag in all_agents:
+        for ag in ranking_users:
             ag_stats = lead_stats_by_agent.get(ag.id, {})
             ag_active = ag_stats.get('active', 0) or 0
             ag_visits_month = visit_stats_by_agent.get(ag.id, 0) or 0

@@ -46,6 +46,11 @@ class UserProfile(models.Model):
         verbose_name='Google OIDC Subject (sub)',
     )
     is_approved = models.BooleanField(default=True, verbose_name='Aprovado para Operação / Roleta')
+    share_ranking_metrics = models.BooleanField(
+        default=False,
+        db_default=False,
+        verbose_name='Compartilhar Produtividade no Ranking',
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

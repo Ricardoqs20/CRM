@@ -10,6 +10,7 @@ import threading
 import time
 from datetime import datetime, timezone as dt_timezone
 from django.conf import settings
+from django.contrib.auth.models import User
 from django.core.cache import cache, caches
 from django.core.cache.backends.db import DatabaseCache
 from django.db import IntegrityError, OperationalError, connections, models, router, transaction
@@ -599,6 +600,33 @@ def get_visible_properties_for_user(user):
     if is_user_manager(user):
         return get_accessible_properties_qs(user, scope='all')
     return get_accessible_properties_qs(user, scope='mine_and_team')
+
+
+def get_ranking_visible_users_qs(user):
+    """
+    Retorna QuerySet de usuários ativos visíveis no ranking de produtividade
+    de vendas: apenas usuários da mesma equipe ativa do usuário logado,
+    contas com permissão explícita de compartilhamento (share_ranking_metrics=True)
+    ou o próprio usuário logado.
+    """
+    if not user or not getattr(user, 'is_authenticated', False):
+        return User.objects.none()
+
+    team_id = get_user_team_id(user)
+    visibility_q = Q(pk=user.pk) | Q(profile__share_ranking_metrics=True)
+    if team_id is not None:
+        visibility_q |= Q(
+            profile__team_id=team_id,
+            profile__team__is_active=True,
+        )
+
+    return (
+        User.objects.filter(is_active=True)
+        .filter(visibility_q)
+        .select_related('profile', 'profile__team')
+        .distinct()
+        .order_by('first_name', 'username')
+    )
 
 
 def can_view_property(user, prop: Property) -> bool:

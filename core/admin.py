@@ -57,8 +57,8 @@ class TeamAdmin(ManagerOnlyAdminMixin, admin.ModelAdmin):
 
 @admin.register(UserProfile)
 class UserProfileAdmin(ManagerOnlyAdminMixin, admin.ModelAdmin):
-    list_display = ['user', 'role', 'team', 'is_approved', 'google_sub', 'creci', 'phone', 'created_at']
-    list_filter = ['role', 'team', 'is_approved']
+    list_display = ['user', 'role', 'team', 'is_approved', 'share_ranking_metrics', 'google_sub', 'creci', 'phone', 'created_at']
+    list_filter = ['role', 'team', 'is_approved', 'share_ranking_metrics']
     search_fields = ['user__username', 'user__first_name', 'user__last_name', 'creci', 'phone']
 
 
