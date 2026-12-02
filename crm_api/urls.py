@@ -121,6 +121,7 @@ urlpatterns = [
 
     # Admin & REST API
     path('admin/', admin.site.urls),
+    path('payments/', include('payments.urls')),
     path('api/properties/next-code/', property_next_code_view, name='property_next_code'),
     path('api/', include(router.urls)),
     path('api/selectors/leads/', selector_leads_search_view, name='selector_leads_search'),

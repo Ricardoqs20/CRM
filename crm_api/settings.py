@@ -1,3 +1,4 @@
+from decimal import Decimal, InvalidOperation
 import os
 from pathlib import Path
 from django.core.exceptions import ImproperlyConfigured
@@ -124,6 +125,7 @@ INSTALLED_APPS = [
     'django.contrib.staticfiles',
     'rest_framework',
     'core',
+    'payments',
 ]
 
 MIDDLEWARE = [
@@ -371,3 +373,32 @@ LOGOUT_REDIRECT_URL = '/login/'
 GOOGLE_CLIENT_ID = os.environ.get('GOOGLE_CLIENT_ID', '').strip()
 GOOGLE_CLIENT_SECRET = os.environ.get('GOOGLE_CLIENT_SECRET', '').strip()
 GOOGLE_REDIRECT_URI = os.environ.get('GOOGLE_REDIRECT_URI', '').strip()
+
+# Credenciais Mercado Pago (Checkout Bricks e Assinaturas)
+MP_PUBLIC_KEY = os.environ.get('MP_PUBLIC_KEY', '').strip()
+MP_ACCESS_TOKEN = os.environ.get('MP_ACCESS_TOKEN', '').strip()
+MP_WEBHOOK_SECRET = os.environ.get('MP_WEBHOOK_SECRET', '').strip()
+
+
+def _parse_decimal_env(name: str, default: str) -> Decimal:
+    raw = os.environ.get(name, default).strip() or default
+    try:
+        value = Decimal(raw)
+    except (InvalidOperation, ValueError):
+        return Decimal(default)
+    return value if value > 0 else Decimal(default)
+
+
+def _parse_positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, '').strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+MP_MONTHLY_PLAN_PRICE = _parse_decimal_env('MP_MONTHLY_PLAN_PRICE', '99.90')
+MP_PLAN_DURATION_DAYS = _parse_positive_int_env('MP_PLAN_DURATION_DAYS', 30)

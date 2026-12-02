@@ -1,0 +1,1069 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block title %}Assinatura & Checkout - ImobiCRM{% endblock %}
+{% block header_title %}Assinatura do Plano ImobiCRM{% endblock %}
+
+{% block extra_head %}
+<style>
+    .mp-page-wrap {
+        max-width: 1120px;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 1.25rem;
+    }
+
+    .mp-banner-active {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem 1.25rem;
+        background: #ECFDF5;
+        border: 1px solid #A7F3D0;
+        color: #065F46;
+        border-radius: 1rem;
+        padding: 1rem 1.25rem;
+    }
+
+    .mp-checkout-grid {
+        display: grid;
+        grid-template-columns: 1fr;
+        gap: 1.5rem;
+        align-items: start;
+    }
+
+    @media (min-width: 1024px) {
+        .mp-checkout-grid {
+            grid-template-columns: minmax(300px, 370px) minmax(0, 1fr);
+        }
+    }
+
+    .mp-card {
+        background: #FFFFFF;
+        border: 1px solid #E2E8F0;
+        border-radius: 1.125rem;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+        overflow: hidden;
+    }
+
+    .mp-plan-header {
+        background: linear-gradient(135deg, #01125B 0%, #0A2580 100%);
+        color: #FFFFFF;
+        padding: 1.5rem;
+    }
+
+    .mp-plan-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.375rem;
+        font-size: 0.7rem;
+        font-weight: 700;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        background: rgba(255, 255, 255, 0.14);
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        color: #DBEAFE;
+        padding: 0.25rem 0.625rem;
+        border-radius: 9999px;
+    }
+
+    .mp-plan-price-row {
+        display: flex;
+        align-items: baseline;
+        gap: 0.35rem;
+        margin-top: 1rem;
+    }
+
+    .mp-plan-currency {
+        font-size: 1rem;
+        font-weight: 700;
+        color: #BFDBFE;
+    }
+
+    .mp-plan-value {
+        font-family: 'Plus Jakarta Sans', 'Inter', sans-serif;
+        font-size: 2.25rem;
+        font-weight: 800;
+        line-height: 1;
+        letter-spacing: -0.02em;
+        font-variant-numeric: tabular-nums;
+    }
+
+    .mp-plan-period {
+        font-size: 0.85rem;
+        color: #DBEAFE;
+        font-weight: 500;
+    }
+
+    .mp-plan-body {
+        padding: 1.35rem 1.5rem;
+    }
+
+    .mp-feature-list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 0.75rem;
+    }
+
+    .mp-feature-item {
+        display: flex;
+        align-items: flex-start;
+        gap: 0.625rem;
+        font-size: 0.875rem;
+        color: #334155;
+        line-height: 1.4;
+    }
+
+    .mp-feature-icon {
+        width: 1.125rem;
+        height: 1.125rem;
+        color: #059669;
+        flex-shrink: 0;
+        margin-top: 0.1rem;
+    }
+
+    .mp-security-note {
+        margin-top: 1.25rem;
+        padding-top: 1rem;
+        border-top: 1px solid #F1F5F9;
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        font-size: 0.78rem;
+        color: #64748B;
+    }
+
+    .mp-tabs-header {
+        padding: 1.25rem 1.5rem 0;
+        border-bottom: 1px solid #E2E8F0;
+        background: #F8FAFC;
+    }
+
+    .mp-tabs-grid {
+        display: grid;
+        grid-template-columns: 1fr;
+        gap: 0.625rem;
+        padding-bottom: 1.25rem;
+    }
+
+    @media (min-width: 640px) {
+        .mp-tabs-grid {
+            grid-template-columns: 1fr 1fr;
+        }
+    }
+
+    .mp-tab-btn {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 0.25rem;
+        width: 100%;
+        text-align: left;
+        padding: 0.875rem 1rem;
+        border-radius: 0.875rem;
+        border: 1.5px solid #CBD5E1;
+        background: #FFFFFF;
+        color: #334155;
+        cursor: pointer;
+        transition: all 0.18s ease;
+    }
+
+    .mp-tab-btn:hover {
+        border-color: #93C5FD;
+        background: #F8FAFC;
+    }
+
+    .mp-tab-btn.is-active {
+        border-color: #01125B;
+        background: #EFF6FF;
+        box-shadow: 0 0 0 1px #01125B;
+    }
+
+    .mp-tab-title {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        width: 100%;
+        font-size: 0.875rem;
+        font-weight: 700;
+        color: #0F172A;
+    }
+
+    .mp-tab-btn.is-active .mp-tab-title {
+        color: #01125B;
+    }
+
+    .mp-tab-pill {
+        font-size: 0.68rem;
+        font-weight: 700;
+        padding: 0.15rem 0.5rem;
+        border-radius: 9999px;
+        background: #DBEAFE;
+        color: #1D4ED8;
+    }
+
+    .mp-tab-desc {
+        font-size: 0.76rem;
+        color: #64748B;
+        line-height: 1.35;
+    }
+
+    .mp-brick-area {
+        padding: 1.5rem;
+        min-height: 360px;
+    }
+
+    .mp-alert {
+        display: none;
+        align-items: flex-start;
+        gap: 0.625rem;
+        padding: 0.875rem 1rem;
+        border-radius: 0.75rem;
+        font-size: 0.85rem;
+        font-weight: 500;
+        margin-bottom: 1rem;
+    }
+
+    .mp-alert.is-visible {
+        display: flex;
+    }
+
+    .mp-alert-error {
+        background: #FEF2F2;
+        border: 1px solid #FECACA;
+        color: #991B1B;
+    }
+
+    .mp-alert-warning {
+        background: #FFFBEB;
+        border: 1px solid #FDE68A;
+        color: #92400E;
+    }
+
+    .mp-alert-info {
+        background: #EFF6FF;
+        border: 1px solid #BFDBFE;
+        color: #1E40AF;
+    }
+
+    .mp-loading-box {
+        display: none;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 0.75rem;
+        padding: 2.5rem 1rem;
+        color: #475569;
+        font-size: 0.875rem;
+    }
+
+    .mp-loading-box.is-visible {
+        display: flex;
+    }
+
+    .mp-spinner {
+        width: 2rem;
+        height: 2rem;
+        border: 3px solid #E2E8F0;
+        border-top-color: #01125B;
+        border-radius: 50%;
+        animation: mp-spin 0.75s linear infinite;
+    }
+
+    @keyframes mp-spin {
+        to { transform: rotate(360deg); }
+    }
+
+    .mp-result-card {
+        display: none;
+        border: 1px solid #E2E8F0;
+        border-radius: 1rem;
+        padding: 1.5rem;
+        background: #F8FAFC;
+    }
+
+    .mp-result-card.is-visible {
+        display: block;
+    }
+
+    .mp-result-success {
+        background: #ECFDF5;
+        border-color: #A7F3D0;
+        color: #065F46;
+    }
+
+    .mp-btn-primary {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 0.5rem;
+        background: #01125B;
+        color: #FFFFFF;
+        font-size: 0.875rem;
+        font-weight: 600;
+        padding: 0.65rem 1.25rem;
+        border-radius: 0.75rem;
+        border: none;
+        cursor: pointer;
+        text-decoration: none;
+        transition: background 0.15s ease;
+    }
+
+    .mp-btn-primary:hover {
+        background: #0A2580;
+    }
+
+    .mp-btn-secondary {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 0.5rem;
+        background: #FFFFFF;
+        color: #1E293B;
+        font-size: 0.85rem;
+        font-weight: 600;
+        padding: 0.6rem 1.1rem;
+        border-radius: 0.75rem;
+        border: 1px solid #CBD5E1;
+        cursor: pointer;
+        text-decoration: none;
+        transition: background 0.15s ease;
+    }
+
+    .mp-btn-secondary:hover {
+        background: #F1F5F9;
+    }
+
+    .mp-pix-qr-img {
+        width: 210px;
+        height: 210px;
+        object-fit: contain;
+        background: #FFFFFF;
+        padding: 0.625rem;
+        border-radius: 0.75rem;
+        border: 1px solid #CBD5E1;
+        margin: 0.75rem auto;
+        display: block;
+    }
+
+    .mp-pix-code-box {
+        width: 100%;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 0.78rem;
+        padding: 0.65rem 0.75rem;
+        border-radius: 0.625rem;
+        border: 1px solid #CBD5E1;
+        background: #FFFFFF;
+        color: #0F172A;
+        resize: none;
+    }
+
+    .mp-hidden {
+        display: none !important;
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="mp-page-wrap">
+    <div style="display: none;" aria-hidden="true">{% csrf_token %}</div>
+
+    {% if subscription and subscription.is_active %}
+    <div class="mp-banner-active" role="status">
+        <div class="flex items-start gap-3">
+            <i data-lucide="shield-check" class="w-5 h-5 shrink-0 mt-0.5"></i>
+            <div>
+                <p class="text-sm font-bold">Sua assinatura está ativa</p>
+                <p class="text-xs opacity-90 mt-0.5">
+                    Modalidade: <strong>{{ subscription.get_plan_type_display|default:"Plano Mensal" }}</strong>
+                    &bull; Válida até <strong>{{ subscription.expires_at|date:"d/m/Y H:i" }}</strong>.
+                    Um novo pagamento estenderá automaticamente a validade por mais {{ plan_duration_days }} dias.
+                </p>
+            </div>
+        </div>
+        <a href="{% url 'dashboard' %}" class="mp-btn-secondary">
+            Voltar ao Painel
+        </a>
+    </div>
+    {% elif subscription and subscription.status == 'past_due' %}
+    <div class="mp-alert mp-alert-warning is-visible" role="alert">
+        <i data-lucide="alert-triangle" class="w-5 h-5 shrink-0 mt-0.5"></i>
+        <div>
+            <strong>Assinatura pendente de regularização.</strong>
+            Conclua o pagamento abaixo para reativar seu acesso completo ao ImobiCRM.
+        </div>
+    </div>
+    {% endif %}
+
+    <div class="mp-checkout-grid">
+        <!-- Coluna Esquerda: Resumo do Plano -->
+        <aside class="mp-card">
+            <div class="mp-plan-header">
+                <span class="mp-plan-badge">
+                    <i data-lucide="sparkles" class="w-3.5 h-3.5"></i>
+                    Plano Profissional
+                </span>
+                <h2 class="text-xl font-bold mt-3 tracking-tight">ImobiCRM Mensal</h2>
+                <p class="text-xs text-blue-100 mt-1">
+                    Acesso completo para gestão imobiliária, leads e portais.
+                </p>
+
+                <div class="mp-plan-price-row">
+                    <span class="mp-plan-currency">R$</span>
+                    <span class="mp-plan-value">{{ plan_price_brl }}</span>
+                    <span class="mp-plan-period">/ {{ plan_duration_days }} dias</span>
+                </div>
+            </div>
+
+            <div class="mp-plan-body">
+                <p class="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3">
+                    O que está incluso
+                </p>
+                <ul class="mp-feature-list">
+                    <li class="mp-feature-item">
+                        <i data-lucide="check-circle-2" class="mp-feature-icon"></i>
+                        <span>Funil Kanban ilimitado com matching automático de imóveis</span>
+                    </li>
+                    <li class="mp-feature-item">
+                        <i data-lucide="check-circle-2" class="mp-feature-icon"></i>
+                        <span>Gestão completa de imóveis, contatos, visitas e tarefas</span>
+                    </li>
+                    <li class="mp-feature-item">
+                        <i data-lucide="check-circle-2" class="mp-feature-icon"></i>
+                        <span>Integração com portais e sincronização com Google Agenda</span>
+                    </li>
+                    <li class="mp-feature-item">
+                        <i data-lucide="check-circle-2" class="mp-feature-icon"></i>
+                        <span>Relatórios gerenciais em Excel e PDF com isolamento de equipe</span>
+                    </li>
+                </ul>
+
+                <div class="mp-security-note">
+                    <i data-lucide="lock" class="w-4 h-4 text-slate-500 shrink-0"></i>
+                    <span>
+                        Pagamento processado em ambiente criptografado pelo <strong>Mercado Pago</strong>.
+                        O valor é validado exclusivamente no servidor.
+                    </span>
+                </div>
+            </div>
+        </aside>
+
+        <!-- Coluna Direita: Seletor de Modalidade e Checkout Bricks -->
+        <section class="mp-card" aria-label="Checkout de Pagamento">
+            <div class="mp-tabs-header">
+                <p class="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2.5">
+                    Escolha a modalidade de pagamento
+                </p>
+                <div class="mp-tabs-grid" role="tablist" aria-label="Modalidade de pagamento">
+                    <button type="button"
+                            id="tab-btn-recurring"
+                            class="mp-tab-btn is-active"
+                            role="tab"
+                            aria-selected="true"
+                            data-mode="recurring">
+                        <span class="mp-tab-title">
+                            <span>Assinatura Mensal</span>
+                            <span class="mp-tab-pill">Recomendado</span>
+                        </span>
+                        <span class="mp-tab-desc">
+                            Cartão de crédito recorrente a cada {{ plan_duration_days }} dias.
+                        </span>
+                    </button>
+
+                    <button type="button"
+                            id="tab-btn-oneoff"
+                            class="mp-tab-btn"
+                            role="tab"
+                            aria-selected="false"
+                            data-mode="oneoff">
+                        <span class="mp-tab-title">
+                            <span>Pagamento Avulso</span>
+                        </span>
+                        <span class="mp-tab-desc">
+                            Pix, cartão de débito ou crédito para {{ plan_duration_days }} dias sem recorrência.
+                        </span>
+                    </button>
+                </div>
+            </div>
+
+            <div class="mp-brick-area">
+                {% if not mp_public_key %}
+                <div class="mp-alert mp-alert-warning is-visible" role="alert">
+                    <i data-lucide="alert-circle" class="w-5 h-5 shrink-0 mt-0.5"></i>
+                    <div>
+                        <strong>Chave pública do Mercado Pago não configurada.</strong>
+                        Configure a variável de ambiente <code>MP_PUBLIC_KEY</code> para renderizar os formulários de pagamento.
+                    </div>
+                </div>
+                {% endif %}
+
+                <div id="mp-feedback-alert" class="mp-alert mp-alert-error" role="alert">
+                    <i data-lucide="alert-circle" class="w-5 h-5 shrink-0 mt-0.5"></i>
+                    <div id="mp-feedback-alert-text"></div>
+                </div>
+
+                <div id="mp-brick-loading" class="mp-loading-box" aria-live="polite">
+                    <div class="mp-spinner"></div>
+                    <span>Carregando módulo seguro do Mercado Pago...</span>
+                </div>
+
+                <!-- Aba 1: Assinatura Mensal (cardPayment Brick) -->
+                <div id="mp-panel-recurring">
+                    <div id="mp-card-brick-container"></div>
+
+                    <div id="mp-recurring-success" class="mp-result-card mp-result-success">
+                        <div class="flex items-start gap-3">
+                            <i data-lucide="check-circle-2" class="w-6 h-6 shrink-0 mt-0.5"></i>
+                            <div class="space-y-2">
+                                <h3 id="mp-recurring-success-title" class="text-base font-bold">
+                                    Assinatura mensal ativada com sucesso!
+                                </h3>
+                                <p id="mp-recurring-success-subtitle" class="text-sm">
+                                    Sua assinatura recorrente foi registrada e o acesso ao ImobiCRM está liberado.
+                                </p>
+                                <p class="text-xs opacity-80">
+                                    Código da assinatura: <code id="mp-recurring-id"></code>
+                                </p>
+                                <div class="pt-2 flex flex-wrap gap-2">
+                                    <a href="{% url 'dashboard' %}" class="mp-btn-primary">
+                                        Ir para o Painel do CRM
+                                    </a>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Aba 2: Pagamento Avulso (payment Brick + statusScreen Brick) -->
+                <div id="mp-panel-oneoff" class="mp-hidden">
+                    <div id="mp-payment-brick-container"></div>
+
+                    <div id="mp-status-wrapper" class="mp-hidden space-y-4">
+                        <div id="mp-approved-cta" class="mp-result-card mp-result-success">
+                            <div class="flex flex-wrap items-center justify-between gap-3">
+                                <div>
+                                    <p class="text-sm font-bold">Pagamento aprovado!</p>
+                                    <p class="text-xs mt-0.5">Sua assinatura foi liberada por {{ plan_duration_days }} dias.</p>
+                                </div>
+                                <a href="{% url 'dashboard' %}" class="mp-btn-primary">
+                                    Acessar o Painel
+                                </a>
+                            </div>
+                        </div>
+
+                        <div id="mp-status-brick-container"></div>
+
+                        <!-- Fallback caso o statusScreen Brick não carregue -->
+                        <div id="mp-pix-fallback" class="mp-result-card">
+                            <div class="text-center space-y-3">
+                                <p id="mp-fallback-status-title" class="text-base font-bold text-slate-900">
+                                    Pagamento registrado
+                                </p>
+                                <p id="mp-fallback-status-detail" class="text-xs text-slate-600"></p>
+
+                                <div id="mp-pix-qr-section" class="mp-hidden space-y-2.5">
+                                    <p class="text-xs font-semibold text-slate-700">
+                                        Escaneie o QR Code ou copie o código Pix abaixo:
+                                    </p>
+                                    <img id="mp-pix-qr-image" class="mp-pix-qr-img" alt="QR Code Pix" />
+                                    <textarea id="mp-pix-code-input" class="mp-pix-code-box" rows="3" readonly></textarea>
+                                    <div class="flex flex-wrap items-center justify-center gap-2">
+                                        <button type="button" id="mp-copy-pix-btn" class="mp-btn-primary">
+                                            Copiar código Pix
+                                        </button>
+                                        <a id="mp-ticket-link" href="#" target="_blank" rel="noopener noreferrer" class="mp-btn-secondary mp-hidden">
+                                            Abrir comprovante / boleto
+                                        </a>
+                                    </div>
+                                    <p id="mp-copy-feedback" class="text-xs text-emerald-700 font-semibold mp-hidden">
+                                        Código Pix copiado para a área de transferência!
+                                    </p>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="pt-2 flex flex-wrap items-center justify-between gap-2">
+                            <button type="button" id="mp-retry-oneoff-btn" class="mp-btn-secondary">
+                                Escolher outra forma de pagamento
+                            </button>
+                            <a href="{% url 'dashboard' %}" class="mp-btn-primary">
+                                Ir para o Painel
+                            </a>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+    </div>
+</div>
+
+{{ checkout_config|json_script:"mp-checkout-config" }}
+{% endblock %}
+
+{% block extra_scripts %}
+<script src="https://sdk.mercadopago.com/js/v2"></script>
+<script>
+(function () {
+    const configEl = document.getElementById('mp-checkout-config');
+    if (!configEl) {
+        return;
+    }
+
+    const config = JSON.parse(configEl.textContent);
+    const tabRecurringBtn = document.getElementById('tab-btn-recurring');
+    const tabOneoffBtn = document.getElementById('tab-btn-oneoff');
+    const panelRecurring = document.getElementById('mp-panel-recurring');
+    const panelOneoff = document.getElementById('mp-panel-oneoff');
+    const cardContainer = document.getElementById('mp-card-brick-container');
+    const paymentContainer = document.getElementById('mp-payment-brick-container');
+    const statusWrapper = document.getElementById('mp-status-wrapper');
+    const statusContainer = document.getElementById('mp-status-brick-container');
+    const recurringSuccessBox = document.getElementById('mp-recurring-success');
+    const recurringSuccessTitle = document.getElementById('mp-recurring-success-title');
+    const recurringSuccessSubtitle = document.getElementById('mp-recurring-success-subtitle');
+    const recurringIdEl = document.getElementById('mp-recurring-id');
+    const approvedCta = document.getElementById('mp-approved-cta');
+    const pixFallback = document.getElementById('mp-pix-fallback');
+    const fallbackStatusTitle = document.getElementById('mp-fallback-status-title');
+    const fallbackStatusDetail = document.getElementById('mp-fallback-status-detail');
+    const pixQrSection = document.getElementById('mp-pix-qr-section');
+    const pixQrImage = document.getElementById('mp-pix-qr-image');
+    const pixCodeInput = document.getElementById('mp-pix-code-input');
+    const copyPixBtn = document.getElementById('mp-copy-pix-btn');
+    const copyFeedback = document.getElementById('mp-copy-feedback');
+    const ticketLink = document.getElementById('mp-ticket-link');
+    const retryOneoffBtn = document.getElementById('mp-retry-oneoff-btn');
+    const alertBox = document.getElementById('mp-feedback-alert');
+    const alertText = document.getElementById('mp-feedback-alert-text');
+    const loadingBox = document.getElementById('mp-brick-loading');
+
+    let activeController = null;
+    let activeMode = 'recurring';
+    let mountSequence = 0;
+
+    function getCookie(name) {
+        if (document.cookie && document.cookie !== '') {
+            const cookies = document.cookie.split(';');
+            for (let i = 0; i < cookies.length; i += 1) {
+                const cookie = cookies[i].trim();
+                if (cookie.substring(0, name.length + 1) === (name + '=')) {
+                    return decodeURIComponent(cookie.substring(name.length + 1));
+                }
+            }
+        }
+        const csrfInput = document.querySelector('input[name="csrfmiddlewaretoken"]');
+        return csrfInput ? csrfInput.value : '';
+    }
+
+    function showError(message) {
+        alertText.textContent = message;
+        alertBox.classList.add('is-visible');
+    }
+
+    function clearError() {
+        alertText.textContent = '';
+        alertBox.classList.remove('is-visible');
+    }
+
+    function setLoading(visible) {
+        loadingBox.classList.toggle('is-visible', Boolean(visible));
+    }
+
+    async function unmountActiveBrick() {
+        if (activeController && typeof activeController.unmount === 'function') {
+            try {
+                await activeController.unmount();
+            } catch (err) {
+                // Ignora erros de desmontagem caso o nó já tenha sido limpo
+            }
+        }
+        activeController = null;
+        cardContainer.innerHTML = '';
+        paymentContainer.innerHTML = '';
+        statusContainer.innerHTML = '';
+    }
+
+    if (!config.publicKey) {
+        return;
+    }
+
+    if (typeof MercadoPago !== 'function') {
+        showError('Não foi possível carregar o SDK do Mercado Pago. Recarregue a página e tente novamente.');
+        return;
+    }
+
+    const mp = new MercadoPago(config.publicKey, { locale: 'pt-BR' });
+    const bricksBuilder = mp.bricks();
+
+    function translateMpError(data, fallbackMessage) {
+        if (data && typeof data.error === 'string' && data.error.trim()) {
+            return data.error;
+        }
+        return fallbackMessage;
+    }
+
+    async function mountRecurringBrick(seq) {
+        clearError();
+        recurringSuccessBox.classList.remove('is-visible');
+        cardContainer.classList.remove('mp-hidden');
+        setLoading(true);
+
+        const settings = {
+            initialization: {
+                amount: config.planPrice,
+                payer: {
+                    email: config.userEmail || undefined,
+                },
+            },
+            customization: {
+                paymentMethods: {
+                    maxInstallments: 1,
+                },
+                visual: {
+                    style: {
+                        theme: 'default',
+                    },
+                },
+            },
+            callbacks: {
+                onReady: () => {
+                    if (seq === mountSequence) {
+                        setLoading(false);
+                    }
+                },
+                onSubmit: (cardFormData) => {
+                    clearError();
+                    return new Promise((resolve, reject) => {
+                        const payerEmail = (
+                            (cardFormData && cardFormData.payer && cardFormData.payer.email)
+                            || config.userEmail
+                            || ''
+                        );
+                        fetch(config.createSubscriptionUrl, {
+                            method: 'POST',
+                            credentials: 'same-origin',
+                            headers: {
+                                'Content-Type': 'application/json',
+                                'X-CSRFToken': getCookie('csrftoken'),
+                            },
+                            body: JSON.stringify({
+                                card_token_id: cardFormData ? cardFormData.token : '',
+                                payer_email: payerEmail,
+                            }),
+                        })
+                            .then(async (response) => {
+                                const data = await response.json().catch(() => ({}));
+                                if (!response.ok) {
+                                    throw new Error(
+                                        translateMpError(data, 'Não foi possível aprovar a assinatura no cartão.')
+                                    );
+                                }
+                                return data;
+                            })
+                            .then(async (data) => {
+                                await unmountActiveBrick();
+                                cardContainer.classList.add('mp-hidden');
+                                recurringIdEl.textContent = data.preapproval_id || 'confirmada';
+
+                                if (data.status === 'authorized' || data.subscription_status === 'active') {
+                                    recurringSuccessTitle.textContent = 'Assinatura mensal ativada com sucesso!';
+                                    recurringSuccessSubtitle.textContent =
+                                        'Seu pagamento recorrente foi autorizado e o acesso completo ao ImobiCRM está liberado.';
+                                } else {
+                                    recurringSuccessTitle.textContent = 'Assinatura registrada em processamento';
+                                    recurringSuccessSubtitle.textContent =
+                                        'Assim que o Mercado Pago confirmar a autorização, sua assinatura será ativada automaticamente.';
+                                }
+
+                                recurringSuccessBox.classList.add('is-visible');
+                                resolve();
+                            })
+                            .catch((error) => {
+                                showError(error.message || 'Erro ao processar assinatura. Verifique os dados do cartão.');
+                                reject();
+                            });
+                    });
+                },
+                onError: () => {
+                    if (seq === mountSequence) {
+                        setLoading(false);
+                        showError('Ocorreu um erro ao carregar o formulário de cartão. Tente novamente.');
+                    }
+                },
+            },
+        };
+
+        try {
+            const controller = await bricksBuilder.create('cardPayment', 'mp-card-brick-container', settings);
+            if (seq !== mountSequence) {
+                await controller.unmount();
+                return;
+            }
+            activeController = controller;
+        } catch (err) {
+            if (seq === mountSequence) {
+                setLoading(false);
+                showError('Falha ao inicializar o checkout de assinatura recorrente.');
+            }
+        }
+    }
+
+    function renderStatusFallback(data) {
+        pixFallback.classList.add('is-visible');
+
+        const statusMap = {
+            processed: 'Pagamento aprovado!',
+            approved: 'Pagamento aprovado!',
+            action_required: 'Aguardando pagamento via Pix',
+            pending: 'Aguardando pagamento',
+            in_process: 'Pagamento em processamento',
+            failed: 'Pagamento recusado',
+            rejected: 'Pagamento recusado',
+            canceled: 'Pagamento cancelado',
+            cancelled: 'Pagamento cancelado',
+        };
+        fallbackStatusTitle.textContent = statusMap[data.status] || ('Status: ' + (data.status || 'registrado'));
+
+        const refParts = [];
+        if (data.status_detail) {
+            refParts.push('Detalhe: ' + data.status_detail);
+        }
+        if (data.order_id) {
+            refParts.push('Order #' + data.order_id);
+        }
+        if (data.payment_id && data.payment_id !== data.order_id) {
+            refParts.push('Pagamento #' + data.payment_id);
+        }
+        fallbackStatusDetail.textContent = refParts.join(' • ');
+
+        if (data.qr_code || data.qr_code_base64) {
+            pixQrSection.classList.remove('mp-hidden');
+            if (data.qr_code_base64) {
+                pixQrImage.src = 'data:image/png;base64,' + data.qr_code_base64;
+                pixQrImage.classList.remove('mp-hidden');
+            } else {
+                pixQrImage.classList.add('mp-hidden');
+            }
+            pixCodeInput.value = data.qr_code || '';
+            copyFeedback.classList.add('mp-hidden');
+        } else {
+            pixQrSection.classList.add('mp-hidden');
+        }
+
+        if (data.ticket_url) {
+            ticketLink.href = data.ticket_url;
+            ticketLink.classList.remove('mp-hidden');
+        } else {
+            ticketLink.classList.add('mp-hidden');
+        }
+    }
+
+    async function renderPaymentStatus(data, seq) {
+        await unmountActiveBrick();
+        paymentContainer.classList.add('mp-hidden');
+        statusWrapper.classList.remove('mp-hidden');
+        pixFallback.classList.remove('is-visible');
+
+        const isApproved = data.status === 'processed' || data.status === 'approved';
+        approvedCta.classList.toggle('is-visible', isApproved);
+
+        const hasPixQr = Boolean(data.qr_code || data.qr_code_base64);
+        const paymentIdStr = String(data.payment_id || '').trim();
+        const isNumericPaymentId = /^\d+$/.test(paymentIdStr);
+
+        if (hasPixQr || !isNumericPaymentId) {
+            renderStatusFallback(data);
+            return;
+        }
+
+        try {
+            const statusController = await bricksBuilder.create('statusScreen', 'mp-status-brick-container', {
+                initialization: {
+                    paymentId: paymentIdStr,
+                },
+                callbacks: {
+                    onReady: () => {},
+                    onError: () => {
+                        if (seq === mountSequence) {
+                            renderStatusFallback(data);
+                        }
+                    },
+                },
+            });
+            if (seq !== mountSequence) {
+                await statusController.unmount();
+                return;
+            }
+            activeController = statusController;
+        } catch (err) {
+            if (seq === mountSequence) {
+                renderStatusFallback(data);
+            }
+        }
+    }
+
+    async function mountOneoffBrick(seq) {
+        clearError();
+        statusWrapper.classList.add('mp-hidden');
+        approvedCta.classList.remove('is-visible');
+        pixFallback.classList.remove('is-visible');
+        paymentContainer.classList.remove('mp-hidden');
+        setLoading(true);
+
+        const settings = {
+            initialization: {
+                amount: config.planPrice,
+                payer: {
+                    email: config.userEmail || undefined,
+                },
+            },
+            customization: {
+                paymentMethods: {
+                    creditCard: 'all',
+                    debitCard: 'all',
+                    bankTransfer: 'all',
+                },
+                visual: {
+                    style: {
+                        theme: 'default',
+                    },
+                },
+            },
+            callbacks: {
+                onReady: () => {
+                    if (seq === mountSequence) {
+                        setLoading(false);
+                    }
+                },
+                onSubmit: (submitData) => {
+                    clearError();
+                    const rawFormData = (submitData && submitData.formData) ? submitData.formData : (submitData || {});
+                    const payload = Object.assign({}, rawFormData, {
+                        selected_payment_method: (submitData && submitData.selectedPaymentMethod)
+                            ? submitData.selectedPaymentMethod
+                            : (rawFormData.payment_type_id || ''),
+                    });
+                    return new Promise((resolve, reject) => {
+                        fetch(config.processPaymentUrl, {
+                            method: 'POST',
+                            credentials: 'same-origin',
+                            headers: {
+                                'Content-Type': 'application/json',
+                                'X-CSRFToken': getCookie('csrftoken'),
+                            },
+                            body: JSON.stringify(payload),
+                        })
+                            .then(async (response) => {
+                                const data = await response.json().catch(() => ({}));
+                                if (!response.ok) {
+                                    throw new Error(
+                                        translateMpError(data, 'Não foi possível processar o pagamento avulso.')
+                                    );
+                                }
+                                return data;
+                            })
+                            .then(async (data) => {
+                                await renderPaymentStatus(data, seq);
+                                resolve();
+                            })
+                            .catch((error) => {
+                                showError(error.message || 'Erro ao enviar pagamento. Tente novamente.');
+                                reject();
+                            });
+                    });
+                },
+                onError: () => {
+                    if (seq === mountSequence) {
+                        setLoading(false);
+                        showError('Ocorreu um erro no módulo de pagamento avulso. Tente novamente.');
+                    }
+                },
+            },
+        };
+
+        try {
+            const controller = await bricksBuilder.create('payment', 'mp-payment-brick-container', settings);
+            if (seq !== mountSequence) {
+                await controller.unmount();
+                return;
+            }
+            activeController = controller;
+        } catch (err) {
+            if (seq === mountSequence) {
+                setLoading(false);
+                showError('Falha ao inicializar as opções de pagamento avulso.');
+            }
+        }
+    }
+
+    async function switchMode(mode) {
+        if (mode !== 'recurring' && mode !== 'oneoff') {
+            return;
+        }
+        activeMode = mode;
+        mountSequence += 1;
+        const seq = mountSequence;
+
+        tabRecurringBtn.classList.toggle('is-active', mode === 'recurring');
+        tabRecurringBtn.setAttribute('aria-selected', mode === 'recurring' ? 'true' : 'false');
+        tabOneoffBtn.classList.toggle('is-active', mode === 'oneoff');
+        tabOneoffBtn.setAttribute('aria-selected', mode === 'oneoff' ? 'true' : 'false');
+
+        panelRecurring.classList.toggle('mp-hidden', mode !== 'recurring');
+        panelOneoff.classList.toggle('mp-hidden', mode !== 'oneoff');
+
+        await unmountActiveBrick();
+        if (seq !== mountSequence) {
+            return;
+        }
+
+        if (mode === 'recurring') {
+            await mountRecurringBrick(seq);
+        } else {
+            await mountOneoffBrick(seq);
+        }
+    }
+
+    tabRecurringBtn.addEventListener('click', () => {
+        if (activeMode !== 'recurring') {
+            switchMode('recurring');
+        }
+    });
+
+    tabOneoffBtn.addEventListener('click', () => {
+        if (activeMode !== 'oneoff') {
+            switchMode('oneoff');
+        }
+    });
+
+    retryOneoffBtn.addEventListener('click', () => {
+        switchMode('oneoff');
+    });
+
+    copyPixBtn.addEventListener('click', async () => {
+        const code = pixCodeInput.value;
+        if (!code) {
+            return;
+        }
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(code);
+            } else {
+                pixCodeInput.select();
+                document.execCommand('copy');
+            }
+            copyFeedback.classList.remove('mp-hidden');
+        } catch (err) {
+            pixCodeInput.select();
+        }
+    });
+
+    switchMode('recurring');
+})();
+</script>
+{% endblock %}

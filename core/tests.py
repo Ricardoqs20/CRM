@@ -3858,11 +3858,17 @@ class Wave3ProductAndReportsAcceptanceTests(TestCase):
             # 1. build_report_data
             rdata = build_report_data(self.manager, {'dataset': 'properties', 'sort': sort_key})
             self.assertEqual([r[0] for r in rdata['rows']], expected_codes)
+            expected_label = 'Maior valor' if sort_key == 'price_desc' else 'Menor valor'
+            self.assertIn(f'Ordenação: {expected_label}', rdata['filter_summary'])
 
             # 2. HTML
             res_html = self.client.get(reverse('reports_index'), {'dataset': 'properties', 'sort': sort_key})
             self.assertEqual(res_html.status_code, 200)
             html = res_html.content.decode('utf-8')
+            self.assertIn('Maior valor', html)
+            self.assertIn('Menor valor', html)
+            self.assertNotIn('Mais caro para o mais barato', html)
+            self.assertNotIn('Mais barato para o mais caro', html)
             tbody_start = html.find('<tbody')
             tbody_html = html[tbody_start:] if tbody_start != -1 else html
             positions = [tbody_html.index(code) for code in expected_codes]

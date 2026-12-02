@@ -38,6 +38,7 @@ class AuthenticatedNoStoreMiddleware:
         '/api/',
         '/admin/',
         '/logout/',
+        '/payments/',
     )
 
     def __init__(self, get_response):
@@ -130,6 +131,14 @@ class ApprovedUserMiddleware:
         '/api/webhooks/leads',
         '/api/webhook/leads/',
         '/api/webhook/leads',
+        '/payments/checkout/',
+        '/payments/checkout',
+        '/payments/api/process-payment/',
+        '/payments/api/process-payment',
+        '/payments/api/create-subscription/',
+        '/payments/api/create-subscription',
+        '/payments/webhooks/mercadopago/',
+        '/payments/webhooks/mercadopago',
         '/integrations/feed-portais.xml',
     }
 

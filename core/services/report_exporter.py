@@ -51,8 +51,8 @@ MAX_PDF_EXPORT_ROWS = 500
 
 PROPERTY_SORT_OPTIONS = [
     ('', 'Padrão (mais recentes)'),
-    ('price_desc', 'Mais caro para o mais barato'),
-    ('price_asc', 'Mais barato para o mais caro'),
+    ('price_desc', 'Maior valor'),
+    ('price_asc', 'Menor valor'),
 ]
 PROPERTY_SORT_MAP = dict(PROPERTY_SORT_OPTIONS)
 
