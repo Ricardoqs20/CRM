@@ -12,7 +12,7 @@ from django.utils import timezone
 
 from core.models import UserProfile
 from payments.models import Payment, Subscription
-from payments.services import MercadoPagoService
+from payments.services import MercadoPagoError, MercadoPagoService
 
 User = get_user_model()
 
@@ -227,6 +227,7 @@ class MercadoPagoPaymentsTests(TestCase):
         self.assertEqual(call_kwargs['amount'], 99.90)
         self.assertEqual(call_kwargs['external_reference'], f'sub:{sub.id}')
         self.assertEqual(call_kwargs['card_token_id'], 'tok_card_999')
+        self.assertEqual(call_kwargs['back_url'], 'http://testserver/dashboard/')
 
     @patch('payments.views.MercadoPagoService')
     def test_webhook_rejects_invalid_or_missing_signature(self, mock_service_cls):
@@ -502,3 +503,49 @@ class MercadoPagoPaymentsTests(TestCase):
         fetched = service.get_order('ORD01SVC')
         self.assertEqual(fetched['status'], 'processed')
         mock_order_resource.get.assert_called_once_with('ORD01SVC')
+
+    @patch('payments.services.mercadopago.SDK')
+    def test_service_order_error_includes_full_mp_response_body(self, mock_sdk_cls):
+        mock_sdk = mock_sdk_cls.return_value
+        mock_sdk.order.return_value.create.return_value = {
+            'status': 400,
+            'response': {
+                'errors': [
+                    {
+                        'code': 'invalid_payment_method',
+                        'message': 'card token invalid or expired',
+                    }
+                ]
+            },
+        }
+
+        service = MercadoPagoService(access_token='APP_USR-svc-test')
+        with self.assertRaises(MercadoPagoError) as ctx:
+            service.create_one_off_order({'type': 'online'}, idempotency_key='idem-err-1')
+
+        err_msg = str(ctx.exception)
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn('HTTP 400', err_msg)
+        self.assertIn('invalid_payment_method', err_msg)
+        self.assertIn('card token invalid or expired', err_msg)
+
+    @patch('payments.services.mercadopago.SDK')
+    def test_service_create_card_subscription_sends_back_url(self, mock_sdk_cls):
+        mock_preapproval = mock_sdk_cls.return_value.preapproval.return_value
+        mock_preapproval.create.return_value = {
+            'status': 201,
+            'response': {'id': 'pre_123', 'status': 'authorized'},
+        }
+
+        service = MercadoPagoService(access_token='APP_USR-svc-test')
+        service.create_card_subscription(
+            payer_email='corretor@imobicrm.com.br',
+            card_token_id='tok_abc',
+            reason='Assinatura Mensal ImobiCRM',
+            amount=99.90,
+            external_reference='sub:1',
+            back_url='https://imobicrm.com.br/dashboard/',
+        )
+
+        sent_payload = mock_preapproval.create.call_args[0][0]
+        self.assertEqual(sent_payload['back_url'], 'https://imobicrm.com.br/dashboard/')

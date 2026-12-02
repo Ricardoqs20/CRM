@@ -219,6 +219,7 @@ def create_subscription_view(request):
 
     subscription, _ = Subscription.objects.get_or_create(user=request.user)
     server_amount = settings.MP_MONTHLY_PLAN_PRICE
+    back_url = (getattr(settings, 'MP_BACK_URL', '') or '').strip() or request.build_absolute_uri('/dashboard/')
 
     try:
         service = MercadoPagoService()
@@ -228,6 +229,7 @@ def create_subscription_view(request):
             reason='Assinatura Mensal ImobiCRM',
             amount=float(server_amount),
             external_reference=f'sub:{subscription.id}',
+            back_url=back_url,
         )
     except MercadoPagoError as exc:
         return _mp_error_response(exc)

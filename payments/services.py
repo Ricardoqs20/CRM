@@ -1,3 +1,4 @@
+import json
 import logging
 from typing import Any
 
@@ -44,15 +45,15 @@ class MercadoPagoService:
             payload = {'raw': payload} if payload is not None else {}
 
         if not isinstance(status_code, int) or status_code < 200 or status_code >= 300:
-            err_msg = payload.get('message') or payload.get('error') or f'HTTP {status_code}'
+            payload_detail = json.dumps(payload, ensure_ascii=False, default=str) if payload else f'HTTP {status_code}'
             logger.warning(
                 'Erro na API do Mercado Pago em %s (status=%s): %s',
                 operation,
                 status_code,
-                err_msg,
+                payload_detail,
             )
             raise MercadoPagoError(
-                f'Falha no Mercado Pago ({operation}): {err_msg}',
+                f'Falha no Mercado Pago ({operation}, HTTP {status_code}): {payload_detail}',
                 status_code=status_code if isinstance(status_code, int) else None,
                 payload=payload,
             )
@@ -101,8 +102,10 @@ class MercadoPagoService:
         reason: str,
         amount: float,
         external_reference: str,
+        back_url: str | None = None,
     ) -> dict[str, Any]:
         """Cria assinatura recorrente mensal no cartão via endpoint /preapproval."""
+        resolved_back_url = (back_url or getattr(settings, 'MP_BACK_URL', '') or '').strip()
         payload: dict[str, Any] = {
             'payer_email': (payer_email or '').strip(),
             'card_token_id': (card_token_id or '').strip(),
@@ -116,6 +119,8 @@ class MercadoPagoService:
                 'currency_id': 'BRL',
             },
         }
+        if resolved_back_url:
+            payload['back_url'] = resolved_back_url
         try:
             result = self.sdk.preapproval().create(payload)
         except Exception as exc:

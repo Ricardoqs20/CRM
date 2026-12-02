@@ -378,6 +378,7 @@ GOOGLE_REDIRECT_URI = os.environ.get('GOOGLE_REDIRECT_URI', '').strip()
 MP_PUBLIC_KEY = os.environ.get('MP_PUBLIC_KEY', '').strip()
 MP_ACCESS_TOKEN = os.environ.get('MP_ACCESS_TOKEN', '').strip()
 MP_WEBHOOK_SECRET = os.environ.get('MP_WEBHOOK_SECRET', '').strip()
+MP_BACK_URL = os.environ.get('MP_BACK_URL', '').strip()
 
 
 def _parse_decimal_env(name: str, default: str) -> Decimal:
