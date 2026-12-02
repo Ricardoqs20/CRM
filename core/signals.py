@@ -50,6 +50,7 @@ def property_visit_saved_handler(sender, instance, created, **kwargs):
     visit_id = instance.id
     agent_id = instance.agent_id
     agent_changed = not created and old_agent_id != agent_id
+    expected_version = getattr(instance, 'google_sync_version', None)
 
     def _run_sync():
         try:
@@ -59,6 +60,7 @@ def property_visit_saved_handler(sender, instance, created, **kwargs):
                     previous_agent_id=old_agent_id if agent_changed else None,
                     previous_event_id=old_event_id if agent_changed else None,
                     previous_calendar_id=old_calendar_id if agent_changed else None,
+                    expected_version=expected_version,
                 )
             elif not created and old_agent_id and old_event_id:
                 prev_agent = User.objects.filter(pk=old_agent_id).first()

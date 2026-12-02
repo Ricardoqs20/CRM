@@ -67,6 +67,48 @@ def validate_production_media(
         )
 
 
+def normalize_cloudfront_key(raw_key: str | None) -> str | None:
+    """Normaliza chave privada PEM do CloudFront vinda de variável de ambiente (suportando \\n escapado)."""
+    cleaned = (raw_key or '').strip()
+    if not cleaned:
+        return None
+    if '\\n' in cleaned and '\n' not in cleaned:
+        cleaned = cleaned.replace('\\n', '\n')
+    return cleaned
+
+
+def validate_s3_cloudfront_config(
+    bucket_name: str | None,
+    custom_domain: str | None,
+    querystring_auth: bool,
+    cloudfront_key_id: str | None,
+    cloudfront_key: str | None,
+) -> None:
+    """
+    Valida que distribuição S3/CloudFront privada (AWS_S3_CUSTOM_DOMAIN + AWS_QUERYSTRING_AUTH=True)
+    possua o par completo de chaves de assinatura do CloudFront ou que o par não fique incompleto.
+    """
+    if not (bucket_name or '').strip():
+        return
+
+    has_domain = bool((custom_domain or '').strip())
+    has_key_id = bool((cloudfront_key_id or '').strip())
+    has_key = bool((cloudfront_key or '').strip())
+
+    if has_key_id != has_key:
+        raise ImproperlyConfigured(
+            'Configuração incompleta de assinatura CloudFront: informe simultaneamente '
+            'AWS_CLOUDFRONT_KEY_ID e AWS_CLOUDFRONT_KEY.'
+        )
+
+    if has_domain and bool(querystring_auth) and not (has_key_id and has_key):
+        raise ImproperlyConfigured(
+            'Configuração incompatível de mídia S3/CloudFront: AWS_S3_CUSTOM_DOMAIN com '
+            'AWS_QUERYSTRING_AUTH=True exige AWS_CLOUDFRONT_KEY_ID e AWS_CLOUDFRONT_KEY para gerar URLs assinadas; '
+            'configure o assinador CloudFront ou remova AWS_S3_CUSTOM_DOMAIN para usar URLs pré-assinadas diretas do S3.'
+        )
+
+
 def validate_production_secrets(
     debug: bool,
     secret_key: str,
@@ -289,6 +331,8 @@ AWS_S3_CUSTOM_DOMAIN = os.environ.get('AWS_S3_CUSTOM_DOMAIN', '').strip() or Non
 AWS_S3_FILE_OVERWRITE = False
 AWS_DEFAULT_ACL = None
 AWS_QUERYSTRING_AUTH = os.environ.get('AWS_QUERYSTRING_AUTH', 'True').strip().lower() in ('1', 'true', 'yes')
+AWS_CLOUDFRONT_KEY_ID = os.environ.get('AWS_CLOUDFRONT_KEY_ID', '').strip() or None
+AWS_CLOUDFRONT_KEY = normalize_cloudfront_key(os.environ.get('AWS_CLOUDFRONT_KEY', ''))
 PORTAL_MEDIA_BASE_URL = os.environ.get('PORTAL_MEDIA_BASE_URL', '').strip().rstrip('/')
 PORTAL_CONTACT_EMAIL = os.environ.get('PORTAL_CONTACT_EMAIL', '').strip()
 try:
@@ -297,6 +341,13 @@ except ValueError:
     AWS_QUERYSTRING_EXPIRE = 604800
 
 if AWS_STORAGE_BUCKET_NAME:
+    validate_s3_cloudfront_config(
+        AWS_STORAGE_BUCKET_NAME,
+        AWS_S3_CUSTOM_DOMAIN,
+        AWS_QUERYSTRING_AUTH,
+        AWS_CLOUDFRONT_KEY_ID,
+        AWS_CLOUDFRONT_KEY,
+    )
     if 'storages' not in INSTALLED_APPS:
         INSTALLED_APPS.append('storages')
     s3_options = {
@@ -309,6 +360,9 @@ if AWS_STORAGE_BUCKET_NAME:
     }
     if AWS_S3_CUSTOM_DOMAIN:
         s3_options['custom_domain'] = AWS_S3_CUSTOM_DOMAIN
+    if AWS_CLOUDFRONT_KEY_ID and AWS_CLOUDFRONT_KEY:
+        s3_options['cloudfront_key_id'] = AWS_CLOUDFRONT_KEY_ID
+        s3_options['cloudfront_key'] = AWS_CLOUDFRONT_KEY
     if AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY:
         s3_options['access_key'] = AWS_ACCESS_KEY_ID
         s3_options['secret_key'] = AWS_SECRET_ACCESS_KEY

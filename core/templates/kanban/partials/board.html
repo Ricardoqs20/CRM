@@ -15,14 +15,14 @@
                     <h3 class="font-bold text-slate-800 text-[11px] truncate">{{ stage.name }}</h3>
                 </div>
                 <span id="stage-count-{{ stage.id }}" class="bg-white text-slate-700 text-[10px] px-1.5 py-0.5 rounded-full font-bold border border-slate-200 tabular-nums shrink-0">
-                    {{ stage.filtered_count|default:stage.leads.count }}
+                    {{ stage.filtered_count }}
                 </span>
             </div>
 
             <!-- Resumo Financeiro Acumulado na Coluna (VGV Potencial) -->
             <div class="text-[10px] text-slate-500 flex items-center justify-between gap-1">
                 <span class="shrink-0">VGV</span>
-                <span id="stage-vgv-{{ stage.id }}" class="font-bold text-slate-800 tabular-nums truncate">R$ {{ stage.filtered_total_budget|default:stage.total_budget|brl }}</span>
+                <span id="stage-vgv-{{ stage.id }}" class="font-bold text-slate-800 tabular-nums truncate">R$ {{ stage.filtered_total_budget|brl }}</span>
             </div>
         </div>
 
@@ -36,6 +36,17 @@
                 <span>Sem leads</span>
             </div>
             {% endfor %}
+            {% if stage.has_more_leads %}
+            <div id="stage-load-more-{{ stage.id }}" class="pt-1">
+                <button type="button"
+                        hx-get="{% url 'kanban' %}?stage_id={{ stage.id }}&page={{ stage.next_page }}&per_stage={{ kanban_per_stage }}&q={{ q|urlencode }}&agent_id={{ current_agent|urlencode }}&transaction_type={{ current_trans|urlencode }}"
+                        hx-target="#stage-load-more-{{ stage.id }}"
+                        hx-swap="outerHTML"
+                        class="w-full py-1.5 px-2 text-[11px] font-semibold text-[#01125B] bg-white hover:bg-slate-100 border border-slate-200 rounded-lg transition">
+                    Carregar mais ({{ stage.remaining_count }})
+                </button>
+            </div>
+            {% endif %}
         </div>
 
     </div>

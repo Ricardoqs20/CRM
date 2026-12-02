@@ -72,11 +72,30 @@ class AuthenticatedNoStoreMiddleware:
 class AuthRateLimitMiddleware:
     """
     Aplica rate limiting nas rotas de autenticação do Django Admin (/admin/login),
-    DRF (/api-auth/login) e tentativas de autenticação/falhas 401 na API (/api/).
+    DRF (/api-auth/login) e tentativas de autenticação/falhas 401 na API (/api/),
+    isolando o contador de integrações/webhooks (/api/webhooks/, /api/webhook/) do fluxo de usuários.
     """
+
+    INTEGRATION_AUTH_PREFIXES = (
+        '/api/webhooks/',
+        '/api/webhook/',
+    )
+    USER_API_AUTH_BUCKET = 'drf_auth_failed'
+    INTEGRATION_AUTH_BUCKET = 'integration_auth_failed'
+    USER_API_AUTH_LIMIT = 10
+    USER_API_AUTH_WINDOW = 60
+    INTEGRATION_AUTH_LIMIT = 10
+    INTEGRATION_AUTH_WINDOW = 60
 
     def __init__(self, get_response):
         self.get_response = get_response
+
+    @classmethod
+    def _is_integration_api_path(cls, path: str) -> bool:
+        for prefix in cls.INTEGRATION_AUTH_PREFIXES:
+            if path.startswith(prefix) or path == prefix.rstrip('/'):
+                return True
+        return False
 
     def __call__(self, request):
         path = getattr(request, 'path', '') or ''
@@ -92,24 +111,57 @@ class AuthRateLimitMiddleware:
             if limited is not None:
                 return limited
 
-        is_api_path = path.startswith('/api/')
-        if is_api_path:
+        is_integration_path = self._is_integration_api_path(path)
+        is_user_api_path = path.startswith('/api/') and not is_integration_path
+
+        if is_integration_path:
             limited = get_rate_limit_response_if_blocked(
-                request, 'drf_auth_failed', 10, 60, scope='ip'
+                request,
+                self.INTEGRATION_AUTH_BUCKET,
+                self.INTEGRATION_AUTH_LIMIT,
+                self.INTEGRATION_AUTH_WINDOW,
+                scope='ip',
+            )
+            if limited is not None:
+                return limited
+        elif is_user_api_path:
+            limited = get_rate_limit_response_if_blocked(
+                request,
+                self.USER_API_AUTH_BUCKET,
+                self.USER_API_AUTH_LIMIT,
+                self.USER_API_AUTH_WINDOW,
+                scope='ip',
             )
             if limited is not None:
                 return limited
 
         response = self.get_response(request)
 
-        if is_api_path:
-            status_code = getattr(response, 'status_code', None)
+        status_code = getattr(response, 'status_code', None)
+        if is_integration_path:
+            if status_code == 401:
+                limited = check_rate_limit(
+                    request,
+                    self.INTEGRATION_AUTH_BUCKET,
+                    self.INTEGRATION_AUTH_LIMIT,
+                    self.INTEGRATION_AUTH_WINDOW,
+                    scope='ip',
+                )
+                if limited is not None:
+                    return limited
+        elif is_user_api_path:
             meta = getattr(request, 'META', {}) or {}
             has_auth_header = bool((meta.get('HTTP_AUTHORIZATION') or '').strip())
             user = getattr(request, 'user', None)
             is_authenticated = bool(user is not None and getattr(user, 'is_authenticated', False))
             if status_code == 401 or (status_code == 403 and has_auth_header and not is_authenticated):
-                limited = check_rate_limit(request, 'drf_auth_failed', 10, 60, scope='ip')
+                limited = check_rate_limit(
+                    request,
+                    self.USER_API_AUTH_BUCKET,
+                    self.USER_API_AUTH_LIMIT,
+                    self.USER_API_AUTH_WINDOW,
+                    scope='ip',
+                )
                 if limited is not None:
                     return limited
 

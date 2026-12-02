@@ -3,6 +3,7 @@ from django import forms
 from django.contrib import admin, messages
 from django.contrib.auth.models import User
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.files.uploadedfile import UploadedFile
 from django.db import transaction
 from django.db.models import Q
 from django.shortcuts import redirect
@@ -17,6 +18,10 @@ from .models import (
     PropertyDeletionBlockedError, delete_or_archive_property,
     WhatsAppTemplate, CalendarIntegration,
     PendingCalendarDeletion, SecurityAuditLog,
+)
+from .models.properties import (
+    track_property_image_writes,
+    validate_and_process_property_image,
 )
 from .services.lead_transitions import (
     LeadTransitionError,
@@ -262,8 +267,23 @@ class CompanyAdmin(ManagerOnlyAdminMixin, admin.ModelAdmin):
     masked_cnpj_col.short_description = 'CNPJ'
 
 
+class PropertyImageInlineForm(forms.ModelForm):
+    class Meta:
+        model = PropertyImage
+        fields = ['image', 'caption', 'is_featured', 'order']
+
+    def clean_image(self):
+        image = self.cleaned_data.get('image')
+        if image and (isinstance(image, UploadedFile) or not getattr(image, '_committed', True)):
+            validate_and_process_property_image(image)
+            if hasattr(image, 'seek'):
+                image.seek(0)
+        return image
+
+
 class PropertyImageInline(admin.TabularInline):
     model = PropertyImage
+    form = PropertyImageInlineForm
     extra = 1
     fields = ['image', 'caption', 'is_featured', 'order']
 
@@ -350,6 +370,19 @@ class PropertyAdmin(admin.ModelAdmin):
         if not is_user_manager(request.user):
             obj.captured_by = request.user
         super().save_model(request, obj, form, change)
+
+    def save_related(self, request, form, formsets, change):
+        with track_property_image_writes():
+            return super().save_related(request, form, formsets, change)
+
+    def changeform_view(self, request, object_id=None, form_url='', extra_context=None):
+        with track_property_image_writes():
+            return super().changeform_view(
+                request,
+                object_id=object_id,
+                form_url=form_url,
+                extra_context=extra_context,
+            )
 
     def get_deleted_objects(self, objs, request):
         deletable_objects, model_count, perms_needed, protected = super().get_deleted_objects(objs, request)

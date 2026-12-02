@@ -255,3 +255,15 @@ def order_choices_other_last(choices, *, alphabetical: bool = False) -> list[tup
         regulars.sort(key=lambda item: str(item[1]).strip().lower())
 
     return placeholders + regulars + others
+
+
+ILLEGAL_XML_CONTROL_CHARS_RE = re.compile(
+    r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]'
+)
+
+
+def sanitize_xml_control_chars(value) -> str:
+    """Remove caracteres de controle ilegais para XML 1.0 e OpenPyXL (preservando \\t, \\n e \\r)."""
+    if value is None:
+        return ''
+    return ILLEGAL_XML_CONTROL_CHARS_RE.sub('', str(value))

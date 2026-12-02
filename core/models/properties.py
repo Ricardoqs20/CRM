@@ -1,6 +1,8 @@
+import contextvars
 import logging
 import os
 import re
+from contextlib import contextmanager
 from io import BytesIO
 
 from PIL import Image, UnidentifiedImageError
@@ -31,6 +33,41 @@ def _safe_delete_storage_file(storage, file_name):
         storage.delete(file_name)
     except Exception as exc:
         logger.warning('Falha ao remover arquivo de imagem %s do storage: %s', file_name, exc)
+
+
+_ACTIVE_STORAGE_TRACKER: contextvars.ContextVar[list | None] = contextvars.ContextVar(
+    'property_image_storage_tracker',
+    default=None,
+)
+
+
+@contextmanager
+def track_property_image_writes():
+    """Rastreia arquivos recém-gravados por PropertyImage.save() e remove órfãos em exceção/rollback."""
+    parent = _ACTIVE_STORAGE_TRACKER.get()
+    if parent is not None:
+        yield parent
+        return
+
+    written: list[tuple] = []
+    token = _ACTIVE_STORAGE_TRACKER.set(written)
+    failed = False
+    try:
+        yield written
+    except Exception:
+        failed = True
+        raise
+    finally:
+        _ACTIVE_STORAGE_TRACKER.reset(token)
+        should_cleanup = failed
+        if not should_cleanup:
+            try:
+                should_cleanup = bool(transaction.get_rollback())
+            except Exception:
+                should_cleanup = False
+        if should_cleanup:
+            for st, fname in reversed(written):
+                _safe_delete_storage_file(st, fname)
 
 
 def validate_and_process_property_image(uploaded_file):
@@ -507,6 +544,11 @@ class PropertyImage(models.Model):
             if should_process_image and written_storage and written_name:
                 _safe_delete_storage_file(written_storage, written_name)
             raise
+
+        if should_process_image and written_storage and written_name:
+            tracker = _ACTIVE_STORAGE_TRACKER.get()
+            if tracker is not None:
+                tracker.append((written_storage, written_name))
 
         if old_image_name and old_image_name != self.image.name:
             transaction.on_commit(lambda: _safe_delete_storage_file(old_storage, old_image_name))

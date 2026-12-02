@@ -599,8 +599,19 @@
                 }
             } catch (e) {}
             try {
-                if (navigator.serviceWorker && navigator.serviceWorker.controller) {
-                    navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_AUTH_CACHES' });
+                if (navigator.serviceWorker) {
+                    if (navigator.serviceWorker.controller) {
+                        navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_AUTH_CACHES' });
+                    }
+                    if (navigator.serviceWorker.getRegistrations) {
+                        navigator.serviceWorker.getRegistrations().then(function(regs) {
+                            regs.forEach(function(reg) {
+                                if (reg.active) {
+                                    reg.active.postMessage({ type: 'CLEAR_AUTH_CACHES' });
+                                }
+                            });
+                        }).catch(function() {});
+                    }
                 }
             } catch (e) {}
         }
@@ -628,7 +639,17 @@
         });
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', function() {
-                navigator.serviceWorker.register('/static/js/sw.js')
+                if (navigator.serviceWorker.getRegistrations) {
+                    navigator.serviceWorker.getRegistrations().then(function(regs) {
+                        regs.forEach(function(reg) {
+                            var scriptUrl = (reg.active && reg.active.scriptURL) || (reg.installing && reg.installing.scriptURL) || (reg.waiting && reg.waiting.scriptURL) || '';
+                            if (scriptUrl.indexOf('/static/js/sw.js') !== -1) {
+                                reg.unregister().catch(function() {});
+                            }
+                        });
+                    }).catch(function() {});
+                }
+                navigator.serviceWorker.register('/sw.js', { scope: '/' })
                     .then(function(reg) { console.log('PWA: SW registered', reg.scope); })
                     .catch(function(err) { console.log('PWA: SW failed', err); });
             });

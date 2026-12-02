@@ -486,7 +486,8 @@ def can_delete_person(user, person: Person) -> bool:
 
 def find_person_by_phone(phone: str, queryset=None):
     """
-    Busca determinística de contato por telefone normalizado sem levantar MultipleObjectsReturned.
+    Busca determinística e indexada de contato por telefone normalizado sem varredura linear
+    e sem levantar MultipleObjectsReturned.
     """
     from core.utils import normalize_phone
 
@@ -495,24 +496,12 @@ def find_person_by_phone(phone: str, queryset=None):
     if not raw:
         return None
     if raw.startswith('sem-fone-'):
-        return qs.filter(phone=raw).order_by('id').first()
+        return qs.filter(phone_normalized=raw[:32]).order_by('id').first()
 
-    normalized = normalize_phone(raw)
+    normalized = normalize_phone(raw)[:32]
     if not normalized:
         return None
-    if normalized.startswith('sem-fone-'):
-        return qs.filter(phone=normalized).order_by('id').first()
-
-    exact = qs.filter(phone__in={raw, normalized}).order_by('id').first()
-    if exact is not None:
-        return exact
-
-    if len(normalized) >= 8:
-        for candidate in qs.exclude(phone='').order_by('id'):
-            if normalize_phone(candidate.phone) == normalized:
-                return candidate
-
-    return None
+    return qs.filter(phone_normalized=normalized).order_by('id').first()
 
 
 def get_user_team_id(user) -> int | None:

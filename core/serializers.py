@@ -42,6 +42,7 @@ class PersonSerializer(serializers.ModelSerializer):
             'lgpd_legal_basis', 'lgpd_revoked_at',
             'preferences', 'created_at', 'updated_at',
         ]
+        read_only_fields = ['lgpd_consent_at', 'lgpd_revoked_at', 'created_at', 'updated_at']
         extra_kwargs = {
             'document': {'write_only': True},
             'cpf': {'write_only': True},

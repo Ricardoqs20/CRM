@@ -1,6 +1,7 @@
 from django.db import models
 from django.contrib.auth.models import User
 from core.crypto import EncryptedTextField, compute_blind_index, mask_document
+from core.utils import normalize_phone
 
 
 class Person(models.Model):
@@ -23,6 +24,14 @@ class Person(models.Model):
     name = models.CharField(max_length=255, verbose_name='Nome Completo')
     email = models.EmailField(blank=True, null=True, verbose_name='E-mail')
     phone = models.CharField(max_length=50, blank=True, default='', verbose_name='Telefone / WhatsApp')
+    phone_normalized = models.CharField(
+        max_length=32,
+        blank=True,
+        default='',
+        db_index=True,
+        editable=False,
+        verbose_name='Telefone Normalizado',
+    )
     secondary_phone = models.CharField(max_length=50, blank=True, null=True, verbose_name='Telefone Secundário')
     document = EncryptedTextField(blank=True, null=True, verbose_name='CPF / CNPJ')
     document_hash = models.CharField(max_length=64, blank=True, default='', db_index=True, editable=False, verbose_name='Índice Cego Documento')
@@ -55,14 +64,18 @@ class Person(models.Model):
         indexes = [
             models.Index(fields=['assigned_agent', 'created_at'], name='person_agent_created_idx'),
             models.Index(fields=['client_type', 'created_at'], name='person_type_created_idx'),
+            models.Index(fields=['assigned_agent', 'phone_normalized'], name='person_agent_phone_norm_idx'),
         ]
 
     def save(self, *args, **kwargs):
+        self.phone_normalized = normalize_phone(self.phone)[:32]
         self.document_hash = compute_blind_index(self.document)
         self.cpf_hash = compute_blind_index(self.cpf)
         update_fields = kwargs.get('update_fields')
         if update_fields is not None:
             uf = set(update_fields)
+            if 'phone' in uf:
+                uf.add('phone_normalized')
             if 'document' in uf:
                 uf.add('document_hash')
             if 'cpf' in uf:

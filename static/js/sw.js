@@ -40,7 +40,7 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
 
   // Cache-first exclusivamente para ativos estáticos públicos (/static/)
-  if (url.pathname.startsWith('/static/')) {
+  if (url.pathname.startsWith('/static/') && url.pathname !== '/static/js/sw.js') {
     event.respondWith(
       caches.match(req).then((cached) => cached || fetch(req).then((res) => {
         if (res && res.ok) {

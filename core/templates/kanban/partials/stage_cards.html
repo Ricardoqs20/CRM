@@ -1,0 +1,14 @@
+{% for lead in stage.filtered_leads %}
+    {% include 'kanban/partials/lead_card.html' with lead=lead %}
+{% endfor %}
+{% if stage.has_more_leads %}
+<div id="stage-load-more-{{ stage.id }}" class="pt-1">
+    <button type="button"
+            hx-get="{% url 'kanban' %}?stage_id={{ stage.id }}&page={{ stage.next_page }}&per_stage={{ kanban_per_stage }}&q={{ q|urlencode }}&agent_id={{ current_agent|urlencode }}&transaction_type={{ current_trans|urlencode }}"
+            hx-target="#stage-load-more-{{ stage.id }}"
+            hx-swap="outerHTML"
+            class="w-full py-1.5 px-2 text-[11px] font-semibold text-[#01125B] bg-white hover:bg-slate-100 border border-slate-200 rounded-lg transition">
+        Carregar mais ({{ stage.remaining_count }})
+    </button>
+</div>
+{% endif %}

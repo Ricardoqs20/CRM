@@ -8,6 +8,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal, ROUND_HALF_UP
+from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
 from django.conf import settings
@@ -127,6 +128,7 @@ from .utils import (
     parse_brl_decimal,
     parse_split_datetime,
     parse_strict_bool,
+    sanitize_xml_control_chars,
 )
 
 
@@ -143,16 +145,21 @@ class PersonViewSet(viewsets.ModelViewSet):
         return get_accessible_persons_qs(self.request.user).select_related('assigned_agent', 'preferences')
 
     def perform_create(self, serializer):
-        extra = {}
+        serializer.validated_data.pop('lgpd_consent_at', None)
+        serializer.validated_data.pop('lgpd_revoked_at', None)
+        extra = {
+            'lgpd_revoked_at': None,
+        }
         if not is_user_manager(self.request.user):
             extra['assigned_agent'] = self.request.user
         lgpd_consent = bool(serializer.validated_data.get('lgpd_consent', False))
         extra['lgpd_consent'] = lgpd_consent
         if lgpd_consent:
-            if not serializer.validated_data.get('lgpd_consent_at'):
-                extra['lgpd_consent_at'] = timezone.now()
+            extra['lgpd_consent_at'] = timezone.now()
             extra['lgpd_origin'] = serializer.validated_data.get('lgpd_origin') or 'api_drf'
             extra['lgpd_legal_basis'] = serializer.validated_data.get('lgpd_legal_basis') or 'consent'
+        else:
+            extra['lgpd_consent_at'] = None
         serializer.save(**extra)
 
     def perform_update(self, serializer):
@@ -166,6 +173,8 @@ class PersonViewSet(viewsets.ModelViewSet):
                 raise PermissionDenied('Você só pode editar contatos sob sua titularidade.')
 
             validated = dict(serializer.validated_data)
+            validated.pop('lgpd_consent_at', None)
+            validated.pop('lgpd_revoked_at', None)
             if not is_user_manager(self.request.user):
                 validated.pop('assigned_agent', None)
 
@@ -179,7 +188,7 @@ class PersonViewSet(viewsets.ModelViewSet):
                     validated['lgpd_revoked_at'] = timezone.now()
                 elif not prev_consent and new_consent:
                     validated['lgpd_revoked_at'] = None
-                    validated['lgpd_consent_at'] = validated.get('lgpd_consent_at') or timezone.now()
+                    validated['lgpd_consent_at'] = timezone.now()
                     regranted_after_revocation = was_revoked
 
             update_fields = []
@@ -1129,10 +1138,14 @@ def _sync_document_and_cpf(normalized_doc: str | None) -> tuple[str | None, str 
 # VIEWS DO FUNIL KANBAN & VISÃO 360° DO LEAD
 # ==========================================
 
+KANBAN_STAGE_PAGE_SIZE = 25
+KANBAN_MAX_STAGE_PAGE_SIZE = 100
+
+
 @login_required(login_url='crm_login')
 @rate_limit('search_kanban', 30, 60, scope='user_or_ip')
 def kanban_view(request):
-    """View do Funil Kanban com Filtros Reativos HTMX"""
+    """View do Funil Kanban com Filtros Reativos HTMX e Paginação por Coluna"""
     user_is_mgr = is_user_manager(request.user)
     pipeline = Pipeline.objects.filter(is_default=True).first() or Pipeline.objects.first()
 
@@ -1140,8 +1153,18 @@ def kanban_view(request):
     raw_agent_id = request.GET.get('agent_id', '').strip()
     try:
         agent_pk = _parse_optional_positive_int(raw_agent_id, 'Corretor')
+        page = _parse_optional_positive_int(request.GET.get('page'), 'Página') or 1
+        raw_per_stage = _parse_optional_positive_int(request.GET.get('per_stage'), 'Limite por etapa')
+        target_stage_id = _parse_optional_positive_int(request.GET.get('stage_id'), 'Etapa')
     except ValueError:
-        return HttpResponseBadRequest('Parâmetro de ID inválido.')
+        return HttpResponseBadRequest('Parâmetro de paginação ou ID inválido.')
+
+    per_stage = (
+        min(raw_per_stage, KANBAN_MAX_STAGE_PAGE_SIZE)
+        if raw_per_stage is not None
+        else KANBAN_STAGE_PAGE_SIZE
+    )
+    offset = (page - 1) * per_stage
     agent_id = str(agent_pk) if agent_pk is not None else ''
     transaction_type = request.GET.get('transaction_type', '').strip()
 
@@ -1156,20 +1179,80 @@ def kanban_view(request):
     elif agent_pk is not None:
         lead_filter &= Q(agent_id=agent_pk)
 
-    stages = list(
-        Stage.objects.filter(pipeline=pipeline).prefetch_related(
-            Prefetch(
-                'leads',
-                queryset=PropertyLead.objects.filter(lead_filter).select_related('client', 'agent')
+    if target_stage_id is not None and request.headers.get('HX-Request'):
+        target_stage = Stage.objects.filter(pipeline=pipeline, pk=target_stage_id).first() if pipeline else None
+        if target_stage is None:
+            return HttpResponseBadRequest('Etapa inválida para este funil.')
+
+        agg = PropertyLead.objects.filter(lead_filter, stage_id=target_stage.id).aggregate(
+            total_count=Count('id'),
+            total_budget=Sum('budget'),
+        )
+        total_count = int(agg.get('total_count') or 0)
+        total_budget = agg.get('total_budget') or Decimal('0.00')
+        if total_count > 0 and offset < total_count:
+            page_leads = list(
+                PropertyLead.objects.filter(lead_filter, stage_id=target_stage.id)
+                .select_related('client', 'agent')
+                .order_by('-created_at', '-id')[offset:offset + per_stage]
             )
-        ).order_by('order')
-    ) if pipeline else []
+        else:
+            page_leads = []
+
+        target_stage.filtered_leads = page_leads
+        target_stage.filtered_count = total_count
+        target_stage.filtered_total_budget = total_budget
+        target_stage.has_more_leads = (offset + len(page_leads)) < total_count
+        target_stage.next_page = (page + 1) if target_stage.has_more_leads else None
+        target_stage.remaining_count = max(0, total_count - (offset + len(page_leads)))
+
+        return render(
+            request,
+            'kanban/partials/stage_cards.html',
+            {
+                'stage': target_stage,
+                'q': q,
+                'current_agent': agent_id,
+                'current_trans': transaction_type,
+                'kanban_per_stage': per_stage,
+                'kanban_page': page,
+            },
+        )
+
+    stages = list(Stage.objects.filter(pipeline=pipeline).order_by('order', 'id')) if pipeline else []
+    stage_totals_map = {}
+    if stages:
+        stage_ids = [stg.id for stg in stages]
+        totals_rows = (
+            PropertyLead.objects.filter(lead_filter, stage_id__in=stage_ids)
+            .values('stage_id')
+            .annotate(total_count=Count('id'), total_budget=Sum('budget'))
+        )
+        stage_totals_map = {
+            row['stage_id']: (
+                int(row['total_count'] or 0),
+                row['total_budget'] or Decimal('0.00'),
+            )
+            for row in totals_rows
+        }
 
     for stg in stages:
-        filtered_leads = list(stg.leads.all())
-        stg.filtered_leads = filtered_leads
-        stg.filtered_count = len(filtered_leads)
-        stg.filtered_total_budget = sum((l.budget or Decimal('0.00')) for l in filtered_leads)
+        total_count, total_budget = stage_totals_map.get(stg.id, (0, Decimal('0.00')))
+        if total_count > 0 and offset < total_count:
+            page_leads = list(
+                PropertyLead.objects.filter(lead_filter, stage_id=stg.id)
+                .select_related('client', 'agent')
+                .order_by('-created_at', '-id')[offset:offset + per_stage]
+            )
+        else:
+            page_leads = []
+
+        stg.filtered_leads = page_leads
+        stg.filtered_count = total_count
+        stg.filtered_total_budget = total_budget
+        stg.has_more_leads = (offset + len(page_leads)) < total_count
+        stg.next_page = (page + 1) if stg.has_more_leads else None
+        stg.remaining_count = max(0, total_count - (offset + len(page_leads)))
 
     agents = User.objects.filter(is_active=True).order_by('first_name', 'username')
 
@@ -1180,6 +1263,8 @@ def kanban_view(request):
         'q': q,
         'current_agent': agent_id,
         'current_trans': transaction_type,
+        'kanban_per_stage': per_stage,
+        'kanban_page': page,
         'is_manager': user_is_mgr,
         'origin_choices': order_choices_other_last(PropertyLead.ORIGIN_CHOICES),
         'property_type_choices': order_choices_other_last(PropertyLead.PROPERTY_TYPES),
@@ -2655,26 +2740,54 @@ def task_list_view(request):
 def task_create_view(request):
     """Criação de Tarefa / Follow-up (do modal ou do drawer do lead)"""
     if request.method == 'POST':
-        title = request.POST.get('title')
-        task_type = request.POST.get('task_type', 'general')
-        priority = request.POST.get('priority', 'medium')
         try:
             assigned_to_id = _parse_optional_positive_int(request.POST.get('assigned_to'), 'Responsável')
             lead_id = _parse_optional_positive_int(request.POST.get('lead_id'), 'Lead')
             property_id = _parse_optional_positive_int(request.POST.get('property_id'), 'Imóvel')
         except ValueError:
             return HttpResponseBadRequest('Parâmetro de ID inválido.')
-        description = request.POST.get('description', '')
 
-        try:
-            due_date = parse_split_datetime(request.POST, 'due_date', required=True)
-        except ValueError as exc:
-            messages.error(request, str(exc))
+        def _invalid_task_input(message: str):
+            accept_hdr = request.headers.get('Accept', '')
+            if 'application/json' in accept_hdr:
+                return JsonResponse({'error': message}, status=400)
+            if request.headers.get('HX-Request') or request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+                return HttpResponseBadRequest(message)
+            messages.error(request, message)
             redirect_to = request.POST.get('redirect_to')
             if redirect_to == 'drawer' and lead_id:
                 return redirect('kanban')
             safe_ref = get_safe_redirect_url(request, request.META.get('HTTP_REFERER'), reverse('task_list'))
             return redirect(safe_ref)
+
+        title = (request.POST.get('title') or '').strip()
+        if not title:
+            return _invalid_task_input('O título da tarefa é obrigatório.')
+        if len(title) > 255:
+            return _invalid_task_input('O título da tarefa deve ter no máximo 255 caracteres.')
+
+        if 'task_type' in request.POST:
+            task_type = (request.POST.get('task_type') or '').strip()
+        elif 'category' in request.POST:
+            task_type = (request.POST.get('category') or '').strip()
+        else:
+            task_type = 'general'
+
+        valid_task_types = dict(Activity.TASK_TYPES)
+        if task_type not in valid_task_types:
+            return _invalid_task_input('Categoria de tarefa inválida.')
+
+        priority = (request.POST.get('priority') or 'medium').strip() if 'priority' in request.POST else 'medium'
+        valid_priorities = dict(Activity.PRIORITY_CHOICES)
+        if priority not in valid_priorities:
+            return _invalid_task_input('Prioridade de tarefa inválida.')
+
+        description = request.POST.get('description', '')
+
+        try:
+            due_date = parse_split_datetime(request.POST, 'due_date', required=True)
+        except ValueError as exc:
+            return _invalid_task_input(str(exc))
 
         if is_user_manager(request.user) and assigned_to_id:
             assigned_to = User.objects.filter(pk=assigned_to_id).first() or request.user
@@ -3401,8 +3514,17 @@ def lead_webhook_ingest_view(request):
 
 
 def _safe_cdata(val) -> str:
-    """Previne quebra/injeção de bloco CDATA no XML."""
-    return str(val or '').replace(']]>', ']]]]><![CDATA[>')
+    """Remove caracteres ilegais para XML 1.0 e previne quebra/injeção de bloco CDATA."""
+    cleaned = sanitize_xml_control_chars('' if val is None else str(val))
+    return cleaned.replace(']]>', ']]]]><![CDATA[>')
+
+
+def _safe_xml_text(val, *, attr: bool = False) -> str:
+    """Remove caracteres ilegais para XML 1.0 e escapa texto/atributos XML."""
+    cleaned = sanitize_xml_control_chars('' if val is None else str(val))
+    if attr:
+        return xml_escape(cleaned, {'"': '&quot;', "'": '&apos;'})
+    return xml_escape(cleaned)
 
 
 def _format_vrsync_number(val) -> str:
@@ -3507,7 +3629,7 @@ def portal_xml_feed_view(request):
         'xsi:schemaLocation="http://www.vivareal.com/schemas/1.0/VRSync http://xml.vivareal.com/vrsync.xsd">',
         '  <Header>',
         '    <Provider>ImobiCRM</Provider>',
-        f'    <Email>{xml_escape(contact_email)}</Email>',
+        f'    <Email>{_safe_xml_text(contact_email)}</Email>',
         '    <ContactName>Equipe Comercial ImobiCRM</ContactName>',
         f'    <PublishDate>{timezone.now().strftime("%Y-%m-%dT%H:%M:%S")}</PublishDate>',
         '  </Header>',
@@ -3517,10 +3639,12 @@ def portal_xml_feed_view(request):
     for prop in props_list:
         tx_type = tx_map.get(prop.transaction_type, 'For Sale')
         vrsync_prop_type = type_map.get(prop.property_type, 'Residential / Apartment')
-        state_abbr = xml_escape(str(prop.state or 'MA').strip()[:2].upper())
+        state_abbr_raw = sanitize_xml_control_chars(str(prop.state or 'MA')).strip()[:2].upper() or 'MA'
+        state_abbr_attr = _safe_xml_text(state_abbr_raw, attr=True)
+        state_abbr_text = _safe_xml_text(state_abbr_raw)
 
         xml_lines.append('    <Listing>')
-        xml_lines.append(f'      <ListingID>{xml_escape(str(prop.code or ""))}</ListingID>')
+        xml_lines.append(f'      <ListingID>{_safe_xml_text(prop.code or "")}</ListingID>')
         xml_lines.append(f'      <Title><![CDATA[{_safe_cdata(prop.title)}]]></Title>')
         xml_lines.append(f'      <TransactionType>{tx_type}</TransactionType>')
         xml_lines.append('      <PublicationType>STANDARD</PublicationType>')
@@ -3535,7 +3659,7 @@ def portal_xml_feed_view(request):
                         reverse('portal_property_image', kwargs={'image_id': img.id})
                     )
                 primary_attr = 'true' if img.is_featured else 'false'
-                xml_lines.append(f'        <Item medium="image" primary="{primary_attr}">{xml_escape(media_url)}</Item>')
+                xml_lines.append(f'        <Item medium="image" primary="{primary_attr}">{_safe_xml_text(media_url)}</Item>')
         xml_lines.append('      </Media>')
 
         xml_lines.append('      <Details>')
@@ -3576,7 +3700,7 @@ def portal_xml_feed_view(request):
 
         xml_lines.append('      <Location displayAddress="Neighborhood">')
         xml_lines.append('        <Country abbreviation="BR">Brasil</Country>')
-        xml_lines.append(f'        <State abbreviation="{state_abbr}">{state_abbr}</State>')
+        xml_lines.append(f'        <State abbreviation="{state_abbr_attr}">{state_abbr_text}</State>')
         xml_lines.append(f'        <City><![CDATA[{_safe_cdata(prop.city)}]]></City>')
         if prop.neighborhood:
             xml_lines.append(f'        <Neighborhood><![CDATA[{_safe_cdata(prop.neighborhood)}]]></Neighborhood>')
@@ -3584,7 +3708,7 @@ def portal_xml_feed_view(request):
 
         xml_lines.append('      <ContactInfo>')
         xml_lines.append('        <Name>Equipe Comercial ImobiCRM</Name>')
-        xml_lines.append(f'        <Email>{xml_escape(contact_email)}</Email>')
+        xml_lines.append(f'        <Email>{_safe_xml_text(contact_email)}</Email>')
         xml_lines.append('      </ContactInfo>')
         xml_lines.append('    </Listing>')
 
@@ -3746,9 +3870,14 @@ def contact_list_view(request):
     if client_type:
         base_qs = base_qs.filter(client_type=client_type)
 
-    agent_id = request.GET.get('agent', '')
-    if user_is_mgr and agent_id:
-        base_qs = base_qs.filter(assigned_agent_id=agent_id)
+    raw_agent_id = (request.GET.get('agent') or '').strip()
+    try:
+        agent_pk = _parse_optional_positive_int(raw_agent_id, 'Corretor')
+    except ValueError:
+        return HttpResponseBadRequest('Parâmetro de ID inválido.')
+    agent_id = str(agent_pk) if agent_pk is not None else ''
+    if user_is_mgr and agent_pk is not None:
+        base_qs = base_qs.filter(assigned_agent_id=agent_pk)
 
     qs = base_qs
     q = request.GET.get('q', '').strip()
@@ -4942,4 +5071,22 @@ def healthcheck_view(request):
         status=200 if is_healthy else 503,
     )
     response['Cache-Control'] = 'no-store'
+    return response
+
+
+def service_worker_view(request):
+    """Serve o Service Worker PWA na rota raiz /sw.js com escopo '/' e sem cache."""
+    if request.method not in ('GET', 'HEAD'):
+        return HttpResponseNotAllowed(['GET', 'HEAD'])
+
+    sw_path = Path(settings.BASE_DIR) / 'static' / 'js' / 'sw.js'
+    if not sw_path.is_file():
+        raise Http404('Service worker não encontrado.')
+
+    sw_source = sw_path.read_text(encoding='utf-8')
+    response = HttpResponse(sw_source, content_type='application/javascript; charset=utf-8')
+    response['Service-Worker-Allowed'] = '/'
+    response['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+    response['Pragma'] = 'no-cache'
+    response['Expires'] = '0'
     return response

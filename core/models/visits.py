@@ -29,6 +29,12 @@ class PropertyVisit(models.Model):
         (4, '⭐⭐⭐⭐ 4 - Gostou Muito'),
         (5, '⭐⭐⭐⭐⭐ 5 - Excelente / Alto Interesse'),
     ]
+    GOOGLE_SYNC_STATUS_CHOICES = [
+        ('idle', 'Não pendente'),
+        ('pending', 'Pendente de sincronização'),
+        ('synced', 'Sincronizado'),
+        ('failed', 'Falha transitória (aguardando retentativa)'),
+    ]
 
     lead = models.ForeignKey(PropertyLead, on_delete=models.CASCADE, related_name='visits', verbose_name='Lead / Cliente')
     visit_property = models.ForeignKey(Property, on_delete=models.PROTECT, related_name='visits', verbose_name='Imóvel a Visitar')
@@ -60,6 +66,36 @@ class PropertyVisit(models.Model):
         db_default='',
         verbose_name='ID do Calendário no Google Agenda',
     )
+    google_sync_status = models.CharField(
+        max_length=16,
+        choices=GOOGLE_SYNC_STATUS_CHOICES,
+        default='pending',
+        db_default='idle',
+        db_index=True,
+        verbose_name='Estado de Sincronização Google',
+    )
+    google_sync_version = models.PositiveIntegerField(
+        default=1,
+        db_default=1,
+        verbose_name='Versão de Sincronização Google',
+    )
+    google_sync_attempts = models.PositiveIntegerField(
+        default=0,
+        db_default=0,
+        verbose_name='Tentativas de Sincronização Google',
+    )
+    google_sync_last_error = models.TextField(
+        blank=True,
+        default='',
+        db_default='',
+        verbose_name='Último Erro de Sincronização Google',
+    )
+    google_sync_next_retry_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        db_index=True,
+        verbose_name='Próxima Retentativa Google',
+    )
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -70,7 +106,49 @@ class PropertyVisit(models.Model):
         ordering = ['-scheduled_date']
         indexes = [
             models.Index(fields=['agent', 'status', 'scheduled_date'], name='visit_agent_status_dt_idx'),
+            models.Index(fields=['google_sync_status', 'google_sync_next_retry_at'], name='visit_gsync_status_retry_idx'),
         ]
+
+    def save(self, *args, **kwargs):
+        sync_only_fields = {
+            'google_event_id',
+            'google_calendar_id',
+            'google_sync_status',
+            'google_sync_version',
+            'google_sync_attempts',
+            'google_sync_last_error',
+            'google_sync_next_retry_at',
+            'updated_at',
+        }
+        update_fields = kwargs.get('update_fields')
+        is_sync_only_update = (
+            update_fields is not None
+            and bool(update_fields)
+            and set(update_fields).issubset(sync_only_fields)
+        )
+        if not is_sync_only_update:
+            if self._state.adding:
+                self.google_sync_version = max(1, int(self.google_sync_version or 1))
+            else:
+                current_ver = (
+                    PropertyVisit.objects.filter(pk=self.pk)
+                    .values_list('google_sync_version', flat=True)
+                    .first()
+                )
+                self.google_sync_version = int(current_ver or self.google_sync_version or 0) + 1
+            self.google_sync_status = 'pending'
+            self.google_sync_last_error = ''
+            self.google_sync_next_retry_at = None
+            if update_fields is not None:
+                uf = set(update_fields)
+                uf.update({
+                    'google_sync_version',
+                    'google_sync_status',
+                    'google_sync_last_error',
+                    'google_sync_next_retry_at',
+                })
+                kwargs['update_fields'] = list(uf)
+        super().save(*args, **kwargs)
 
     def __str__(self):
         local_dt = timezone.localtime(self.scheduled_date) if timezone.is_aware(self.scheduled_date) else self.scheduled_date

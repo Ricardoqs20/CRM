@@ -1,4 +1,5 @@
 import io
+import json
 import re
 from datetime import date, datetime
 from decimal import Decimal
@@ -31,7 +32,7 @@ from core.models import (
     Stage,
 )
 from core.security import get_accessible_persons_qs, is_user_manager
-from core.utils import format_brl
+from core.utils import format_brl, sanitize_xml_control_chars
 
 
 DATASET_CHOICES = [
@@ -602,6 +603,64 @@ def _build_filter_summary(user, filters):
             summary.append(f"Ordenação: {PROPERTY_SORT_MAP[sort_val]}")
 
     return summary
+
+
+def _build_audit_filters_metadata(filters: dict) -> dict:
+    """Extrai metadados minimizados dos filtros aplicados sem expor busca livre ou PII."""
+    applied_keys = []
+    if filters.get('date_from'):
+        applied_keys.append('date_from')
+    if filters.get('date_to'):
+        applied_keys.append('date_to')
+    if filters.get('agent_id') is not None:
+        applied_keys.append('agent')
+    if filters.get('stage_id') is not None:
+        applied_keys.append('stage')
+    if filters.get('status'):
+        applied_keys.append('status')
+    if filters.get('transaction_type'):
+        applied_keys.append('transaction_type')
+    if filters.get('property_type'):
+        applied_keys.append('property_type')
+    if filters.get('neighborhood'):
+        applied_keys.append('neighborhood')
+    if filters.get('q'):
+        applied_keys.append('q')
+    if filters.get('sort'):
+        applied_keys.append('sort')
+
+    return {
+        'applied_keys': applied_keys,
+        'search_applied': bool(filters.get('q')),
+        'date_range_applied': bool(filters.get('date_from') or filters.get('date_to')),
+        'scope': (
+            'all_agents'
+            if (filters.get('is_manager') and filters.get('agent_id') is None)
+            else 'filtered_agent'
+        ),
+    }
+
+
+def format_export_audit_details(report: dict, *, export_format: str, actor=None) -> str:
+    """Formata metadados minimizados da exportação para gravação segura no SecurityAuditLog."""
+    audit_filters = report.get('audit_filters') or {}
+    actor_label = (
+        getattr(actor, 'username', None)
+        or (f'user#{actor.pk}' if getattr(actor, 'pk', None) else 'anonymous')
+    )
+    payload = {
+        'actor': actor_label,
+        'dataset': str(report.get('dataset') or ''),
+        'dataset_label': str(report.get('dataset_label') or ''),
+        'format': str(export_format or '').strip().upper(),
+        'exported_count': int(report.get('exported_count', 0)),
+        'total_count': int(report.get('total_count', 0)),
+        'truncated': bool(report.get('truncated', False)),
+        'filters_applied': list(audit_filters.get('applied_keys') or []),
+        'search_applied': bool(audit_filters.get('search_applied', False)),
+        'scope': str(audit_filters.get('scope') or ''),
+    }
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
 
 def _build_overview_dataset(
@@ -1422,6 +1481,7 @@ def build_report_data(
         'rows': rows,
         'excel_rows': excel_rows,
         'filter_summary': filter_summary,
+        'audit_filters': _build_audit_filters_metadata(filters),
         'total_count': total_count,
         'page_obj': page_obj,
         'truncated': truncated,
@@ -1430,10 +1490,10 @@ def build_report_data(
 
 
 def sanitize_excel_text(value) -> str:
-    """Neutraliza Formula Injection (Excel/LibreOffice DDE) em células textuais."""
+    """Sanitiza caracteres ilegais para XML/OpenPyXL e neutraliza Formula Injection (Excel/DDE)."""
     if value is None:
         return '-'
-    text = str(value)
+    text = sanitize_xml_control_chars(str(value))
     if text == '' or text == '-':
         return text
     stripped = text.lstrip()
@@ -1445,7 +1505,8 @@ def sanitize_excel_text(value) -> str:
 
 
 def _sanitize_sheet_title(title: str) -> str:
-    cleaned = re.sub(r'[:\\/?*\[\]]', '-', title or 'Relatorio').strip()
+    safe_title = sanitize_xml_control_chars(title or 'Relatorio')
+    cleaned = re.sub(r'[:\\/?*\[\]]', '-', safe_title).strip()
     return (cleaned or 'Relatorio')[:31]
 
 

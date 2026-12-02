@@ -17,6 +17,7 @@ from core.services.report_exporter import (
     build_report_data,
     export_report_pdf,
     export_report_xlsx,
+    format_export_audit_details,
 )
 
 
@@ -161,7 +162,7 @@ def reports_export_excel_view(request):
     log_security_event(
         action='data_export',
         target=f"Relatório Excel: {report['dataset_label']}",
-        details=' | '.join(report['filter_summary']),
+        details=format_export_audit_details(report, export_format='xlsx', actor=request.user),
         request=request,
     )
 
@@ -190,7 +191,7 @@ def reports_export_pdf_view(request):
     log_security_event(
         action='data_export',
         target=f"Relatório PDF: {report['dataset_label']}",
-        details=' | '.join(report['filter_summary']),
+        details=format_export_audit_details(report, export_format='pdf', actor=request.user),
         request=request,
     )
 

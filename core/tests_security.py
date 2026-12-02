@@ -2342,7 +2342,7 @@ class Phase3ABackendPerformanceTests(TestCase):
         self.assertFalse(loader.detect_conflicts())
         leaves = loader.graph.leaf_nodes('core')
         self.assertEqual(len(leaves), 1)
-        self.assertEqual(leaves[0][1], '0027_pendingcalendardeletion_origin_calendar_confirmed_and_more')
+        self.assertEqual(leaves[0][1], '0030_propertyvisit_google_sync_fields')
 
         # Nenhuma migração posterior à 0003 deve usar default=1 em Pipeline/Stage ou DeleteModel em entidades core
         protected_models = {'person', 'pipeline', 'stage', 'property', 'propertylead', 'propertyvisit'}
@@ -8126,6 +8126,1287 @@ class SecurityAuditA7A8Tests(TestCase):
         tpl_admin.save_model(req_mgr, global_obj, f_mgr_global, change=False)
         global_obj.refresh_from_db()
         self.assertTrue(global_obj.is_global)
+
+
+class SecurityAuditM2M10Tests(TestCase):
+    """Testes da Auditoria M2 (sanitização XML/XLSX) e M10 (validação de entrada em Tarefas e Contatos)."""
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+        self.manager = User.objects.create_user(username='m210_mgr', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.manager, role='manager', is_approved=True)
+
+        self.agent_a = User.objects.create_user(username='m210_agent_a', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_a, role='agent', is_approved=True)
+
+        self.agent_b = User.objects.create_user(username='m210_agent_b', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_b, role='agent', is_approved=True)
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_m2_xlsx_sanitizes_control_chars_preserving_native_types_and_formula_guard(self):
+        from datetime import date, datetime
+        from io import BytesIO
+        from openpyxl import load_workbook
+        from core.services.report_exporter import export_report_xlsx
+
+        sample_dt = timezone.make_aware(datetime(2026, 12, 2, 14, 30, 0), timezone.get_current_timezone())
+        sample_date = date(2026, 12, 2)
+
+        report_data = {
+            'dataset_label': 'Leads\x0bCom\x0cControle\x00',
+            'columns': ['Nome', 'Observações', 'Valor', 'Qtd', 'Data', 'Criado em'],
+            'col_types': ['text', 'text', 'currency', 'int', 'date', 'datetime'],
+            'excel_rows': [
+                [
+                    'Cliente\x00\x0b\x0c\x1f\x7f Limpo',
+                    '\x0b=SUM(A1:A2)\nLinha 2',
+                    Decimal('550000.00'),
+                    4,
+                    sample_date,
+                    sample_dt,
+                ],
+                [
+                    '=CMD()',
+                    'Texto\tcom\x0b tab e quebra\r\nfim',
+                    Decimal('120000.50'),
+                    2,
+                    sample_date,
+                    sample_dt,
+                ],
+            ],
+            'rows': [
+                [
+                    'Cliente Limpo',
+                    '=SUM(A1:A2)\nLinha 2',
+                    'R$ 550.000,00',
+                    '4',
+                    '02/12/2026',
+                    '02/12/2026 14:30',
+                ],
+                [
+                    '=CMD()',
+                    'Texto\tcom tab e quebra\r\nfim',
+                    'R$ 120.000,50',
+                    '2',
+                    '02/12/2026',
+                    '02/12/2026 14:30',
+                ],
+            ],
+            'total_count': 2,
+            'filter_summary': ['Filtro\x0bSeguro'],
+            'summary_cards': [{'label': 'KPI\x0cTotal', 'value': '2\x00'}],
+        }
+
+        xlsx_bytes = export_report_xlsx(report_data, generated_by=self.manager)
+        wb = load_workbook(BytesIO(xlsx_bytes), data_only=False)
+        ws = wb.active
+
+        # Encontra a linha do cabeçalho de dados
+        header_row_idx = None
+        for r_idx in range(1, ws.max_row + 1):
+            if ws.cell(row=r_idx, column=1).value == 'Nome':
+                header_row_idx = r_idx
+                break
+        self.assertIsNotNone(header_row_idx)
+
+        r1 = header_row_idx + 1
+        self.assertEqual(ws.cell(row=r1, column=1).value, 'Cliente Limpo')
+        self.assertEqual(ws.cell(row=r1, column=2).value, "'=SUM(A1:A2)\nLinha 2")
+        self.assertEqual(ws.cell(row=r1, column=2).data_type, 's')
+        self.assertAlmostEqual(float(ws.cell(row=r1, column=3).value), 550000.00)
+        self.assertEqual(ws.cell(row=r1, column=4).value, 4)
+        self.assertIsInstance(ws.cell(row=r1, column=5).value, (date, datetime))
+        self.assertIsInstance(ws.cell(row=r1, column=6).value, datetime)
+
+        r2 = header_row_idx + 2
+        self.assertEqual(ws.cell(row=r2, column=1).value, "'=CMD()")
+        self.assertEqual(ws.cell(row=r2, column=1).data_type, 's')
+        self.assertNotIn('\x0b', ws.cell(row=r2, column=2).value)
+        self.assertIn('\t', ws.cell(row=r2, column=2).value)
+
+    def test_m2_portal_xml_feed_sanitizes_control_chars_and_cdata_breakout(self):
+        import xml.etree.ElementTree as ET
+
+        prop = Property.objects.create(
+            code='M2XML\x0b01',
+            title='Apartamento\x0b Luxo\x0c ]]><Hack/> Fim\x00',
+            description='Descrição\x0b limpa\x1f ]]>\nCom quebra válida\x7f.',
+            property_type='apartment',
+            transaction_type='sale',
+            status='available',
+            neighborhood='Calhau\x0b Norte]]>',
+            city='São Luís\x0c]]>',
+            state='M\x00A',
+            sale_price=Decimal('680000.00'),
+            captured_by=self.agent_a,
+        )
+
+        res = self.client.get(reverse('portal_xml_feed') + '?format=xml')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res['Content-Type'], 'application/xml; charset=utf-8')
+
+        # Parser XML estrito deve aceitar integralmente sem XMLSyntaxError / ParseError
+        root = ET.fromstring(res.content)
+        ns = {'vr': 'http://www.vivareal.com/schemas/1.0/VRSync'}
+        listings = root.findall('.//vr:Listing', ns)
+        self.assertEqual(len(listings), 1)
+        listing = listings[0]
+        self.assertEqual(listing.findtext('vr:ListingID', default='', namespaces=ns), 'M2XML01')
+        title_text = listing.findtext('vr:Title', default='', namespaces=ns)
+        self.assertIn(']]><Hack/>', title_text)
+        self.assertNotIn('\x0b', title_text)
+        self.assertNotIn('\x0c', title_text)
+        self.assertNotIn('\x00', title_text)
+        desc_text = listing.findtext('.//vr:Description', default='', namespaces=ns)
+        self.assertIn('\nCom quebra válida.', desc_text)
+        self.assertNotIn('\x1f', desc_text)
+        self.assertNotIn('\x7f', desc_text)
+        self.assertIsNotNone(prop.id)
+
+    def test_m10_task_create_rejects_missing_title_and_invalid_choices_without_500(self):
+        self.client.force_login(self.agent_a)
+        base_payload = {
+            'due_date_date': '2026-12-20',
+            'due_date_time': '15:00',
+            'task_type': 'call',
+            'priority': 'medium',
+        }
+
+        # 1. Título ausente ou somente espaços (POST normal e AJAX/JSON) -> sem HTTP 500 e sem criar registro
+        for bad_title in ('', '   '):
+            res_form = self.client.post(reverse('task_create'), {**base_payload, 'title': bad_title})
+            self.assertEqual(res_form.status_code, 302)
+
+            res_htmx = self.client.post(
+                reverse('task_create'),
+                {**base_payload, 'title': bad_title},
+                HTTP_HX_REQUEST='true',
+            )
+            self.assertEqual(res_htmx.status_code, 400)
+
+            res_json = self.client.post(
+                reverse('task_create'),
+                {**base_payload, 'title': bad_title},
+                HTTP_ACCEPT='application/json',
+            )
+            self.assertEqual(res_json.status_code, 400)
+
+        # 2. Categoria inválida (task_type / category) -> 400 / 302 sem 500
+        res_bad_type = self.client.post(
+            reverse('task_create'),
+            {**base_payload, 'title': 'Tarefa Categoria Ruim', 'task_type': 'categoria_inexistente'},
+            HTTP_ACCEPT='application/json',
+        )
+        self.assertEqual(res_bad_type.status_code, 400)
+
+        res_bad_cat = self.client.post(
+            reverse('task_create'),
+            {'title': 'Tarefa Category Ruim', 'category': 'invalida', 'due_date_date': '2026-12-20', 'due_date_time': '15:00'},
+            HTTP_HX_REQUEST='true',
+        )
+        self.assertEqual(res_bad_cat.status_code, 400)
+
+        # 3. Prioridade inválida -> 400 / 302 sem 500
+        res_bad_prio = self.client.post(
+            reverse('task_create'),
+            {**base_payload, 'title': 'Tarefa Prioridade Ruim', 'priority': 'super_critica'},
+            HTTP_ACCEPT='application/json',
+        )
+        self.assertEqual(res_bad_prio.status_code, 400)
+
+        self.assertEqual(Activity.objects.count(), 0)
+
+        # 4. Entrada válida cria normalmente
+        res_ok = self.client.post(
+            reverse('task_create'),
+            {**base_payload, 'title': '  Ligar Cliente Válido  ', 'task_type': 'call', 'priority': 'high'},
+        )
+        self.assertEqual(res_ok.status_code, 302)
+        task = Activity.objects.get()
+        self.assertEqual(task.title, 'Ligar Cliente Válido')
+        self.assertEqual(task.task_type, 'call')
+        self.assertEqual(task.priority, 'high')
+
+    def test_m10_contact_list_rejects_non_numeric_agent_filter_without_500(self):
+        p_a = Person.objects.create(name='Contato M10 A', phone='98987770001', assigned_agent=self.agent_a)
+        p_b = Person.objects.create(name='Contato M10 B', phone='98987770002', assigned_agent=self.agent_b)
+
+        self.client.force_login(self.manager)
+
+        for bad_agent in ('abc', '-1', '0', '1.5'):
+            res_bad = self.client.get(reverse('contact_list'), {'agent': bad_agent})
+            self.assertEqual(res_bad.status_code, 400, f'agent={bad_agent} deveria retornar 400')
+
+            res_bad_hx = self.client.get(
+                reverse('contact_list'),
+                {'agent': bad_agent},
+                HTTP_HX_REQUEST='true',
+            )
+            self.assertEqual(res_bad_hx.status_code, 400)
+
+        # Filtro numérico válido funciona normalmente
+        res_ok = self.client.get(reverse('contact_list'), {'agent': str(self.agent_a.id)})
+        self.assertEqual(res_ok.status_code, 200)
+        self.assertContains(res_ok, p_a.name)
+        self.assertNotContains(res_ok, p_b.name)
+
+
+class SecurityAuditM3M4Tests(TestCase):
+    """Testes da Auditoria M3 (minimização no log de exportações) e M4 (timestamps LGPD pelo servidor na API)."""
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+        self.manager = User.objects.create_user(username='m34_mgr', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.manager, role='manager', is_approved=True)
+
+        self.agent_a = User.objects.create_user(username='m34_agent_a', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_a, role='agent', is_approved=True)
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_m3_report_exports_audit_log_omits_free_text_search_pii(self):
+        secret_email = 'maria.sigilosa.m3@example.com'
+        Person.objects.create(
+            name='Maria Sigilosa M3',
+            email=secret_email,
+            phone='98988880001',
+            client_type='buyer',
+            assigned_agent=self.agent_a,
+        )
+        self.client.force_login(self.manager)
+
+        res_xlsx = self.client.get(
+            reverse('reports_export_excel'),
+            {'dataset': 'contacts', 'q': secret_email, 'status': 'buyer'},
+        )
+        self.assertEqual(res_xlsx.status_code, 200)
+
+        res_pdf = self.client.get(
+            reverse('reports_export_pdf'),
+            {'dataset': 'contacts', 'q': secret_email, 'status': 'buyer'},
+        )
+        self.assertEqual(res_pdf.status_code, 200)
+
+        logs = list(
+            SecurityAuditLog.objects.filter(
+                user=self.manager,
+                action='data_export',
+            ).order_by('id')
+        )
+        self.assertEqual(len(logs), 2)
+
+        formats_seen = set()
+        for log in logs:
+            self.assertNotIn(secret_email, log.details)
+            self.assertNotIn(secret_email, log.target)
+            payload = json.loads(log.details)
+            self.assertEqual(payload['actor'], self.manager.username)
+            self.assertEqual(payload['dataset'], 'contacts')
+            self.assertEqual(payload['exported_count'], 1)
+            self.assertEqual(payload['total_count'], 1)
+            self.assertTrue(payload['search_applied'])
+            self.assertIn('q', payload['filters_applied'])
+            self.assertIn('status', payload['filters_applied'])
+            formats_seen.add(payload['format'])
+
+        self.assertEqual(formats_seen, {'XLSX', 'PDF'})
+
+    def test_m4_person_api_lgpd_timestamps_are_strictly_server_controlled(self):
+        t_create = timezone.now() - timedelta(days=10)
+        t_revoke = timezone.now() - timedelta(days=5)
+        t_regrant = timezone.now() - timedelta(days=1)
+
+        forged_consent_str = '2018-01-01T10:00:00Z'
+        forged_revoked_str = '2018-02-01T10:00:00Z'
+
+        self.client.force_login(self.agent_a)
+
+        # 1. POST com lgpd_consent=False e datas forjadas -> ignora datas forjadas e mantém None
+        res_post_false = self.client.post(
+            '/api/persons/',
+            data=json.dumps({
+                'name': 'Titular M4 Sem Consentimento',
+                'phone': '98988881111',
+                'lgpd_consent': False,
+                'lgpd_consent_at': forged_consent_str,
+                'lgpd_revoked_at': forged_revoked_str,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_post_false.status_code, 201)
+        p_false = Person.objects.get(pk=res_post_false.json()['id'])
+        self.assertFalse(p_false.lgpd_consent)
+        self.assertIsNone(p_false.lgpd_consent_at)
+        self.assertIsNone(p_false.lgpd_revoked_at)
+
+        # 2. POST com lgpd_consent=True e datas forjadas -> servidor aplica timezone.now() e ignora payload
+        with patch('core.views.timezone.now', return_value=t_create):
+            res_post_true = self.client.post(
+                '/api/persons/',
+                data=json.dumps({
+                    'name': 'Titular M4 Com Consentimento',
+                    'phone': '98988882222',
+                    'lgpd_consent': True,
+                    'lgpd_consent_at': forged_consent_str,
+                    'lgpd_revoked_at': forged_revoked_str,
+                }),
+                content_type='application/json',
+            )
+        self.assertEqual(res_post_true.status_code, 201)
+        p_true = Person.objects.get(pk=res_post_true.json()['id'])
+        self.assertTrue(p_true.lgpd_consent)
+        self.assertEqual(p_true.lgpd_consent_at, t_create)
+        self.assertIsNone(p_true.lgpd_revoked_at)
+
+        # 3. PATCH editando apenas metadados enquanto tenta adulterar/zerar timestamps -> preserva histórico
+        res_patch_meta = self.client.patch(
+            f'/api/persons/{p_true.id}/',
+            data=json.dumps({
+                'notes': 'Observação atualizada M4',
+                'lgpd_consent_at': None,
+                'lgpd_revoked_at': forged_revoked_str,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_patch_meta.status_code, 200)
+        p_true.refresh_from_db()
+        self.assertEqual(p_true.notes, 'Observação atualizada M4')
+        self.assertTrue(p_true.lgpd_consent)
+        self.assertEqual(p_true.lgpd_consent_at, t_create)
+        self.assertIsNone(p_true.lgpd_revoked_at)
+
+        # 4. PUT sem mudança em lgpd_consent tentando falsificar timestamps -> preserva histórico
+        res_put_same = self.client.put(
+            f'/api/persons/{p_true.id}/',
+            data=json.dumps({
+                'name': 'Titular M4 Com Consentimento PUT',
+                'phone': '98988882222',
+                'lgpd_consent': True,
+                'lgpd_consent_at': forged_consent_str,
+                'lgpd_revoked_at': forged_revoked_str,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_put_same.status_code, 200)
+        p_true.refresh_from_db()
+        self.assertEqual(p_true.name, 'Titular M4 Com Consentimento PUT')
+        self.assertEqual(p_true.lgpd_consent_at, t_create)
+        self.assertIsNone(p_true.lgpd_revoked_at)
+
+        # 5. Transição real True -> False registra lgpd_revoked_at do servidor
+        with patch('core.views.timezone.now', return_value=t_revoke):
+            res_revoke = self.client.patch(
+                f'/api/persons/{p_true.id}/',
+                data=json.dumps({
+                    'lgpd_consent': False,
+                    'lgpd_revoked_at': forged_revoked_str,
+                }),
+                content_type='application/json',
+            )
+        self.assertEqual(res_revoke.status_code, 200)
+        p_true.refresh_from_db()
+        self.assertFalse(p_true.lgpd_consent)
+        self.assertEqual(p_true.lgpd_consent_at, t_create)
+        self.assertEqual(p_true.lgpd_revoked_at, t_revoke)
+
+        # 6. PATCH posterior tentando limpar lgpd_revoked_at sem alterar lgpd_consent preserva revogação
+        res_patch_keep_revoke = self.client.patch(
+            f'/api/persons/{p_true.id}/',
+            data=json.dumps({
+                'profession': 'Arquiteta',
+                'lgpd_revoked_at': None,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_patch_keep_revoke.status_code, 200)
+        p_true.refresh_from_db()
+        self.assertEqual(p_true.profession, 'Arquiteta')
+        self.assertEqual(p_true.lgpd_revoked_at, t_revoke)
+
+        # 7. Transição real False -> True (reconcessão) atualiza lgpd_consent_at no servidor e limpa lgpd_revoked_at
+        with patch('core.views.timezone.now', return_value=t_regrant):
+            res_regrant = self.client.patch(
+                f'/api/persons/{p_true.id}/',
+                data=json.dumps({
+                    'lgpd_consent': True,
+                    'lgpd_consent_at': forged_consent_str,
+                }),
+                content_type='application/json',
+            )
+        self.assertEqual(res_regrant.status_code, 200)
+        p_true.refresh_from_db()
+        self.assertTrue(p_true.lgpd_consent)
+        self.assertEqual(p_true.lgpd_consent_at, t_regrant)
+        self.assertIsNone(p_true.lgpd_revoked_at)
+
+
+class SecurityAuditM8M9Tests(TestCase):
+    """Testes da Auditoria M8 (phone_normalized indexado) e M9 (Kanban sem SUM extra e paginado por coluna)."""
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+        self.manager = User.objects.create_user(username='m89_mgr', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.manager, role='manager', is_approved=True)
+
+        self.agent_a = User.objects.create_user(username='m89_agent_a', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_a, role='agent', is_approved=True)
+
+        self.agent_b = User.objects.create_user(username='m89_agent_b', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_b, role='agent', is_approved=True)
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_m8_phone_normalized_indexed_lookup_sync_and_anonymization(self):
+        from django.test.utils import CaptureQueriesContext
+        from core.security import anonymize_person_lgpd, find_person_by_phone
+
+        for idx in range(15):
+            Person.objects.create(
+                name=f'Carteira M8 #{idx}',
+                phone=f'(98) 98100-{idx:04d}',
+                assigned_agent=self.agent_a,
+            )
+
+        target_person = Person.objects.create(
+            name='Alvo Telefone Formatado',
+            phone='(98) 99999-1234',
+            assigned_agent=self.agent_a,
+        )
+        self.assertEqual(target_person.phone_normalized, '98999991234')
+
+        outsider_person = Person.objects.create(
+            name='Contato Outra Carteira',
+            phone='(98) 97777-5678',
+            assigned_agent=self.agent_b,
+        )
+        self.assertEqual(outsider_person.phone_normalized, '98977775678')
+
+        scoped_qs = Person.objects.filter(assigned_agent=self.agent_a)
+
+        # 1. Telefone inexistente -> apenas 1 query indexada em phone_normalized (zero varredura em Python)
+        with CaptureQueriesContext(connection) as ctx_miss:
+            miss = find_person_by_phone('(98) 96666-0000', queryset=scoped_qs)
+        self.assertIsNone(miss)
+        self.assertEqual(len(ctx_miss), 1)
+        self.assertIn('phone_normalized', ctx_miss[0]['sql'])
+
+        # 2. Formatos distintos encontram target_person em 1 query e isolam outsider_person
+        for variant in (
+            '(98) 99999-1234',
+            '5598999991234',
+            '+55 (98) 99999-1234',
+            '098999991234',
+            '98999991234',
+        ):
+            with CaptureQueriesContext(connection) as ctx_hit:
+                found = find_person_by_phone(variant, queryset=scoped_qs)
+            self.assertEqual(found.id, target_person.id, f'Falhou para formato {variant}')
+            self.assertEqual(len(ctx_hit), 1)
+
+        self.assertIsNone(find_person_by_phone('(98) 97777-5678', queryset=scoped_qs))
+        self.assertEqual(
+            find_person_by_phone('5598977775678', queryset=Person.objects.filter(assigned_agent=self.agent_b)).id,
+            outsider_person.id,
+        )
+
+        # 3. Sincronia via save(update_fields=['phone']), API PATCH e formulário Web
+        target_person.phone = '(98) 98888-7777'
+        target_person.save(update_fields=['phone'])
+        target_person.refresh_from_db()
+        self.assertEqual(target_person.phone_normalized, '98988887777')
+
+        self.client.force_login(self.agent_a)
+        res_patch = self.client.patch(
+            f'/api/persons/{target_person.id}/',
+            data=json.dumps({'phone': '+55 (98) 98888-6666'}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_patch.status_code, 200)
+        target_person.refresh_from_db()
+        self.assertEqual(target_person.phone_normalized, '98988886666')
+
+        res_form = self.client.post(
+            reverse('contact_edit', kwargs={'pk': target_person.id}),
+            {'name': target_person.name, 'phone': '(98) 98888-5555', 'birth_date': ''},
+        )
+        self.assertEqual(res_form.status_code, 302)
+        target_person.refresh_from_db()
+        self.assertEqual(target_person.phone_normalized, '98988885555')
+
+        # 4. Anonimização LGPD limpa phone e phone_normalized
+        anonymize_person_lgpd(target_person, actor=self.manager)
+        target_person.refresh_from_db()
+        self.assertEqual(target_person.phone, '')
+        self.assertEqual(target_person.phone_normalized, '')
+
+    def test_m9_kanban_avoids_stage_total_budget_n_plus_1_and_paginates_columns(self):
+        import re
+        from django.test.utils import CaptureQueriesContext
+        from core.models.leads import Stage
+
+        pipeline = Pipeline.objects.create(name='Funil M9 Kanban', is_default=True)
+        stage_empty_1 = Stage.objects.create(pipeline=pipeline, name='Vazia 1', order=1, stage_type='open')
+        stage_populated = Stage.objects.create(pipeline=pipeline, name='Populada M9', order=2, stage_type='open')
+        stage_empty_other = Stage.objects.create(pipeline=pipeline, name='Outro Corretor', order=3, stage_type='open')
+        stage_won = Stage.objects.create(pipeline=pipeline, name='Ganho M9', order=4, stage_type='won')
+
+        client_a = Person.objects.create(name='Cliente M9 A', phone='98985550001', assigned_agent=self.agent_a)
+        client_b = Person.objects.create(name='Cliente M9 B', phone='98985550002', assigned_agent=self.agent_b)
+
+        created_ids = []
+        for idx in range(7):
+            lead = PropertyLead.objects.create(
+                title=f'Lead M9 #{idx}',
+                client=client_a,
+                pipeline=pipeline,
+                stage=stage_populated,
+                agent=self.agent_a,
+                budget=Decimal('100000.00'),
+            )
+            created_ids.append(lead.id)
+
+        # Lead de outro corretor em etapa que deve aparecer zerada (R$ 0,00 / 0) para agent_a
+        PropertyLead.objects.create(
+            title='Lead Sigiloso B',
+            client=client_b,
+            pipeline=pipeline,
+            stage=stage_empty_other,
+            agent=self.agent_b,
+            budget=Decimal('950000.00'),
+        )
+
+        self.client.force_login(self.agent_a)
+
+        # 1. Board completo: Stage.total_budget nunca deve ser chamado e há no máximo 1 agregação SUM
+        with patch.object(
+            Stage,
+            'total_budget',
+            new_callable=lambda: property(lambda s: self.fail('Stage.total_budget não deve ser avaliado no template!')),
+        ):
+            with CaptureQueriesContext(connection) as ctx_board:
+                res_board = self.client.get(reverse('kanban'))
+
+        self.assertEqual(res_board.status_code, 200)
+        sum_queries = [q['sql'] for q in ctx_board if 'SUM(' in q['sql'].upper()]
+        self.assertEqual(len(sum_queries), 1, f'Queries SUM inesperadas: {sum_queries}')
+
+        html_board = res_board.content.decode('utf-8')
+        self.assertIn('id="stage-vgv-%d"' % stage_empty_1.id, html_board)
+        self.assertIn('id="stage-vgv-%d"' % stage_empty_other.id, html_board)
+        self.assertNotIn('950.000', html_board)
+        self.assertRegex(
+            html_board,
+            rf'id="stage-vgv-{stage_empty_1.id}"[^>]*>\s*R\$ 0\s*</span>',
+        )
+        self.assertRegex(
+            html_board,
+            rf'id="stage-vgv-{stage_empty_other.id}"[^>]*>\s*R\$ 0\s*</span>',
+        )
+        self.assertContains(res_board, 'R$ 700.000')
+
+        # 2. Paginação por coluna: per_stage=3 renderiza apenas 3 cards mas preserva total=7 e VGV=700.000
+        res_p1 = self.client.get(reverse('kanban'), {'per_stage': '3', 'page': '1'})
+        self.assertEqual(res_p1.status_code, 200)
+        p1_html = res_p1.content.decode('utf-8')
+        p1_cards = re.findall(r'id="lead-card-(\d+)"', p1_html)
+        self.assertEqual(len(p1_cards), 3)
+        self.assertRegex(
+            p1_html,
+            rf'id="stage-count-{stage_populated.id}"[^>]*>\s*7\s*</span>',
+        )
+        self.assertRegex(
+            p1_html,
+            rf'id="stage-vgv-{stage_populated.id}"[^>]*>\s*R\$ 700\.000\s*</span>',
+        )
+        self.assertIn('Carregar mais (4)', p1_html)
+
+        # 3. Carregamento incremental HTMX da página 2 e página 3 da coluna
+        res_p2 = self.client.get(
+            reverse('kanban'),
+            {'stage_id': str(stage_populated.id), 'page': '2', 'per_stage': '3'},
+            HTTP_HX_REQUEST='true',
+        )
+        self.assertEqual(res_p2.status_code, 200)
+        p2_html = res_p2.content.decode('utf-8')
+        p2_cards = re.findall(r'id="lead-card-(\d+)"', p2_html)
+        self.assertEqual(len(p2_cards), 3)
+        self.assertEqual(set(p1_cards).intersection(p2_cards), set())
+        self.assertIn('Carregar mais (1)', p2_html)
+
+        res_p3 = self.client.get(
+            reverse('kanban'),
+            {'stage_id': str(stage_populated.id), 'page': '3', 'per_stage': '3'},
+            HTTP_HX_REQUEST='true',
+        )
+        self.assertEqual(res_p3.status_code, 200)
+        p3_html = res_p3.content.decode('utf-8')
+        p3_cards = re.findall(r'id="lead-card-(\d+)"', p3_html)
+        self.assertEqual(len(p3_cards), 1)
+        self.assertNotIn('Carregar mais', p3_html)
+        self.assertEqual(set(p1_cards + p2_cards + p3_cards), {str(i) for i in created_ids})
+        self.assertIsNotNone(stage_won.id)
+
+
+class SecurityAuditM5M7Tests(TestCase):
+    """Testes da Auditoria M5 (órfãos em rollback de múltiplas fotos no Admin) e M7 (isolamento de 401 do webhook)."""
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+        self.manager = User.objects.create_user(
+            username='m57_mgr',
+            password='StrongPassword!123',
+            is_staff=True,
+            is_superuser=True,
+        )
+        UserProfile.objects.create(user=self.manager, role='manager', is_approved=True)
+
+        self.agent_a = User.objects.create_user(username='m57_agent_a', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_a, role='agent', is_approved=True)
+
+        self.pipeline = Pipeline.objects.create(name='Funil M7 Webhook', is_default=True)
+        self.stage_open = Stage.objects.create(
+            pipeline=self.pipeline, name='Novo M7', order=1, stage_type='open'
+        )
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_m5_admin_multi_photo_rollback_cleans_orphan_files_and_preserves_existing(self):
+        import tempfile
+        from io import BytesIO
+        from PIL import Image
+        from django.core.files.storage import FileSystemStorage
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        def make_valid_png(name: str):
+            buf = BytesIO()
+            Image.new('RGB', (320, 240), color=(20, 90, 160)).save(buf, format='PNG')
+            buf.seek(0)
+            return SimpleUploadedFile(name, buf.read(), content_type='image/png')
+
+        def list_media_files(root_dir: str) -> set[str]:
+            found = set()
+            for dirpath, _dirnames, filenames in os.walk(root_dir):
+                for fname in filenames:
+                    found.add(os.path.relpath(os.path.join(dirpath, fname), root_dir))
+            return found
+
+        image_field = PropertyImage._meta.get_field('image')
+        with tempfile.TemporaryDirectory() as tmp_media:
+            tmp_storage = FileSystemStorage(location=tmp_media)
+            with override_settings(MEDIA_ROOT=tmp_media), patch.object(image_field, 'storage', new=tmp_storage):
+                prop = Property.objects.create(
+                    code='M5ADM01',
+                    title='Imóvel Multi-Foto M5',
+                    neighborhood='Calhau',
+                    city='São Luís',
+                    state='MA',
+                    sale_price=Decimal('650000.00'),
+                    captured_by=self.manager,
+                )
+                existing_img = PropertyImage.objects.create(
+                    property=prop,
+                    image=make_valid_png('existing_m5.png'),
+                    caption='Existente',
+                    is_featured=True,
+                    order=0,
+                )
+                existing_rel_path = existing_img.image.name.replace('/', os.sep)
+                initial_files = list_media_files(tmp_media)
+                self.assertEqual(len(initial_files), 1)
+                self.assertIn(existing_rel_path, initial_files)
+
+                self.client.force_login(self.manager)
+                admin_url = reverse('admin:core_property_change', args=[prop.id])
+
+                base_admin_post = {
+                    'code': prop.code,
+                    'title': prop.title,
+                    'description': '',
+                    'observations': '',
+                    'property_type': prop.property_type,
+                    'transaction_type': prop.transaction_type,
+                    'status': prop.status,
+                    'sale_price': '650000.00',
+                    'rental_price': '0.00',
+                    'condo_fee': '0.00',
+                    'iptu': '0.00',
+                    'building_name': '',
+                    'street': '',
+                    'number': '',
+                    'complement': '',
+                    'neighborhood': prop.neighborhood,
+                    'city': prop.city,
+                    'state': prop.state,
+                    'cep': '',
+                    'zip_code': '',
+                    'usable_area': '0.00',
+                    'total_area': '0.00',
+                    'bedrooms': '0',
+                    'suites': '0',
+                    'bathrooms': '1',
+                    'parking_spaces': '0',
+                    'floor': '',
+                    'sun_position': '',
+                    'extra_features': '[]',
+                    'external_features': '[]',
+                    'captured_by': str(self.manager.id),
+                    'agreed_commission_rate': '5.00',
+                    'key_location': 'Portaria',
+                    'images-TOTAL_FORMS': '3',
+                    'images-INITIAL_FORMS': '1',
+                    'images-MIN_NUM_FORMS': '0',
+                    'images-MAX_NUM_FORMS': '1000',
+                    'images-0-id': str(existing_img.id),
+                    'images-0-property': str(prop.id),
+                    'images-0-caption': 'Existente',
+                    'images-0-is_featured': 'on',
+                    'images-0-order': '0',
+                    'images-1-id': '',
+                    'images-1-property': str(prop.id),
+                    'images-1-caption': 'Nova 1',
+                    'images-1-order': '1',
+                    'images-2-id': '',
+                    'images-2-property': str(prop.id),
+                    'images-2-caption': 'Nova 2',
+                    'images-2-order': '2',
+                }
+
+                # Caso A: 2ª foto corrompida bloqueia o lote inteiro na validação prévia (zero gravação da 1ª foto)
+                res_invalid_batch = self.client.post(
+                    admin_url,
+                    {
+                        **base_admin_post,
+                        'images-1-image': make_valid_png('lote_valido_1.png'),
+                        'images-2-image': SimpleUploadedFile(
+                            'lote_corrompido_2.png',
+                            b'corrupted-image-payload',
+                            content_type='image/png',
+                        ),
+                    },
+                )
+                self.assertEqual(res_invalid_batch.status_code, 200)
+                self.assertEqual(PropertyImage.objects.filter(property=prop).count(), 1)
+                self.assertEqual(list_media_files(tmp_media), initial_files)
+
+                # Caso B: 1ª foto é gravada no storage, 2ª foto falha no INSERT -> rollback remove órfão da 1ª foto
+                orig_model_save = models.Model.save
+                image_insert_count = {'count': 0}
+
+                def fail_on_second_image_save(self_obj, *args, **kwargs):
+                    if isinstance(self_obj, PropertyImage) and self_obj._state.adding:
+                        image_insert_count['count'] += 1
+                        if image_insert_count['count'] == 2:
+                            raise IntegrityError('Falha simulada na persistência da 2ª foto')
+                    return orig_model_save(self_obj, *args, **kwargs)
+
+                with patch.object(models.Model, 'save', new=fail_on_second_image_save):
+                    with self.assertRaises(IntegrityError):
+                        self.client.post(
+                            admin_url,
+                            {
+                                **base_admin_post,
+                                'images-1-image': make_valid_png('rollback_foto_1.png'),
+                                'images-2-image': make_valid_png('rollback_foto_2.png'),
+                            },
+                        )
+
+                self.assertEqual(image_insert_count['count'], 2)
+                self.assertEqual(PropertyImage.objects.filter(property=prop).count(), 1)
+                self.assertEqual(list_media_files(tmp_media), initial_files)
+                self.assertTrue(os.path.exists(os.path.join(tmp_media, existing_rel_path)))
+
+    @override_settings(WEBHOOK_API_KEY='m7-webhook-valid-key')
+    def test_m7_webhook_401_rate_limit_isolated_from_user_auth_on_same_ip(self):
+        import base64
+
+        shared_ip = '198.51.100.205'
+        valid_basic = 'Basic ' + base64.b64encode(
+            f'{self.agent_a.username}:StrongPassword!123'.encode('utf-8')
+        ).decode('ascii')
+        bad_basic = 'Basic aW52YWxpZDppbnZhbGlk'
+
+        # 1. Direção 1: 11 falhas 401 no webhook bloqueiam o webhook (429), sem bloquear usuários no mesmo IP
+        cache.clear()
+        webhook_url = reverse('webhook_lead_ingest')
+        for idx in range(10):
+            r_bad_wh = self.client.post(
+                webhook_url,
+                data=json.dumps({'name': f'Bad {idx}', 'phone': f'9899111{idx:04d}'}),
+                content_type='application/json',
+                HTTP_X_API_KEY='wrong-webhook-key',
+                REMOTE_ADDR=shared_ip,
+            )
+            self.assertEqual(r_bad_wh.status_code, 401)
+
+        r_wh_blocked = self.client.post(
+            webhook_url,
+            data=json.dumps({'name': 'Bad Flood', 'phone': '98991119999'}),
+            content_type='application/json',
+            HTTP_X_API_KEY='wrong-webhook-key',
+            REMOTE_ADDR=shared_ip,
+        )
+        self.assertEqual(r_wh_blocked.status_code, 429)
+
+        # Mesmo com webhook limitado em 429, usuário legítimo no mesmo IP acessa /api/ e /login/ normalmente
+        r_user_api = self.client.get(
+            '/api/persons/',
+            HTTP_AUTHORIZATION=valid_basic,
+            REMOTE_ADDR=shared_ip,
+        )
+        self.assertEqual(r_user_api.status_code, 200)
+
+        r_user_login = self.client.post(
+            reverse('crm_login'),
+            {'email': self.agent_a.username, 'password': 'StrongPassword!123'},
+            REMOTE_ADDR=shared_ip,
+        )
+        self.assertEqual(r_user_login.status_code, 302)
+
+        # 2. Direção 2: falhas 401/403 na API de usuário limitam apenas /api/ do usuário, mantendo webhook válido em 201
+        self.client.logout()
+        cache.clear()
+        for _ in range(10):
+            r_bad_api = self.client.get(
+                '/api/persons/',
+                HTTP_AUTHORIZATION=bad_basic,
+                REMOTE_ADDR=shared_ip,
+            )
+            self.assertIn(r_bad_api.status_code, (401, 403))
+
+        r_api_blocked = self.client.get(
+            '/api/persons/',
+            HTTP_AUTHORIZATION=bad_basic,
+            REMOTE_ADDR=shared_ip,
+        )
+        self.assertEqual(r_api_blocked.status_code, 429)
+
+        r_valid_wh = self.client.post(
+            webhook_url,
+            data=json.dumps({'name': 'Lead Legitimo M7', 'phone': '98992223344'}),
+            content_type='application/json',
+            HTTP_X_API_KEY='m7-webhook-valid-key',
+            REMOTE_ADDR=shared_ip,
+        )
+        self.assertEqual(r_valid_wh.status_code, 201)
+
+
+class SecurityAuditM1CalendarSyncTests(TestCase):
+    """Testes da Auditoria M1: Google Calendar Sync fora de transação/lock + versão otimista + retentativa idempotente."""
+
+    def setUp(self):
+        cache.clear()
+        self.agent_a = User.objects.create_user(username='m1_gcal_agent', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_a, role='agent', is_approved=True)
+        self.integration = CalendarIntegration.objects.create(
+            user=self.agent_a,
+            google_connected=True,
+            google_access_token='tok-m1',
+            google_refresh_token='ref-m1',
+            google_calendar_id='cal-m1@group.calendar.google.com',
+        )
+        self.pipeline = Pipeline.objects.create(name='Funil M1', is_default=True)
+        self.stage_open = Stage.objects.create(
+            pipeline=self.pipeline, name='Novo M1', order=1, stage_type='open'
+        )
+        self.prop = Property.objects.create(
+            code='M1GCAL',
+            title='Apartamento M1 Calendar',
+            neighborhood='Calhau',
+            captured_by=self.agent_a,
+        )
+        self.person = Person.objects.create(
+            name='Cliente M1 Calendar',
+            phone='98981114455',
+            assigned_agent=self.agent_a,
+        )
+        self.lead = PropertyLead.objects.create(
+            title='Lead M1 Calendar',
+            client=self.person,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_m1_calendar_sync_runs_http_outside_db_transaction_and_lock(self):
+        from contextlib import contextmanager
+        from django.db import transaction as django_tx
+        from core import calendar_sync
+
+        visit = PropertyVisit.objects.create(
+            lead=self.lead,
+            visit_property=self.prop,
+            agent=self.agent_a,
+            scheduled_date=timezone.now() + timedelta(days=1),
+            meeting_point='Portaria A',
+        )
+        self.assertEqual(visit.google_sync_status, 'pending')
+        self.assertEqual(visit.google_sync_version, 1)
+
+        baseline_savepoints = len(connection.savepoint_ids)
+        active_atomic = {'depth': 0}
+        orig_atomic = django_tx.atomic
+
+        @contextmanager
+        def tracking_atomic(*args, **kwargs):
+            active_atomic['depth'] += 1
+            try:
+                with orig_atomic(*args, **kwargs):
+                    yield
+            finally:
+                active_atomic['depth'] -= 1
+
+        observed_http_tx_states = []
+        mock_svc = MagicMock()
+
+        def _insert_execute():
+            observed_http_tx_states.append(
+                ('insert', active_atomic['depth'], len(connection.savepoint_ids))
+            )
+            return {'id': 'evt-m1-no-lock-1'}
+
+        def _patch_execute():
+            observed_http_tx_states.append(
+                ('patch', active_atomic['depth'], len(connection.savepoint_ids))
+            )
+            return {'id': 'evt-m1-no-lock-1'}
+
+        mock_svc.events.return_value.insert.return_value.execute.side_effect = _insert_execute
+        mock_svc.events.return_value.patch.return_value.execute.side_effect = _patch_execute
+
+        with patch('core.calendar_sync.transaction.atomic', side_effect=tracking_atomic):
+            with patch(
+                'core.calendar_sync.get_calendar_service_for_user',
+                return_value=(mock_svc, self.integration),
+            ):
+                created_id = calendar_sync.sync_visit_to_google(visit.id)
+                visit.refresh_from_db()
+                visit.meeting_point = 'Portaria B'
+                visit.save()
+                updated_id = calendar_sync.sync_visit_to_google(visit.id)
+
+        self.assertEqual(created_id, 'evt-m1-no-lock-1')
+        self.assertEqual(updated_id, 'evt-m1-no-lock-1')
+        self.assertEqual(
+            observed_http_tx_states,
+            [
+                ('insert', 0, baseline_savepoints),
+                ('patch', 0, baseline_savepoints),
+            ],
+        )
+        visit.refresh_from_db()
+        self.assertEqual(visit.google_sync_status, 'synced')
+        self.assertEqual(visit.google_sync_version, 2)
+        self.assertEqual(visit.google_calendar_id, 'cal-m1@group.calendar.google.com')
+
+    def test_m1_calendar_sync_version_conflict_preserves_newer_revision_pending(self):
+        from core import calendar_sync
+
+        visit = PropertyVisit.objects.create(
+            lead=self.lead,
+            visit_property=self.prop,
+            agent=self.agent_a,
+            scheduled_date=timezone.now() + timedelta(days=2),
+            meeting_point='Portaria Antiga',
+        )
+        self.assertEqual(visit.google_sync_version, 1)
+
+        mock_svc = MagicMock()
+
+        def _concurrent_edit_during_insert():
+            # Durante o voo HTTP de v1, outro processo salva alteração (v2)
+            live_visit = PropertyVisit.objects.get(pk=visit.id)
+            live_visit.meeting_point = 'Portaria Nova'
+            live_visit.save()
+            return {'id': 'evt-m1-concurrent-1'}
+
+        mock_svc.events.return_value.insert.return_value.execute.side_effect = _concurrent_edit_during_insert
+        mock_svc.events.return_value.patch.return_value.execute.return_value = {'id': 'evt-m1-concurrent-1'}
+
+        with patch(
+            'core.calendar_sync.get_calendar_service_for_user',
+            return_value=(mock_svc, self.integration),
+        ):
+            calendar_sync.sync_visit_to_google(visit.id)
+
+            visit.refresh_from_db()
+            # v2 NÃO foi marcada como synced pela resposta da chamada de v1, mas event_id foi salvo para evitar duplicação
+            self.assertEqual(visit.google_sync_version, 2)
+            self.assertEqual(visit.google_sync_status, 'pending')
+            self.assertEqual(visit.google_event_id, 'evt-m1-concurrent-1')
+            self.assertEqual(visit.google_calendar_id, 'cal-m1@group.calendar.google.com')
+            self.assertEqual(mock_svc.events.return_value.insert.call_count, 1)
+            self.assertEqual(mock_svc.events.return_value.patch.call_count, 0)
+
+            # Reprocessamento aplica patch da v2 sem chamar insert novamente
+            summary = calendar_sync.retry_pending_calendar_syncs(user=self.agent_a, force=True)
+
+        self.assertEqual(summary['synced'], 1)
+        self.assertEqual(mock_svc.events.return_value.insert.call_count, 1)
+        self.assertEqual(mock_svc.events.return_value.patch.call_count, 1)
+        patch_body = mock_svc.events.return_value.patch.call_args.kwargs['body']
+        self.assertIn('Portaria Nova', patch_body['description'])
+        visit.refresh_from_db()
+        self.assertEqual(visit.google_sync_status, 'synced')
+        self.assertEqual(visit.google_sync_version, 2)
+
+    def test_m1_calendar_sync_transient_failure_keeps_pending_and_retries_idempotently(self):
+        from io import StringIO
+        from django.core.management import call_command
+        from core import calendar_sync
+
+        visit = PropertyVisit.objects.create(
+            lead=self.lead,
+            visit_property=self.prop,
+            agent=self.agent_a,
+            scheduled_date=timezone.now() + timedelta(days=3),
+            meeting_point='Portaria Retry',
+        )
+
+        err_503 = RuntimeError('Backend Error 503')
+        err_503.resp = type('Resp', (), {'status': 503})()
+        err_409 = RuntimeError('Already Exists 409')
+        err_409.resp = type('Resp', (), {'status': 409})()
+
+        mock_svc = MagicMock()
+        mock_svc.events.return_value.insert.return_value.execute.side_effect = err_503
+
+        # 1. Falha transitória na criação registra pendência ('failed') com backoff
+        with patch(
+            'core.calendar_sync.get_calendar_service_for_user',
+            return_value=(mock_svc, self.integration),
+        ):
+            res_fail_1 = calendar_sync.sync_visit_to_google(visit.id)
+
+        self.assertIsNone(res_fail_1)
+        visit.refresh_from_db()
+        self.assertEqual(visit.google_sync_status, 'failed')
+        self.assertEqual(visit.google_sync_attempts, 1)
+        self.assertIsNotNone(visit.google_sync_next_retry_at)
+        self.assertIn('503', visit.google_sync_last_error)
+        self.assertIsNone(visit.google_event_id)
+
+        # 2. Retentativa via comando com 409 no insert (evento já existia no Google) converge via patch sem duplicar
+        mock_svc.events.return_value.insert.return_value.execute.side_effect = err_409
+        mock_svc.events.return_value.patch.return_value.execute.return_value = {
+            'id': calendar_sync._build_deterministic_event_id(visit.id, self.agent_a.id)
+        }
+
+        out = StringIO()
+        with patch(
+            'core.calendar_sync.get_calendar_service_for_user',
+            return_value=(mock_svc, self.integration),
+        ):
+            call_command('retry_calendar_sync', force=True, stdout=out)
+
+        self.assertIn('sincronizadas=1', out.getvalue())
+        visit.refresh_from_db()
+        self.assertEqual(visit.google_sync_status, 'synced')
+        self.assertEqual(visit.google_sync_attempts, 0)
+        self.assertIsNone(visit.google_sync_next_retry_at)
+        self.assertEqual(visit.google_sync_last_error, '')
+        self.assertEqual(
+            visit.google_event_id,
+            calendar_sync._build_deterministic_event_id(visit.id, self.agent_a.id),
+        )
+
+        # 3. Falha transitória no patch preserva google_event_id e retentativa posterior conclui via patch
+        visit.meeting_point = 'Portaria Atualizada Pós-Retry'
+        visit.save()
+        visit.refresh_from_db()
+        self.assertEqual(visit.google_sync_status, 'pending')
+
+        mock_svc.events.return_value.insert.reset_mock()
+        mock_svc.events.return_value.patch.reset_mock()
+        mock_svc.events.return_value.patch.return_value.execute.side_effect = err_503
+
+        with patch(
+            'core.calendar_sync.get_calendar_service_for_user',
+            return_value=(mock_svc, self.integration),
+        ):
+            res_fail_patch = calendar_sync.sync_visit_to_google(visit.id)
+
+        self.assertIsNone(res_fail_patch)
+        visit.refresh_from_db()
+        self.assertEqual(visit.google_sync_status, 'failed')
+        self.assertEqual(visit.google_sync_attempts, 1)
+        self.assertEqual(mock_svc.events.return_value.insert.call_count, 0)
+
+        mock_svc.events.return_value.patch.return_value.execute.side_effect = None
+        mock_svc.events.return_value.patch.return_value.execute.return_value = {
+            'id': visit.google_event_id
+        }
+        with patch(
+            'core.calendar_sync.get_calendar_service_for_user',
+            return_value=(mock_svc, self.integration),
+        ):
+            summary_patch = calendar_sync.retry_pending_calendar_syncs(user=self.agent_a, force=True)
+
+        self.assertEqual(summary_patch['synced'], 1)
+        self.assertEqual(mock_svc.events.return_value.insert.call_count, 0)
+        visit.refresh_from_db()
+        self.assertEqual(visit.google_sync_status, 'synced')
+        self.assertEqual(visit.google_sync_attempts, 0)
+
+
+class SecurityAuditM6M11Tests(TestCase):
+    """Testes da Auditoria M6 (assinatura S3/CloudFront + check) e M11 (Service Worker raiz /sw.js)."""
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+        self.agent_a = User.objects.create_user(username='m611_agent', password='StrongPassword!123')
+        UserProfile.objects.create(user=self.agent_a, role='agent', is_approved=True)
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_m6_s3_cloudfront_signing_validation_and_options(self):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from storages.backends.s3 import S3Storage
+        from core.apps import check_s3_cloudfront_signing_config
+
+        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pem_str = private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode('ascii')
+        pem_single_line = pem_str.strip().replace('\n', '\\n')
+        self.assertEqual(
+            project_settings.normalize_cloudfront_key(pem_single_line),
+            pem_str.strip(),
+        )
+
+        # 1. Combinação inválida: custom_domain + querystring_auth=True sem chaves CloudFront
+        with self.assertRaises(ImproperlyConfigured):
+            project_settings.validate_s3_cloudfront_config(
+                'imobicrm-media-prod', 'cdn.imobicrm.com.br', True, None, None
+            )
+
+        with self.assertRaises(ImproperlyConfigured):
+            project_settings.validate_s3_cloudfront_config(
+                'imobicrm-media-prod', None, True, 'APKAEIBAERJR2EXAMPLE', None
+            )
+
+        with override_settings(
+            AWS_STORAGE_BUCKET_NAME='imobicrm-media-prod',
+            AWS_S3_CUSTOM_DOMAIN='cdn.imobicrm.com.br',
+            AWS_QUERYSTRING_AUTH=True,
+            AWS_CLOUDFRONT_KEY_ID=None,
+            AWS_CLOUDFRONT_KEY=None,
+        ):
+            errors = check_s3_cloudfront_signing_config(None)
+            self.assertEqual(len(errors), 1)
+            self.assertEqual(errors[0].id, 'core.E001')
+
+        # 2. Combinação inválida também falha no reload de settings.py
+        saved_env = dict(os.environ)
+        try:
+            env_invalid_cf = dict(saved_env)
+            env_invalid_cf.update({
+                'DEBUG': 'False',
+                'SECRET_KEY': 'prod-strong-secret-key-m6-testing-999',
+                'WEBHOOK_API_KEY': 'prod-strong-webhook-key-m6-testing-999',
+                'DATABASE_URL': 'postgres://user:pass@rds.example.com:5432/imobicrm',
+                'AWS_STORAGE_BUCKET_NAME': 'imobicrm-media-prod',
+                'AWS_S3_CUSTOM_DOMAIN': 'cdn.imobicrm.com.br',
+                'AWS_QUERYSTRING_AUTH': 'True',
+                'AWS_CLOUDFRONT_KEY_ID': '',
+                'AWS_CLOUDFRONT_KEY': '',
+            })
+            with patch.dict(os.environ, env_invalid_cf, clear=True):
+                with patch('dotenv.load_dotenv', return_value=False):
+                    with self.assertRaises(ImproperlyConfigured):
+                        importlib.reload(project_settings)
+
+            # 3. Combinação válida com chaves CloudFront (env \n escapado) configura signer funcional
+            env_valid_cf = dict(env_invalid_cf)
+            env_valid_cf.update({
+                'AWS_CLOUDFRONT_KEY_ID': 'APKAEIBAERJR2EXAMPLE',
+                'AWS_CLOUDFRONT_KEY': pem_single_line,
+            })
+            with patch.dict(os.environ, env_valid_cf, clear=True):
+                with patch('dotenv.load_dotenv', return_value=False):
+                    importlib.reload(project_settings)
+                    s3_opts = dict(project_settings.STORAGES['default']['OPTIONS'])
+        finally:
+            with patch.dict(os.environ, saved_env, clear=True):
+                with patch('dotenv.load_dotenv', return_value=False):
+                    importlib.reload(project_settings)
+
+        self.assertEqual(s3_opts['custom_domain'], 'cdn.imobicrm.com.br')
+        self.assertEqual(s3_opts['cloudfront_key_id'], 'APKAEIBAERJR2EXAMPLE')
+        self.assertIn('BEGIN PRIVATE KEY', s3_opts['cloudfront_key'])
+
+        storage = S3Storage(**s3_opts)
+        signed_url = storage.url('properties/2026/12/foto.jpg')
+        self.assertIn('https://cdn.imobicrm.com.br/properties/2026/12/foto.jpg', signed_url)
+        self.assertIn('Signature=', signed_url)
+        self.assertIn('Key-Pair-Id=APKAEIBAERJR2EXAMPLE', signed_url)
+
+        with override_settings(
+            AWS_STORAGE_BUCKET_NAME='imobicrm-media-prod',
+            AWS_S3_CUSTOM_DOMAIN='cdn.imobicrm.com.br',
+            AWS_QUERYSTRING_AUTH=True,
+            AWS_CLOUDFRONT_KEY_ID='APKAEIBAERJR2EXAMPLE',
+            AWS_CLOUDFRONT_KEY=pem_str,
+        ):
+            self.assertEqual(check_s3_cloudfront_signing_config(None), [])
+
+        # 4. S3 pré-assinado padrão (sem custom_domain) passa sem exigir chaves CloudFront
+        with override_settings(
+            AWS_STORAGE_BUCKET_NAME='imobicrm-media-prod',
+            AWS_S3_CUSTOM_DOMAIN=None,
+            AWS_QUERYSTRING_AUTH=True,
+            AWS_CLOUDFRONT_KEY_ID=None,
+            AWS_CLOUDFRONT_KEY=None,
+        ):
+            self.assertEqual(check_s3_cloudfront_signing_config(None), [])
+
+    def test_m11_root_service_worker_endpoint_scope_and_cache_policy(self):
+        # 1. GET /sw.js acessível sem login com headers corretos de escopo raiz e sem cache
+        res_sw = self.client.get('/sw.js')
+        self.assertEqual(res_sw.status_code, 200)
+        self.assertIn('javascript', res_sw.headers.get('Content-Type', '').lower())
+        self.assertEqual(res_sw.headers.get('Service-Worker-Allowed'), '/')
+        cache_ctrl = res_sw.headers.get('Cache-Control', '').lower()
+        self.assertIn('no-cache', cache_ctrl)
+        self.assertIn('no-store', cache_ctrl)
+
+        sw_body = res_sw.content.decode('utf-8')
+        self.assertIn('imobicrm-static-v2', sw_body)
+        self.assertIn('CLEAR_AUTH_CACHES', sw_body)
+        self.assertIn("url.pathname.startsWith('/static/')", sw_body)
+        self.assertNotIn("'/'", sw_body)
+        self.assertNotIn('"/"', sw_body)
+
+        # 2. Páginas baseadas em base.html registram /sw.js com escopo '/' e limpam cache no logout
+        self.client.force_login(self.agent_a)
+        res_page = self.client.get(reverse('contact_list'))
+        self.assertEqual(res_page.status_code, 200)
+        html = res_page.content.decode('utf-8')
+        self.assertIn("navigator.serviceWorker.register('/sw.js', { scope: '/' })", html)
+        self.assertNotIn("navigator.serviceWorker.register('/static/js/sw.js')", html)
+        self.assertIn("type: 'CLEAR_AUTH_CACHES'", html)
+
+
+
+
+
+
 
 
 

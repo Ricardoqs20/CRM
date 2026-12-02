@@ -49,7 +49,7 @@ class Stage(models.Model):
     def total_budget(self):
         """Soma financeira do orçamento acumulado nesta etapa"""
         val = self.leads.aggregate(total=Sum('budget'))['total']
-        return val or 0.00
+        return val or Decimal('0.00')
 
 
 class PropertyLead(models.Model):
