@@ -170,23 +170,47 @@ class PropertyLead(models.Model):
             return self.closed_value
         return self.budget or Decimal('0.00')
 
+    def get_estimated_commission_rate_for_user(self, user=None):
+        """
+        Retorna a taxa de comissão efetiva do lead ou a primeira taxa acordada de imóvel
+        vinculado que o usuário atual esteja autorizado a consultar pela regra de sigilo.
+        Retorna None quando não há base autorizada para o cálculo.
+        """
+        if self.commission_rate is not None:
+            return self.commission_rate
+
+        from core.security import can_view_property_commission
+
+        for prop in self.interested_properties.all():
+            if prop.agreed_commission_rate is not None:
+                if user is None or can_view_property_commission(user, prop):
+                    return prop.agreed_commission_rate
+        return None
+
+    def get_estimated_commission_value_for_user(self, user=None, *, base_value=None):
+        """
+        Calcula a comissão estimada respeitando a regra de sigilo da comissão do captador.
+        Retorna None quando não há taxa autorizada disponível para o usuário.
+        """
+        rate = self.get_estimated_commission_rate_for_user(user=user)
+        if rate is None:
+            return None
+        value = self.effective_closed_value if base_value is None else (base_value or Decimal('0.00'))
+        if rate > 0:
+            return (value * rate / Decimal('100')).quantize(Decimal('0.01'))
+        return Decimal('0.00')
+
     @property
     def estimated_commission_rate(self):
         """Retorna a taxa efetiva do lead ou a primeira taxa acordada nos imóveis de interesse."""
-        if self.commission_rate is not None:
-            return self.commission_rate
-        for prop in self.interested_properties.all():
-            if prop.agreed_commission_rate is not None:
-                return prop.agreed_commission_rate
-        return Decimal('0.00')
+        rate = self.get_estimated_commission_rate_for_user(user=None)
+        return rate if rate is not None else Decimal('0.00')
 
     @property
     def estimated_commission_value(self):
         """Retorna o valor estimado da comissão com base no valor efetivo e taxa estimada."""
-        rate = self.estimated_commission_rate
-        if rate > 0:
-            return (self.effective_closed_value * rate / Decimal('100')).quantize(Decimal('0.01'))
-        return Decimal('0.00')
+        val = self.get_estimated_commission_value_for_user(user=None)
+        return val if val is not None else Decimal('0.00')
 
     @property
     def effective_commission_rate(self):

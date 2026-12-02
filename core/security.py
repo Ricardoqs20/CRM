@@ -671,6 +671,13 @@ def can_edit_property(user, prop: Property) -> bool:
     return prop.captured_by_id == user.id
 
 
+def can_withdraw_property_key(user, prop: Property) -> bool:
+    """Valida se o usuário possui autorização de carteira/equipe para movimentar a chave do imóvel."""
+    if not user or not getattr(user, 'is_authenticated', False) or prop is None:
+        return False
+    return can_view_property(user, prop)
+
+
 def can_access_visit(user, visit) -> bool:
     """Apenas gestores/administradores, o corretor da visita ou o corretor do lead acessam a visita."""
     if not user or not user.is_authenticated:

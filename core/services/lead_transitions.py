@@ -55,14 +55,26 @@ def transition_lead_stage(
     commission_rate=None,
     record_log=True,
     allow_reopen=True,
+    check_permission=True,
 ):
     """Realiza transição atômica e validada de etapa de um PropertyLead."""
+    from core.security import can_access_lead
+
     with transaction.atomic():
-        locked_lead = (
-            PropertyLead.objects.select_for_update(of=('self',))
-            .select_related('stage', 'pipeline')
-            .get(pk=lead.pk)
-        )
+        try:
+            locked_lead = (
+                PropertyLead.objects.select_for_update(of=('self',))
+                .select_related('stage', 'pipeline')
+                .get(pk=lead.pk)
+            )
+        except PropertyLead.DoesNotExist as exc:
+            raise LeadTransitionError('Lead não encontrado.', status_code=404) from exc
+
+        if check_permission and user is not None and not can_access_lead(user, locked_lead):
+            raise LeadTransitionError(
+                'Este lead não pertence mais à sua carteira.',
+                status_code=403,
+            )
 
         if new_stage.pipeline_id != locked_lead.pipeline_id:
             raise LeadTransitionError(
@@ -89,6 +101,7 @@ def transition_lead_stage(
         old_stage_id = locked_lead.stage_id
         old_stage_name = locked_lead.stage.name
         locked_lead.stage = new_stage
+        update_fields = ['stage', 'status', 'closed_at', 'lost_reason', 'last_contact_at', 'updated_at']
 
         if new_stage.stage_type == 'won':
             locked_lead.status = 'won'
@@ -97,8 +110,10 @@ def transition_lead_stage(
             locked_lead.lost_reason = ''
             if closed_value is not None:
                 locked_lead.closed_value = closed_value
+                update_fields.append('closed_value')
             if commission_rate is not None:
                 locked_lead.commission_rate = commission_rate
+                update_fields.append('commission_rate')
         elif new_stage.stage_type == 'lost':
             locked_lead.status = 'lost'
             if old_stage_id != new_stage.id or not locked_lead.closed_at:
@@ -110,7 +125,7 @@ def transition_lead_stage(
             locked_lead.lost_reason = ''
 
         locked_lead.last_contact_at = timezone.now()
-        locked_lead.save()
+        locked_lead.save(update_fields=update_fields)
 
         if record_log and old_stage_id != new_stage.id:
             log_text = f"Movido de '{old_stage_name}' para '{new_stage.name}'"

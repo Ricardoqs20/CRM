@@ -13,19 +13,26 @@ logger = logging.getLogger(__name__)
 
 @receiver(pre_save, sender=PropertyVisit)
 def capture_property_visit_before_save(sender, instance, **kwargs):
-    """Captura agent_id e google_event_id anteriores antes de salvar PropertyVisit."""
+    """Captura agent_id, google_event_id e google_calendar_id anteriores antes de salvar PropertyVisit."""
     if kwargs.get('raw', False) or not instance.pk:
         instance._old_agent_id = None
         instance._old_google_event_id = None
+        instance._old_google_calendar_id = ''
         return
     try:
-        old = PropertyVisit.objects.filter(pk=instance.pk).values('agent_id', 'google_event_id').first()
+        old = (
+            PropertyVisit.objects.filter(pk=instance.pk)
+            .values('agent_id', 'google_event_id', 'google_calendar_id')
+            .first()
+        )
         instance._old_agent_id = old['agent_id'] if old else None
         instance._old_google_event_id = old['google_event_id'] if old else None
+        instance._old_google_calendar_id = (old.get('google_calendar_id') or '').strip() if old else ''
     except Exception as exc:
         logger.warning('Falha ao capturar estado anterior de PropertyVisit #%s: %s', instance.pk, exc)
         instance._old_agent_id = None
         instance._old_google_event_id = None
+        instance._old_google_calendar_id = ''
 
 
 @receiver(post_save, sender=PropertyVisit)
@@ -36,6 +43,7 @@ def property_visit_saved_handler(sender, instance, created, **kwargs):
     """
     old_agent_id = instance.__dict__.pop('_old_agent_id', None)
     old_event_id = instance.__dict__.pop('_old_google_event_id', None)
+    old_calendar_id = (instance.__dict__.pop('_old_google_calendar_id', '') or '').strip()
     if kwargs.get('raw', False):
         return
 
@@ -50,12 +58,23 @@ def property_visit_saved_handler(sender, instance, created, **kwargs):
                     visit_id,
                     previous_agent_id=old_agent_id if agent_changed else None,
                     previous_event_id=old_event_id if agent_changed else None,
+                    previous_calendar_id=old_calendar_id if agent_changed else None,
                 )
             elif not created and old_agent_id and old_event_id:
                 prev_agent = User.objects.filter(pk=old_agent_id).first()
+                removed = False
                 if prev_agent:
-                    delete_visit_from_google(prev_agent, old_event_id)
-                PropertyVisit.objects.filter(pk=visit_id, google_event_id=old_event_id).update(google_event_id=None)
+                    removed = delete_visit_from_google(
+                        prev_agent,
+                        old_event_id,
+                        calendar_id=old_calendar_id or None,
+                        origin_calendar_confirmed=bool(old_calendar_id),
+                    )
+                if removed:
+                    PropertyVisit.objects.filter(pk=visit_id, google_event_id=old_event_id).update(
+                        google_event_id=None,
+                        google_calendar_id='',
+                    )
         except Exception as e:
             logger.error(f"Erro no signal post_save de PropertyVisit #{visit_id}: {e}", exc_info=True)
 
@@ -66,17 +85,24 @@ def property_visit_saved_handler(sender, instance, created, **kwargs):
 def property_visit_deleted_handler(sender, instance, **kwargs):
     """
     Quando uma visita for excluída do CRM, remove o evento correspondente do Google Calendar
-    após o commit da transação.
+    após o commit da transação, preservando o trio (usuário, google_calendar_id, google_event_id) de origem.
     """
     agent = instance.agent
-    google_event_id = instance.google_event_id
+    google_event_id = (instance.google_event_id or '').strip()
+    origin_calendar_id = (instance.google_calendar_id or '').strip()
     visit_id = instance.id
     if not (agent and google_event_id):
         return
 
     def _run_delete():
         try:
-            delete_visit_from_google(agent, google_event_id)
+            delete_visit_from_google(
+                agent,
+                google_event_id,
+                calendar_id=origin_calendar_id or None,
+                reason='visit_canceled',
+                origin_calendar_confirmed=bool(origin_calendar_id),
+            )
         except Exception as e:
             logger.error(f"Erro no signal post_delete de PropertyVisit #{visit_id}: {e}", exc_info=True)
 

@@ -69,18 +69,27 @@ class WhatsAppTemplate(models.Model):
     def __str__(self):
         return f"[{self.get_category_display()}] {self.title}"
 
-    def render_text(self, lead, property_obj=None, agent=None):
-        """Interpola as variáveis dinâmicas com os dados reais do lead e do imóvel"""
+    def render_text(self, lead, property_obj=None, agent=None, *, user=None):
+        """Interpola as variáveis dinâmicas com os dados reais do lead e do imóvel autorizado ao usuário."""
+        from core.security import can_view_property
+
         text = self.content
+        viewer = user or agent or (lead.agent if lead else None)
 
         # Dados do Cliente
         client_name = lead.client.name if lead and lead.client and lead.client.name else "Cliente"
         first_name = client_name.split()[0] if client_name.strip() else "Cliente"
 
-        # Imóvel
-        prop = property_obj
-        if not prop and lead:
-            prop = next(iter(lead.interested_properties.all()), None)
+        # Imóvel (revalida visibilidade de carteira/equipe para o usuário atual)
+        prop = None
+        if property_obj is not None:
+            if viewer is None or can_view_property(viewer, property_obj):
+                prop = property_obj
+        elif lead:
+            for candidate in lead.interested_properties.all():
+                if viewer is None or can_view_property(viewer, candidate):
+                    prop = candidate
+                    break
 
         property_code = prop.code if prop else "imóvel selecionado"
         property_title = prop.title if prop else (lead.title if lead else "")
@@ -132,7 +141,7 @@ class WhatsAppTemplate(models.Model):
 
         return text
 
-    def render_url(self, lead, property_obj=None, agent=None):
+    def render_url(self, lead, property_obj=None, agent=None, *, user=None):
         """Retorna o link https://wa.me/55... pronto para envio com o texto interpolado"""
         if not lead or not lead.client or not lead.client.phone:
             return "#"
@@ -141,7 +150,7 @@ class WhatsAppTemplate(models.Model):
         if not digits:
             return "#"
 
-        rendered_text = self.render_text(lead, property_obj, agent)
+        rendered_text = self.render_text(lead, property_obj, agent, user=user)
         encoded_msg = urllib.parse.quote(rendered_text)
         return f"https://wa.me/{digits}?text={encoded_msg}"
 
@@ -215,6 +224,11 @@ class PendingCalendarDeletion(models.Model):
     )
     google_event_id = models.CharField(max_length=255, db_index=True, verbose_name='ID do Evento Google')
     calendar_id = models.CharField(max_length=255, default='primary', verbose_name='ID do Calendário')
+    origin_calendar_confirmed = models.BooleanField(
+        default=True,
+        db_default=True,
+        verbose_name='Calendário de Origem Confirmado',
+    )
     reason = models.CharField(
         max_length=32,
         choices=REASON_CHOICES,

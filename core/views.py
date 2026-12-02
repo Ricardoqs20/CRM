@@ -58,6 +58,7 @@ from .models import (
     Person,
     Pipeline,
     Property,
+    PropertyDeletionBlockedError,
     PropertyImage,
     PropertyKeyCustody,
     PropertyLead,
@@ -66,6 +67,7 @@ from .models import (
     UserProfile,
     WebhookDelivery,
     WhatsAppTemplate,
+    delete_or_archive_property,
     return_property_key,
     withdraw_property_key,
 )
@@ -82,6 +84,7 @@ from .security import (
     can_edit_whatsapp_template,
     can_view_property,
     can_view_property_commission,
+    can_withdraw_property_key,
     find_person_by_phone,
     get_accessible_persons_qs,
     get_accessible_properties_qs,
@@ -153,45 +156,72 @@ class PersonViewSet(viewsets.ModelViewSet):
         serializer.save(**extra)
 
     def perform_update(self, serializer):
-        if not can_edit_person(self.request.user, serializer.instance):
-            raise PermissionDenied('Você só pode editar contatos sob sua titularidade.')
-        extra = {}
-        if not is_user_manager(self.request.user):
-            extra['assigned_agent'] = serializer.instance.assigned_agent
-        prev_consent = serializer.instance.lgpd_consent
-        was_revoked = serializer.instance.lgpd_revoked_at is not None
-        regranted_after_revocation = False
-        if 'lgpd_consent' in serializer.validated_data:
-            new_consent = bool(serializer.validated_data['lgpd_consent'])
-            if prev_consent and not new_consent:
-                extra['lgpd_revoked_at'] = timezone.now()
-            elif not prev_consent and new_consent:
-                extra['lgpd_revoked_at'] = None
-                extra['lgpd_consent_at'] = serializer.validated_data.get('lgpd_consent_at') or timezone.now()
-                regranted_after_revocation = was_revoked
-        serializer.save(**extra)
+        with transaction.atomic():
+            try:
+                locked_person = Person.objects.select_for_update(of=('self',)).get(pk=serializer.instance.pk)
+            except Person.DoesNotExist as exc:
+                raise NotFound('Contato não encontrado.') from exc
+
+            if not can_edit_person(self.request.user, locked_person):
+                raise PermissionDenied('Você só pode editar contatos sob sua titularidade.')
+
+            validated = dict(serializer.validated_data)
+            if not is_user_manager(self.request.user):
+                validated.pop('assigned_agent', None)
+
+            prev_consent = locked_person.lgpd_consent
+            was_revoked = locked_person.lgpd_revoked_at is not None
+            regranted_after_revocation = False
+
+            if 'lgpd_consent' in validated:
+                new_consent = bool(validated['lgpd_consent'])
+                if prev_consent and not new_consent:
+                    validated['lgpd_revoked_at'] = timezone.now()
+                elif not prev_consent and new_consent:
+                    validated['lgpd_revoked_at'] = None
+                    validated['lgpd_consent_at'] = validated.get('lgpd_consent_at') or timezone.now()
+                    regranted_after_revocation = was_revoked
+
+            update_fields = []
+            for field_name, field_value in validated.items():
+                setattr(locked_person, field_name, field_value)
+                update_fields.append(field_name)
+
+            if update_fields:
+                if 'updated_at' not in update_fields:
+                    update_fields.append('updated_at')
+                locked_person.save(update_fields=update_fields)
+
+            serializer.instance = locked_person
+
         if regranted_after_revocation:
             log_security_event(
                 action='lgpd_consent_regranted',
-                target=f'Person #{serializer.instance.pk}',
+                target=f'Person #{locked_person.pk}',
                 details='Titular concedeu novamente o consentimento LGPD após revogação anterior via API.',
                 request=self.request,
             )
 
     def perform_destroy(self, instance):
-        if not can_delete_person(self.request.user, instance):
-            has_other_agent_deals = (
-                PropertyLead.objects.filter(client=instance).exclude(agent=self.request.user).exists()
-                or Property.objects.filter(owner=instance).exclude(captured_by=self.request.user).exists()
-            )
-            if (not is_user_manager(self.request.user) and instance.assigned_agent_id != self.request.user.id) or has_other_agent_deals:
-                raise PermissionDenied(
-                    'Não é possível excluir este contato pois há negócios ou imóveis vinculados a outros corretores.'
+        with transaction.atomic():
+            try:
+                locked_person = Person.objects.select_for_update(of=('self',)).get(pk=instance.pk)
+            except Person.DoesNotExist as exc:
+                raise NotFound('Contato não encontrado.') from exc
+
+            if not can_delete_person(self.request.user, locked_person):
+                has_other_agent_deals = (
+                    PropertyLead.objects.filter(client=locked_person).exclude(agent=self.request.user).exists()
+                    or Property.objects.filter(owner=locked_person).exclude(captured_by=self.request.user).exists()
                 )
-            raise DRFValidationError({
-                'detail': 'Não é possível excluir um contato com leads vinculados. Utilize a anonimização LGPD ou remova os leads primeiro.'
-            })
-        instance.delete()
+                if (not is_user_manager(self.request.user) and locked_person.assigned_agent_id != self.request.user.id) or has_other_agent_deals:
+                    raise PermissionDenied(
+                        'Não é possível excluir este contato pois há negócios ou imóveis vinculados a outros corretores.'
+                    )
+                raise DRFValidationError({
+                    'detail': 'Não é possível excluir um contato com leads vinculados. Utilize a anonimização LGPD ou remova os leads primeiro.'
+                })
+            locked_person.delete()
 
     def destroy(self, request, *args, **kwargs):
         try:
@@ -223,15 +253,39 @@ class StageViewSet(viewsets.ModelViewSet):
             )
 
 
+class StandardLeadPagination(PageNumberPagination):
+    page_size = 25
+    page_size_query_param = 'page_size'
+    max_page_size = 100
+
+
 class PropertyLeadViewSet(viewsets.ModelViewSet):
     queryset = PropertyLead.objects.all()
     serializer_class = PropertyLeadSerializer
     permission_classes = [permissions.IsAuthenticated, IsApprovedUser]
+    pagination_class = StandardLeadPagination
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        context['visible_properties_prefetched'] = True
+        return context
 
     def get_queryset(self):
-        if is_user_manager(self.request.user):
-            return PropertyLead.objects.all()
-        return PropertyLead.objects.filter(agent=self.request.user)
+        user = self.request.user
+        qs = PropertyLead.objects.all()
+        if not is_user_manager(user):
+            qs = qs.filter(agent=user)
+
+        visible_props_qs = (
+            get_visible_properties_for_user(user)
+            .select_related('owner', 'captured_by')
+            .prefetch_related('images')
+        )
+        return (
+            qs.select_related('client', 'pipeline', 'stage', 'agent')
+            .prefetch_related(Prefetch('interested_properties', queryset=visible_props_qs))
+            .order_by('-created_at', '-id')
+        )
 
     def perform_create(self, serializer):
         save_kwargs = {}
@@ -357,7 +411,11 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
                     )
                     serializer.instance = lead
                 except LeadTransitionError as exc:
-                    raise DRFValidationError({'stage': str(exc)})
+                    if exc.status_code == 403:
+                        raise PermissionDenied(str(exc)) from exc
+                    if exc.status_code == 404:
+                        raise NotFound(str(exc)) from exc
+                    raise DRFValidationError({'stage': str(exc)}) from exc
 
     def perform_destroy(self, instance):
         with transaction.atomic():
@@ -514,6 +572,24 @@ class PropertyViewSet(viewsets.ModelViewSet):
             except IntegrityError as exc:
                 raise ConflictAPIException({'code': 'Já existe outro imóvel cadastrado com este código.'}) from exc
 
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        result = self.perform_destroy(instance)
+        if isinstance(result, tuple) and len(result) == 2 and result[0] == 'archived':
+            prop_obj = result[1]
+            return Response(
+                {
+                    'detail': (
+                        f'Imóvel {prop_obj.code} possui histórico operacional (visitas ou movimentações de chave) '
+                        'e foi arquivado/inativado com preservação integral do histórico.'
+                    ),
+                    'archived': True,
+                    'status': prop_obj.status,
+                },
+                status=status.HTTP_200_OK,
+            )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
     def perform_destroy(self, instance):
         with transaction.atomic():
             try:
@@ -522,7 +598,10 @@ class PropertyViewSet(viewsets.ModelViewSet):
                 raise NotFound('Imóvel não encontrado.') from exc
             if not can_edit_property(self.request.user, locked_prop):
                 raise PermissionDenied('Você só pode excluir imóveis captados por sua carteira.')
-            locked_prop.delete()
+            try:
+                return delete_or_archive_property(locked_prop)
+            except PropertyDeletionBlockedError as exc:
+                raise ConflictAPIException({'detail': str(exc)}) from exc
 
 
 def _parse_non_negative_int(raw_value, default: int = 0) -> int:
@@ -1810,9 +1889,6 @@ def property_edit_view(request, pk):
                 status=400,
             )
 
-        for field_name, field_val in cleaned.items():
-            setattr(prop, field_name, field_val)
-
         delete_images_ids = [img_id for img_id in request.POST.getlist('delete_images') if str(img_id).isdigit()]
         featured_image_id = request.POST.get('featured_image')
         new_images = request.FILES.getlist('images')
@@ -1820,33 +1896,58 @@ def property_edit_view(request, pk):
 
         try:
             with transaction.atomic():
-                prop.save()
+                try:
+                    locked_prop = Property.objects.select_for_update(of=('self',)).get(pk=prop.pk)
+                except Property.DoesNotExist as exc:
+                    raise Http404('Imóvel não encontrado.') from exc
+
+                if not can_edit_property(request.user, locked_prop):
+                    log_security_event(
+                        action='unauthorized_access',
+                        target=f'Property #{pk}',
+                        details='Tentativa bloqueada de edição concorrente após transferência de carteira do imóvel.',
+                        request=request,
+                    )
+                    return HttpResponseForbidden('Você não tem permissão para editar este imóvel.')
+
+                update_fields = []
+                for field_name, field_val in cleaned.items():
+                    if field_name == 'captured_by':
+                        continue
+                    setattr(locked_prop, field_name, field_val)
+                    update_fields.append(field_name)
+
+                if update_fields:
+                    if 'updated_at' not in update_fields:
+                        update_fields.append('updated_at')
+                    locked_prop.save(update_fields=update_fields)
 
                 if delete_images_ids:
-                    prop.images.filter(id__in=delete_images_ids).delete()
+                    locked_prop.images.filter(id__in=delete_images_ids).delete()
 
                 if featured_image_id and str(featured_image_id).isdigit():
-                    prop.images.all().update(is_featured=False)
-                    prop.images.filter(id=int(featured_image_id)).update(is_featured=True)
+                    locked_prop.images.all().update(is_featured=False)
+                    locked_prop.images.filter(id=int(featured_image_id)).update(is_featured=True)
 
-                has_featured = prop.images.filter(is_featured=True).exists()
+                has_featured = locked_prop.images.filter(is_featured=True).exists()
                 for idx, img_file in enumerate(new_images):
                     is_feat = False
                     if not has_featured and idx == 0:
                         is_feat = True
                         has_featured = True
                     pimg = PropertyImage.objects.create(
-                        property=prop,
+                        property=locked_prop,
                         image=img_file,
                         is_featured=is_feat,
                     )
                     if pimg.image:
                         saved_files_in_tx.append((pimg.image.storage, pimg.image.name))
 
-                if not prop.images.filter(is_featured=True).exists() and prop.images.exists():
-                    first_img = prop.images.first()
+                if not locked_prop.images.filter(is_featured=True).exists() and locked_prop.images.exists():
+                    first_img = locked_prop.images.first()
                     first_img.is_featured = True
                     first_img.save(update_fields=['is_featured'])
+                prop = locked_prop
         except (DjangoValidationError, IntegrityError) as exc:
             for st, fname in saved_files_in_tx:
                 _safe_delete_storage_file(st, fname)
@@ -2051,7 +2152,9 @@ def visit_schedule_view(request):
     if not user_is_mgr:
         leads_qs = leads_qs.filter(agent=request.user)
     active_leads = leads_qs.order_by('-created_at')
-    available_properties = Property.objects.filter(status__in=['available', 'reserved']).order_by('code')
+    available_properties = get_visible_properties_for_user(request.user).filter(
+        status__in=['available', 'reserved']
+    ).order_by('code')
 
     context = {
         'week_offset': week_offset,
@@ -2104,10 +2207,31 @@ def visit_schedule_create_view(request):
             raise Http404("Lead não encontrado na sua carteira.")
 
         prop = get_object_or_404(Property, pk=property_id)
+        if not can_view_property(request.user, prop):
+            log_security_event(
+                action='unauthorized_access',
+                target=f'Property #{prop.id}',
+                details='Tentativa bloqueada de agendar visita em imóvel fora da carteira/equipe visível.',
+                request=request,
+            )
+            return HttpResponseForbidden('Você não tem permissão para agendar visita neste imóvel.')
+
         if is_user_manager(request.user) and agent_id:
             agent = User.objects.filter(pk=agent_id).first() or request.user
         else:
             agent = request.user
+
+        if key_status == 'with_agent' and (
+            not can_withdraw_property_key(request.user, prop)
+            or not can_withdraw_property_key(agent, prop)
+        ):
+            log_security_event(
+                action='unauthorized_access',
+                target=f'Property #{prop.id}',
+                details='Tentativa bloqueada de retirar chave de imóvel sem autorização de carteira/equipe.',
+                request=request,
+            )
+            return HttpResponseForbidden('Você não tem permissão para movimentar a chave deste imóvel.')
 
         try:
             scheduled_date = parse_split_datetime(request.POST, 'scheduled_date', required=True)
@@ -2190,6 +2314,14 @@ def visit_create_from_lead_view(request, lead_id):
         meeting_point = request.POST.get('meeting_point', 'No próprio imóvel')
 
         prop = get_object_or_404(Property, pk=property_id)
+        if not can_view_property(request.user, prop):
+            log_security_event(
+                action='unauthorized_access',
+                target=f'Property #{prop.id}',
+                details='Tentativa bloqueada de agendar visita pela gaveta em imóvel fora da carteira/equipe visível.',
+                request=request,
+            )
+            return HttpResponseForbidden('Você não tem permissão para agendar visita neste imóvel.')
 
         try:
             scheduled_date = parse_split_datetime(request.POST, 'scheduled_date', required=True)
@@ -2344,6 +2476,38 @@ def visit_key_action_view(request, visit_id):
     action_type = request.POST.get('action_type')
     notes = (request.POST.get('notes') or '').strip()
 
+    if action_type == 'withdraw':
+        holder = visit.agent or request.user
+        if not can_withdraw_property_key(request.user, visit.visit_property) or not can_withdraw_property_key(holder, visit.visit_property):
+            log_security_event(
+                action='unauthorized_access',
+                target=f'Property #{visit.visit_property_id}',
+                details='Tentativa bloqueada de retirar chave em imóvel fora da carteira/equipe autorizada.',
+                request=request,
+            )
+            err_msg = 'Você não tem permissão para movimentar a chave deste imóvel.'
+            if 'application/json' in request.headers.get('Accept', ''):
+                return JsonResponse({'error': err_msg}, status=403)
+            return HttpResponseForbidden(err_msg)
+    elif action_type == 'return':
+        if not can_view_property(request.user, visit.visit_property):
+            has_own_custody = PropertyKeyCustody.objects.filter(
+                property=visit.visit_property,
+                status='with_agent',
+                current_holder=request.user,
+            ).exists()
+            if not has_own_custody:
+                log_security_event(
+                    action='unauthorized_access',
+                    target=f'Property #{visit.visit_property_id}',
+                    details='Tentativa bloqueada de devolver chave em imóvel fora da carteira/equipe autorizada.',
+                    request=request,
+                )
+                err_msg = 'Você não tem permissão para movimentar a chave deste imóvel.'
+                if 'application/json' in request.headers.get('Accept', ''):
+                    return JsonResponse({'error': err_msg}, status=403)
+                return HttpResponseForbidden(err_msg)
+
     try:
         with transaction.atomic():
             if action_type == 'withdraw':
@@ -2474,7 +2638,9 @@ def task_list_view(request):
     if not user_is_mgr:
         leads_qs = leads_qs.filter(agent=request.user)
     active_leads = leads_qs.order_by('-created_at')
-    available_properties = Property.objects.filter(status__in=['available', 'reserved']).order_by('code')
+    available_properties = get_visible_properties_for_user(request.user).filter(
+        status__in=['available', 'reserved']
+    ).order_by('code')
 
     context.update({
         'agents': agents,
@@ -2521,7 +2687,19 @@ def task_create_view(request):
             if not can_access_lead(request.user, lead):
                 raise Http404("Lead não encontrado na sua carteira.")
 
-        related_property = Property.objects.filter(pk=property_id).first() if property_id else None
+        related_property = None
+        if property_id:
+            related_property = Property.objects.filter(pk=property_id).first()
+            if related_property is None:
+                return HttpResponseBadRequest('Imóvel informado não foi encontrado.')
+            if not can_view_property(request.user, related_property):
+                log_security_event(
+                    action='unauthorized_access',
+                    target=f'Property #{property_id}',
+                    details='Tentativa bloqueada de vincular tarefa a imóvel fora da carteira/equipe visível.',
+                    request=request,
+                )
+                return HttpResponseForbidden('Você não tem permissão para vincular tarefa a este imóvel.')
 
         task = Activity.objects.create(
             title=title,
@@ -2679,11 +2857,26 @@ def dashboard_view(request):
     total_lost = filtered_kpis['total_lost'] or 0
 
     comissao_prevista = Decimal('0.00')
+    comissao_prevista_available_count = 0
+    comissao_prevista_unavailable_count = 0
     for open_lead in leads_filtered_qs.filter(status='open').prefetch_related('interested_properties'):
-        rate = open_lead.effective_commission_rate
-        if rate > 0:
-            budget_val = open_lead.budget or Decimal('0.00')
-            comissao_prevista += (budget_val * rate / Decimal('100')).quantize(Decimal('0.01'))
+        rate = open_lead.get_estimated_commission_rate_for_user(user)
+        if rate is not None:
+            comissao_prevista_available_count += 1
+            if rate > 0:
+                budget_val = open_lead.budget or Decimal('0.00')
+                comissao_prevista += (budget_val * rate / Decimal('100')).quantize(Decimal('0.01'))
+        elif any(p.agreed_commission_rate is not None for p in open_lead.interested_properties.all()):
+            comissao_prevista_unavailable_count += 1
+
+    comissao_prevista_unavailable = (
+        comissao_prevista_unavailable_count > 0
+        and comissao_prevista_available_count == 0
+    )
+    comissao_prevista_partial = (
+        comissao_prevista_unavailable_count > 0
+        and comissao_prevista_available_count > 0
+    )
 
     comissao_realizada = Decimal('0.00')
     comissao_estimada_ganhos = Decimal('0.00')
@@ -2691,7 +2884,9 @@ def dashboard_view(request):
         if won_lead.closed_value is not None and won_lead.commission_rate is not None:
             comissao_realizada += won_lead.realized_commission_value
         else:
-            comissao_estimada_ganhos += won_lead.estimated_commission_value
+            est_val = won_lead.get_estimated_commission_value_for_user(user)
+            if est_val is not None:
+                comissao_estimada_ganhos += est_val
 
     if target_agent and hasattr(target_agent, 'profile') and target_agent.profile.monthly_goal is not None:
         meta_mensal = target_agent.profile.monthly_goal
@@ -2846,6 +3041,8 @@ def dashboard_view(request):
         'vgv_vendas_mes': vgv_vendas_mes,
         'vgv_locacao_mes': vgv_locacao_mes,
         'comissao_prevista': comissao_prevista,
+        'comissao_prevista_unavailable': comissao_prevista_unavailable,
+        'comissao_prevista_partial': comissao_prevista_partial,
         'comissao_realizada': comissao_realizada,
         'comissao_estimada_ganhos': comissao_estimada_ganhos,
         'meta_mensal': meta_mensal,
@@ -2983,9 +3180,20 @@ def lead_webhook_ingest_view(request):
     except ValueError:
         return JsonResponse({'error': 'Valor de orçamento inválido.'}, status=400)
 
-    transaction_type = str(data.get('transaction_type') or data.get('finalidade') or 'buy').strip().lower()
-    if transaction_type not in ['buy', 'rent']:
-        transaction_type = 'buy'
+    raw_tx_type = str(data.get('transaction_type') or data.get('finalidade') or 'buy').strip().lower()
+    tx_type_aliases = {
+        'rent': 'rent',
+        'locacao': 'rent',
+        'locação': 'rent',
+        'aluguel': 'rent',
+        'buy': 'buy',
+        'sale': 'buy',
+        'venda': 'buy',
+        'compra': 'buy',
+        'invest': 'invest',
+        'investimento': 'invest',
+    }
+    transaction_type = tx_type_aliases.get(raw_tx_type, 'buy')
 
     if not phone and not email:
         return JsonResponse({'error': 'É necessário informar ao menos um telefone ou e-mail de contato.'}, status=400)
@@ -3133,6 +3341,16 @@ def lead_webhook_ingest_view(request):
             client.assigned_agent = assigned_agent
             client.save(update_fields=['assigned_agent', 'updated_at'])
 
+        if budget > 0:
+            resolved_budget = budget
+        elif matched_property:
+            if transaction_type == 'rent':
+                resolved_budget = matched_property.rental_price or Decimal('0.00')
+            else:
+                resolved_budget = matched_property.sale_price or Decimal('0.00')
+        else:
+            resolved_budget = Decimal('0.00')
+
         lead_title = f"Interesse em {matched_property.code if matched_property else 'Imóvel'} - {name}"
         lead = PropertyLead.objects.create(
             title=lead_title,
@@ -3142,7 +3360,7 @@ def lead_webhook_ingest_view(request):
             agent=assigned_agent,
             transaction_type=transaction_type,
             property_type=matched_property.property_type if matched_property else 'apartment',
-            budget=budget if budget > 0 else (matched_property.sale_price if matched_property else Decimal('0.00')),
+            budget=resolved_budget,
             preferred_location=preferred_location or (matched_property.neighborhood if matched_property else ''),
             origin=origin if origin in dict(PropertyLead.ORIGIN_CHOICES) else 'webhook',
             notes=notes,
@@ -3407,7 +3625,7 @@ def whatsapp_template_list_view(request):
         'templates': templates_list,
         'categories': WhatsAppTemplate.CATEGORY_CHOICES,
         'contacts': contacts_qs.order_by('name'),
-        'properties': Property.objects.all().order_by('-created_at'),
+        'properties': get_visible_properties_for_user(request.user).order_by('-created_at'),
         'whatsapp_page_config': whatsapp_page_config,
     })
 
@@ -3496,7 +3714,7 @@ def lead_template_message_view(request, lead_id, template_id):
     if not is_user_manager(request.user) and not template.is_global and template.created_by_id != request.user.id:
         raise Http404("Modelo não encontrado.")
 
-    wa_url = template.render_url(lead, agent=request.user)
+    wa_url = template.render_url(lead, agent=request.user, user=request.user)
     if not wa_url or wa_url == '#':
         messages.error(request, 'Telefone do cliente inválido para WhatsApp.')
         return redirect('kanban')
@@ -3680,13 +3898,16 @@ def contact_edit_view(request, pk):
             messages.error(request, 'Nome e telefone são obrigatórios.')
             return redirect('contact_edit', pk=person.pk)
 
-        person.name = name
-        person.phone = phone
-        person.email = request.POST.get('email', '').strip() or None
+        updates = {
+            'name': name,
+            'phone': phone,
+            'email': request.POST.get('email', '').strip() or None,
+            'notes': request.POST.get('notes', '').strip() or None,
+        }
         if request.POST.get('document_masked_present') == '1':
             if parse_strict_bool(request.POST.get('clear_document'), default=False):
-                person.document = None
-                person.cpf = None
+                updates['document'] = None
+                updates['cpf'] = None
             else:
                 raw_doc = (request.POST.get('document') or '').strip()
                 if raw_doc and '*' not in raw_doc:
@@ -3694,66 +3915,91 @@ def contact_edit_view(request, pk):
                     if doc_err:
                         messages.error(request, doc_err)
                         return redirect('contact_edit', pk=person.pk)
-                    person.document, person.cpf = _sync_document_and_cpf(normalized_doc)
+                    updates['document'], updates['cpf'] = _sync_document_and_cpf(normalized_doc)
         elif 'document' in request.POST or 'cpf' in request.POST:
             raw_doc = (request.POST.get('document') or request.POST.get('cpf') or '').strip()
             if not raw_doc:
-                person.document = None
-                person.cpf = None
+                updates['document'] = None
+                updates['cpf'] = None
             else:
                 normalized_doc, doc_err = _normalize_cpf_cnpj(raw_doc)
                 if doc_err:
                     messages.error(request, doc_err)
                     return redirect('contact_edit', pk=person.pk)
-                person.document, person.cpf = _sync_document_and_cpf(normalized_doc)
+                updates['document'], updates['cpf'] = _sync_document_and_cpf(normalized_doc)
+
         if 'profession' in request.POST:
-            person.profession = request.POST.get('profession', '').strip() or None
+            updates['profession'] = request.POST.get('profession', '').strip() or None
         if 'birth_date' in request.POST:
-            person.birth_date = _parse_optional_date(request.POST.get('birth_date'))
+            updates['birth_date'] = _parse_optional_date(request.POST.get('birth_date'))
         client_type_val = (request.POST.get('client_type') or '').strip()
         if client_type_val:
-            person.client_type = client_type_val
+            updates['client_type'] = client_type_val
         elif not person.client_type:
-            person.client_type = 'buyer'
-        person.notes = request.POST.get('notes', '').strip() or None
+            updates['client_type'] = 'buyer'
 
         if user_is_mgr and 'assigned_agent' in request.POST:
             raw_agent_id = (request.POST.get('assigned_agent') or '').strip()
             if raw_agent_id == '':
-                person.assigned_agent = None
+                updates['assigned_agent'] = None
             elif raw_agent_id.isdigit():
                 selected_agent = User.objects.filter(pk=int(raw_agent_id), is_active=True).first()
                 if selected_agent is None:
                     messages.error(request, 'Corretor selecionado é inválido ou inativo.')
                     return redirect('contact_edit', pk=person.pk)
-                person.assigned_agent = selected_agent
+                updates['assigned_agent'] = selected_agent
             else:
                 messages.error(request, 'Corretor selecionado é inválido.')
                 return redirect('contact_edit', pk=person.pk)
 
-        prev_consent = person.lgpd_consent
-        prev_revoked_at = person.lgpd_revoked_at
-        regranted_after_revocation = False
-        if 'lgpd_form_present' in request.POST or 'lgpd_consent' in request.POST:
-            new_consent = parse_strict_bool(request.POST.get('lgpd_consent'), default=False)
-            if not prev_consent and new_consent:
-                person.lgpd_consent_at = timezone.now()
-                person.lgpd_revoked_at = None
-                regranted_after_revocation = prev_revoked_at is not None
-            elif prev_consent and not new_consent:
-                person.lgpd_revoked_at = timezone.now()
-            person.lgpd_consent = new_consent
+        has_consent_payload = 'lgpd_form_present' in request.POST or 'lgpd_consent' in request.POST
+        new_consent_val = parse_strict_bool(request.POST.get('lgpd_consent'), default=False) if has_consent_payload else None
 
         if 'lgpd_legal_basis' in request.POST:
             raw_basis = (request.POST.get('lgpd_legal_basis') or '').strip()
             valid_bases = dict(Person.LEGAL_BASIS_CHOICES)
             if raw_basis == '' or raw_basis in valid_bases:
-                person.lgpd_legal_basis = raw_basis
+                updates['lgpd_legal_basis'] = raw_basis
 
         if 'lgpd_origin' in request.POST or 'origin' in request.POST:
-            person.lgpd_origin = (request.POST.get('lgpd_origin') or request.POST.get('origin') or '').strip()
+            updates['lgpd_origin'] = (request.POST.get('lgpd_origin') or request.POST.get('origin') or '').strip()
 
-        person.save()
+        regranted_after_revocation = False
+        with transaction.atomic():
+            try:
+                locked_person = Person.objects.select_for_update(of=('self',)).get(pk=person.pk)
+            except Person.DoesNotExist as exc:
+                raise Http404('Contato não encontrado.') from exc
+
+            if not can_edit_person(request.user, locked_person):
+                log_security_event(
+                    action='unauthorized_access',
+                    target=f'Person #{pk}',
+                    details='Tentativa bloqueada de edição concorrente após transferência de titularidade do contato.',
+                    request=request,
+                )
+                return HttpResponseForbidden('Você não tem permissão para editar contato sob titularidade de outro corretor.')
+
+            if has_consent_payload:
+                prev_consent = locked_person.lgpd_consent
+                prev_revoked_at = locked_person.lgpd_revoked_at
+                if not prev_consent and new_consent_val:
+                    updates['lgpd_consent_at'] = timezone.now()
+                    updates['lgpd_revoked_at'] = None
+                    regranted_after_revocation = prev_revoked_at is not None
+                elif prev_consent and not new_consent_val:
+                    updates['lgpd_revoked_at'] = timezone.now()
+                updates['lgpd_consent'] = new_consent_val
+
+            for field_name, field_value in updates.items():
+                setattr(locked_person, field_name, field_value)
+
+            update_fields = list(updates.keys())
+            if 'updated_at' not in update_fields:
+                update_fields.append('updated_at')
+            locked_person.save(update_fields=update_fields)
+            person = locked_person
+
         if regranted_after_revocation:
             log_security_event(
                 action='lgpd_consent_regranted',
@@ -3812,10 +4058,9 @@ def contact_detail_view(request, pk):
         )
 
     leads_qs = person.leads.select_related('stage', 'pipeline')
-    owned_qs = person.owned_properties.all()
+    owned_qs = get_visible_properties_for_user(request.user).filter(owner=person)
     if not user_is_mgr:
         leads_qs = leads_qs.filter(agent=request.user)
-        owned_qs = owned_qs.filter(Q(captured_by=request.user) | Q(share_owner_contact=True))
 
     prefs = getattr(person, 'preferences', None)
     return render(request, 'contacts/detail.html', {

@@ -31,7 +31,7 @@ class PropertyVisit(models.Model):
     ]
 
     lead = models.ForeignKey(PropertyLead, on_delete=models.CASCADE, related_name='visits', verbose_name='Lead / Cliente')
-    visit_property = models.ForeignKey(Property, on_delete=models.CASCADE, related_name='visits', verbose_name='Imóvel a Visitar')
+    visit_property = models.ForeignKey(Property, on_delete=models.PROTECT, related_name='visits', verbose_name='Imóvel a Visitar')
     agent = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='visits_conducted', verbose_name='Corretor Acompanhante')
     
     scheduled_date = models.DateTimeField(verbose_name='Data e Hora Agendada')
@@ -153,7 +153,7 @@ class PropertyKeyCustody(models.Model):
 
     property = models.OneToOneField(
         Property,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name='key_custody',
         verbose_name='Imóvel',
     )
@@ -206,7 +206,7 @@ class PropertyKeyMovement(models.Model):
     )
     property = models.ForeignKey(
         Property,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name='key_movements',
         verbose_name='Imóvel',
     )
@@ -373,3 +373,50 @@ def return_property_key(
             target_visit.save(update_fields=['key_status', 'key_returned_at', 'updated_at'])
 
         return custody, movement
+
+
+class PropertyDeletionBlockedError(ValueError):
+    """Erro lançado ao tentar excluir/arquivar imóvel com custódia ativa de chave."""
+    pass
+
+
+def delete_or_archive_property(prop) -> tuple[str, Property]:
+    """
+    Executa exclusão segura ou arquivamento de imóvel protegendo custódia ativa e histórico:
+    1. Se houver custódia ativa de chave ('with_agent'), bloqueia com PropertyDeletionBlockedError.
+    2. Se houver histórico operacional (visitas ou movimentações de chave), inativa/arquiva o imóvel.
+    3. Caso contrário, remove eventual custódia vazia ('available') e exclui o imóvel fisicamente.
+    """
+    if prop is None or not getattr(prop, 'pk', None):
+        raise ValueError('Imóvel inválido para exclusão.')
+
+    with transaction.atomic():
+        locked_prop = Property.objects.select_for_update(of=('self',)).get(pk=prop.pk)
+        custody = (
+            PropertyKeyCustody.objects.select_for_update(of=('self',))
+            .filter(property=locked_prop)
+            .first()
+        )
+        has_active_custody = (
+            (custody is not None and custody.status == 'with_agent')
+            or PropertyVisit.objects.filter(visit_property=locked_prop, key_status='with_agent').exists()
+        )
+        if has_active_custody:
+            raise PropertyDeletionBlockedError(
+                f'Não é possível excluir o imóvel {locked_prop.code} enquanto houver chave retirada em custódia ativa.'
+            )
+
+        has_history = (
+            PropertyVisit.objects.filter(visit_property=locked_prop).exists()
+            or PropertyKeyMovement.objects.filter(property=locked_prop).exists()
+        )
+        if has_history:
+            if locked_prop.status != 'inactive':
+                locked_prop.status = 'inactive'
+                locked_prop.save(update_fields=['status', 'updated_at'])
+            return 'archived', locked_prop
+
+        if custody is not None:
+            custody.delete()
+        locked_prop.delete()
+        return 'deleted', locked_prop

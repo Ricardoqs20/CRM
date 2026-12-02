@@ -179,7 +179,10 @@ class PropertySerializer(serializers.ModelSerializer):
             self._owner_access_cache = cache
         cache_key = instance.pk if instance.pk is not None else id(instance)
         if cache_key not in cache:
-            cache[cache_key] = bool(instance.can_view_owner(user))
+            cache[cache_key] = bool(
+                self._is_request_user_manager()
+                or (instance.captured_by_id is not None and instance.captured_by_id == user.id)
+            )
         return cache[cache_key]
 
     def _can_view_commission(self, instance) -> bool:
@@ -317,30 +320,40 @@ class PropertyLeadSerializer(serializers.ModelSerializer):
             return Property.objects.none()
         return get_visible_properties_for_user(user)
 
-    def _get_visible_property_ids(self) -> set[int]:
-        if not hasattr(self, '_visible_property_ids_cache'):
-            user = self._get_request_user()
-            if not (user and user.is_authenticated):
-                self._visible_property_ids_cache = set()
-            else:
-                self._visible_property_ids_cache = set(
-                    self._get_visible_properties_qs().values_list('pk', flat=True)
-                )
-        return self._visible_property_ids_cache
+    def _get_property_detail_serializer(self):
+        if not hasattr(self, '_cached_property_detail_serializer'):
+            self._cached_property_detail_serializer = PropertySerializer(context=self.context)
+        return self._cached_property_detail_serializer
 
-    def get_interested_properties_details(self, obj):
+    def _get_visible_properties_for_lead(self, obj):
         user = self._get_request_user()
         if not (user and user.is_authenticated) or obj is None or obj.pk is None:
             return []
-        visible_ids = self._get_visible_property_ids()
-        if not visible_ids:
-            return []
+
         prefetched = getattr(obj, '_prefetched_objects_cache', {})
-        if 'interested_properties' in prefetched:
-            visible_props = [prop for prop in obj.interested_properties.all() if prop.pk in visible_ids]
-        else:
-            visible_props = obj.interested_properties.filter(pk__in=visible_ids)
-        return PropertySerializer(visible_props, many=True, context=self.context).data
+        if self.context.get('visible_properties_prefetched') and 'interested_properties' in prefetched:
+            return list(prefetched['interested_properties'])
+
+        cache = getattr(self, '_lead_visible_props_cache', None)
+        if cache is None:
+            cache = {}
+            self._lead_visible_props_cache = cache
+        if obj.pk not in cache:
+            cache[obj.pk] = list(
+                obj.interested_properties.filter(
+                    pk__in=self._get_visible_properties_qs().values('pk')
+                )
+                .select_related('owner', 'captured_by')
+                .prefetch_related('images')
+            )
+        return cache[obj.pk]
+
+    def get_interested_properties_details(self, obj):
+        visible_props = self._get_visible_properties_for_lead(obj)
+        if not visible_props:
+            return []
+        detail_serializer = self._get_property_detail_serializer()
+        return [detail_serializer.to_representation(prop) for prop in visible_props]
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -348,11 +361,12 @@ class PropertyLeadSerializer(serializers.ModelSerializer):
             user = self._get_request_user()
             if not (user and user.is_authenticated):
                 data['interested_properties'] = []
-            else:
-                visible_ids = self._get_visible_property_ids()
+            elif not (
+                self.context.get('visible_properties_prefetched')
+                and 'interested_properties' in getattr(instance, '_prefetched_objects_cache', {})
+            ):
                 data['interested_properties'] = [
-                    prop_id for prop_id in (data.get('interested_properties') or [])
-                    if prop_id in visible_ids
+                    prop.pk for prop in self._get_visible_properties_for_lead(instance)
                 ]
         return data
 

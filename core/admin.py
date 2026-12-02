@@ -1,17 +1,29 @@
 import re
+from django import forms
 from django.contrib import admin, messages
 from django.contrib.auth.models import User
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import transaction
 from django.db.models import Q
+from django.shortcuts import redirect
+from django.urls import reverse
 from django.utils.html import format_html
 from .models import (
     Team, UserProfile, Person, Company, ClientPreference,
     Property, PropertyImage,
     Pipeline, Stage, PropertyLead,
     Activity, InteractionLog,
-    PropertyVisit, WhatsAppTemplate, CalendarIntegration,
+    PropertyVisit, PropertyKeyCustody, PropertyKeyMovement,
+    PropertyDeletionBlockedError, delete_or_archive_property,
+    WhatsAppTemplate, CalendarIntegration,
     PendingCalendarDeletion, SecurityAuditLog,
 )
+from .services.lead_transitions import (
+    LeadTransitionError,
+    sync_lead_initial_stage_state,
+    transition_lead_stage,
+)
+from .utils import parse_strict_bool
 from .security import (
     anonymize_person_lgpd,
     can_access_lead,
@@ -22,8 +34,10 @@ from .security import (
     can_edit_person,
     can_edit_property,
     can_edit_whatsapp_template,
+    can_view_property,
     get_accessible_persons_qs,
     get_permitted_owners_qs,
+    get_visible_properties_for_user,
     is_user_manager,
     log_security_event,
 )
@@ -337,6 +351,91 @@ class PropertyAdmin(admin.ModelAdmin):
             obj.captured_by = request.user
         super().save_model(request, obj, form, change)
 
+    def get_deleted_objects(self, objs, request):
+        deletable_objects, model_count, perms_needed, protected = super().get_deleted_objects(objs, request)
+        objs_list = list(objs)
+        active_custody_props = [
+            obj.code
+            for obj in objs_list
+            if (
+                PropertyKeyCustody.objects.filter(property=obj, status='with_agent').exists()
+                or PropertyVisit.objects.filter(visit_property=obj, key_status='with_agent').exists()
+            )
+        ]
+        if active_custody_props:
+            if not protected:
+                protected = [
+                    f'Imóvel {", ".join(active_custody_props)} possui chave em custódia ativa com corretor.'
+                ]
+        else:
+            # Sem custódia ativa, imóveis com histórico serão arquivados/inativados com segurança
+            protected = []
+        return deletable_objects, model_count, perms_needed, protected
+
+    def delete_model(self, request, obj):
+        if not can_edit_property(request.user, obj):
+            raise PermissionDenied('Você não tem permissão para excluir este imóvel.')
+        try:
+            action, locked_prop = delete_or_archive_property(obj)
+        except PropertyDeletionBlockedError as exc:
+            request._property_admin_delete_result = 'blocked'
+            messages.error(request, str(exc))
+            return
+
+        if action == 'archived':
+            request._property_admin_delete_result = 'archived'
+            messages.warning(
+                request,
+                f'Imóvel {locked_prop.code} possui histórico operacional (visitas/chaves) e foi arquivado/inativado preservando todos os registros.',
+            )
+        else:
+            request._property_admin_delete_result = 'deleted'
+
+    def response_delete(self, request, obj_display, obj_id):
+        result = getattr(request, '_property_admin_delete_result', None)
+        if result in ('blocked', 'archived'):
+            request._property_admin_delete_result = None
+            return redirect(reverse('admin:core_property_changelist'))
+        return super().response_delete(request, obj_display, obj_id)
+
+    def delete_queryset(self, request, queryset):
+        items = list(queryset)
+        for obj in items:
+            if not can_edit_property(request.user, obj):
+                raise PermissionDenied('Você não tem permissão para excluir um ou mais imóveis selecionados.')
+
+        deleted_count = 0
+        archived_codes = []
+        blocked_messages = []
+
+        for obj in items:
+            try:
+                action, locked_prop = delete_or_archive_property(obj)
+                if action == 'archived':
+                    archived_codes.append(locked_prop.code)
+                else:
+                    deleted_count += 1
+            except PropertyDeletionBlockedError as exc:
+                blocked_messages.append(str(exc))
+
+        if blocked_messages:
+            messages.error(request, ' '.join(blocked_messages))
+        if archived_codes:
+            messages.warning(
+                request,
+                f'Imóvel(is) arquivado(s)/inativado(s) para preservar histórico operacional: {", ".join(archived_codes)}.',
+            )
+        if deleted_count:
+            messages.success(request, f'{deleted_count} imóvel(is) sem histórico operacional excluído(s) fisicamente.')
+
+        request._property_admin_suppress_default_delete_msg = True
+
+    def message_user(self, request, message, level=messages.INFO, extra_tags='', fail_silently=False):
+        if getattr(request, '_property_admin_suppress_default_delete_msg', False):
+            request._property_admin_suppress_default_delete_msg = False
+            return
+        super().message_user(request, message, level=level, extra_tags=extra_tags, fail_silently=fail_silently)
+
 
 class StageInline(admin.TabularInline):
     model = Stage
@@ -442,12 +541,187 @@ class PropertyLeadAdmin(admin.ModelAdmin):
                 kwargs['queryset'] = User.objects.filter(pk=request.user.pk)
         return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
+    def formfield_for_manytomany(self, db_field, request, **kwargs):
+        if db_field.name == 'interested_properties' and not is_user_manager(request.user):
+            kwargs['queryset'] = get_visible_properties_for_user(request.user)
+        return super().formfield_for_manytomany(db_field, request, **kwargs)
+
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        base_form = super().get_form(request, obj=obj, change=change, **kwargs)
+        is_manager = is_user_manager(request.user)
+        visible_qs = None if is_manager else get_visible_properties_for_user(request.user)
+        current_user = request.user
+
+        class PropertyLeadAdminForm(base_form):
+            def __init__(self, *args, **form_kwargs):
+                super().__init__(*args, **form_kwargs)
+                self._hidden_existing_property_ids = []
+                if not is_manager and 'interested_properties' in self.fields:
+                    self.fields['interested_properties'].queryset = visible_qs
+                    if self.instance and self.instance.pk:
+                        visible_ids = set(visible_qs.values_list('id', flat=True))
+                        all_existing_ids = list(
+                            self.instance.interested_properties.values_list('id', flat=True)
+                        )
+                        self._hidden_existing_property_ids = [
+                            pid for pid in all_existing_ids if pid not in visible_ids
+                        ]
+                        visible_existing = [
+                            pid for pid in all_existing_ids if pid in visible_ids
+                        ]
+                        if not self.is_bound:
+                            self.initial['interested_properties'] = visible_existing
+                            self.fields['interested_properties'].initial = visible_existing
+
+            def clean_interested_properties(self):
+                selected = self.cleaned_data.get('interested_properties')
+                if is_manager:
+                    return selected
+
+                raw_ids = []
+                if self.is_bound:
+                    field_name = self.add_prefix('interested_properties')
+                    raw_ids = self.data.getlist(field_name) if hasattr(self.data, 'getlist') else list(self.data.get(field_name) or [])
+
+                selected_list = list(selected) if selected is not None else []
+                for prop in selected_list:
+                    if not can_view_property(current_user, prop):
+                        raise forms.ValidationError(
+                            'Você não tem permissão para vincular um ou mais imóveis selecionados.'
+                        )
+                for raw_id in raw_ids:
+                    if str(raw_id).isdigit():
+                        prop_obj = Property.objects.filter(pk=int(raw_id)).first()
+                        if prop_obj is None or not can_view_property(current_user, prop_obj):
+                            raise forms.ValidationError(
+                                'Você não tem permissão para vincular um ou mais imóveis selecionados.'
+                            )
+                return selected
+
+            def clean(self):
+                cleaned_data = super().clean()
+                pipeline = cleaned_data.get('pipeline')
+                if pipeline is None and self.instance and self.instance.pipeline_id:
+                    pipeline = self.instance.pipeline
+
+                stage = cleaned_data.get('stage')
+                if stage is None and self.instance and self.instance.stage_id:
+                    stage = self.instance.stage
+
+                status = cleaned_data.get('status')
+                if not status and self.instance and self.instance.pk:
+                    status = self.instance.status
+
+                if 'lost_reason' in cleaned_data:
+                    lost_reason = cleaned_data.get('lost_reason')
+                elif self.instance and self.instance.pk:
+                    lost_reason = self.instance.lost_reason
+                else:
+                    lost_reason = ''
+
+                if pipeline and stage and stage.pipeline_id != pipeline.id:
+                    self.add_error('stage', 'A etapa selecionada não pertence ao funil escolhido.')
+
+                if stage and status and stage.stage_type != status:
+                    self.add_error(
+                        'status',
+                        'O status do lead é incompatível com o tipo da etapa selecionada.',
+                    )
+
+                if ((stage and stage.stage_type == 'lost') or status == 'lost') and not str(lost_reason or '').strip():
+                    self.add_error(
+                        'lost_reason',
+                        'Informe o motivo da perda para leads em etapa perdida.',
+                    )
+
+                return cleaned_data
+
+        return PropertyLeadAdminForm
+
     def save_model(self, request, obj, form, change):
-        if not is_user_manager(request.user):
+        is_manager = is_user_manager(request.user)
+        if not is_manager:
             if obj.client_id and not can_access_person(request.user, obj.client):
                 raise PermissionDenied('Você não tem permissão para vincular este contato.')
             obj.agent = request.user
-        super().save_model(request, obj, form, change)
+
+        if obj.pipeline_id and obj.stage_id and obj.stage.pipeline_id != obj.pipeline_id:
+            raise ValidationError('A etapa selecionada não pertence ao funil escolhido.')
+        if obj.stage_id and obj.status != obj.stage.stage_type:
+            raise ValidationError('O status do lead é incompatível com o tipo da etapa selecionada.')
+        if ((obj.stage_id and obj.stage.stage_type == 'lost') or obj.status == 'lost') and not str(obj.lost_reason or '').strip():
+            raise ValidationError('Informe o motivo da perda para leads em etapa perdida.')
+
+        if not change:
+            with transaction.atomic():
+                super().save_model(request, obj, form, change)
+                try:
+                    sync_lead_initial_stage_state(obj, user=request.user)
+                except LeadTransitionError as exc:
+                    raise ValidationError(str(exc)) from exc
+            return
+
+        prev = PropertyLead.objects.select_related('stage').get(pk=obj.pk)
+        needs_transition = (
+            prev.stage_id != obj.stage_id
+            or prev.status != obj.status
+            or (
+                obj.stage_id
+                and obj.stage.stage_type == 'lost'
+                and str(prev.lost_reason or '').strip() != str(obj.lost_reason or '').strip()
+            )
+        )
+        if not needs_transition:
+            super().save_model(request, obj, form, change)
+            return
+
+        target_stage = obj.stage
+        target_lost_reason = str(obj.lost_reason or '').strip()
+        target_closed_value = obj.closed_value
+        target_commission_rate = obj.commission_rate
+
+        with transaction.atomic():
+            obj.stage_id = prev.stage_id
+            obj.status = prev.status
+            obj.closed_at = prev.closed_at
+            obj.lost_reason = prev.lost_reason
+            super().save_model(request, obj, form, change)
+
+            try:
+                locked_lead, _, _ = transition_lead_stage(
+                    obj,
+                    target_stage,
+                    user=request.user,
+                    lost_reason=target_lost_reason,
+                    closed_value=target_closed_value,
+                    commission_rate=target_commission_rate,
+                    record_log=True,
+                    allow_reopen=True,
+                    check_permission=not is_manager,
+                )
+            except LeadTransitionError as exc:
+                if exc.status_code == 403:
+                    raise PermissionDenied(str(exc)) from exc
+                raise ValidationError(str(exc)) from exc
+
+            for field_name in (
+                'stage_id',
+                'status',
+                'closed_at',
+                'lost_reason',
+                'closed_value',
+                'commission_rate',
+                'last_contact_at',
+                'updated_at',
+            ):
+                setattr(obj, field_name, getattr(locked_lead, field_name))
+
+    def save_related(self, request, form, formsets, change):
+        super().save_related(request, form, formsets, change)
+        if not is_user_manager(request.user):
+            hidden_ids = getattr(form, '_hidden_existing_property_ids', None) or []
+            if hidden_ids and form.instance and form.instance.pk:
+                form.instance.interested_properties.add(*hidden_ids)
 
 
 @admin.register(Activity)
@@ -503,6 +777,7 @@ class PropertyVisitAdmin(admin.ModelAdmin):
     list_display = ['visit_property', 'lead', 'agent', 'scheduled_date', 'status', 'key_status', 'key_overdue_badge', 'will_make_proposal']
     list_filter = ['status', 'key_status', 'will_make_proposal', 'scheduled_date', 'agent']
     search_fields = ['visit_property__code', 'visit_property__title', 'lead__client__name', 'lead__title']
+    CUSTODY_MANAGED_KEY_STATUSES = ('with_agent', 'returned')
 
     def key_overdue_badge(self, obj):
         if obj.is_key_overdue:
@@ -517,6 +792,15 @@ class PropertyVisitAdmin(admin.ModelAdmin):
         if is_user_manager(request.user):
             return qs
         return qs.filter(Q(agent=request.user) | Q(lead__agent=request.user)).distinct()
+
+    def get_readonly_fields(self, request, obj=None):
+        readonly = list(super().get_readonly_fields(request, obj) or [])
+        for field_name in ('key_withdrawn_at', 'key_returned_at'):
+            if field_name not in readonly:
+                readonly.append(field_name)
+        if obj is not None and 'key_status' not in readonly:
+            readonly.append('key_status')
+        return readonly
 
     def has_view_permission(self, request, obj=None):
         if not super().has_view_permission(request, obj):
@@ -551,7 +835,96 @@ class PropertyVisitAdmin(admin.ModelAdmin):
                 kwargs['queryset'] = PropertyLead.objects.filter(agent=request.user)
             elif db_field.name == 'agent':
                 kwargs['queryset'] = User.objects.filter(pk=request.user.pk)
+            elif db_field.name == 'visit_property':
+                kwargs['queryset'] = get_visible_properties_for_user(request.user)
         return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        base_form = super().get_form(request, obj=obj, change=change, **kwargs)
+        is_manager = is_user_manager(request.user)
+        current_user = request.user
+        custody_statuses = self.CUSTODY_MANAGED_KEY_STATUSES
+
+        class PropertyVisitAdminForm(base_form):
+            def __init__(self, *args, **form_kwargs):
+                super().__init__(*args, **form_kwargs)
+                if not (self.instance and self.instance.pk) and 'key_status' in self.fields:
+                    self.fields['key_status'].choices = [
+                        (val, label)
+                        for val, label in self.fields['key_status'].choices
+                        if val not in custody_statuses
+                    ]
+
+            def clean(self):
+                cleaned_data = super().clean()
+                custody_msg = (
+                    'Movimentações de retirada e devolução de chaves devem ser feitas '
+                    'exclusivamente pelo fluxo oficial de custódia.'
+                )
+                is_existing = bool(self.instance and self.instance.pk)
+
+                if self.is_bound:
+                    ks_field_name = self.add_prefix('key_status')
+                    if ks_field_name in self.data:
+                        raw_ks = str(self.data.get(ks_field_name) or '').strip()
+                        if is_existing and raw_ks != (self.instance.key_status or ''):
+                            self.add_error('key_status' if 'key_status' in self.fields else None, custody_msg)
+                        elif not is_existing and raw_ks in custody_statuses:
+                            self.add_error('key_status' if 'key_status' in self.fields else None, custody_msg)
+
+                    for ts_field in ('key_withdrawn_at', 'key_returned_at'):
+                        ts_key = self.add_prefix(ts_field)
+                        if ts_key in self.data and (is_existing or str(self.data.get(ts_key) or '').strip()):
+                            self.add_error(None, custody_msg)
+
+                if not is_existing and cleaned_data.get('key_status') in custody_statuses:
+                    self.add_error('key_status' if 'key_status' in self.fields else None, custody_msg)
+
+                if not is_manager:
+                    visit_prop = cleaned_data.get('visit_property')
+                    if visit_prop is not None and not can_view_property(current_user, visit_prop):
+                        self.add_error(
+                            'visit_property',
+                            'Você não tem permissão para vincular este imóvel à visita.',
+                        )
+                return cleaned_data
+
+        return PropertyVisitAdminForm
+
+    def save_model(self, request, obj, form, change):
+        if not is_user_manager(request.user):
+            if obj.visit_property_id and not can_view_property(request.user, obj.visit_property):
+                raise PermissionDenied('Você não tem permissão para vincular este imóvel à visita.')
+            if obj.agent_id is None:
+                obj.agent = request.user
+
+        custody_msg = (
+            'Movimentações de retirada e devolução de chaves devem ser feitas '
+            'exclusivamente pelo fluxo oficial de custódia.'
+        )
+        if not change:
+            if (
+                obj.key_status in self.CUSTODY_MANAGED_KEY_STATUSES
+                or obj.key_withdrawn_at is not None
+                or obj.key_returned_at is not None
+            ):
+                raise ValidationError(custody_msg)
+        else:
+            orig = (
+                PropertyVisit.objects.filter(pk=obj.pk)
+                .values_list('key_status', 'key_withdrawn_at', 'key_returned_at')
+                .first()
+            )
+            if orig is not None:
+                orig_ks, orig_w, orig_r = orig
+                if (
+                    obj.key_status != orig_ks
+                    or obj.key_withdrawn_at != orig_w
+                    or obj.key_returned_at != orig_r
+                ):
+                    raise ValidationError(custody_msg)
+
+        super().save_model(request, obj, form, change)
 
 
 @admin.register(WhatsAppTemplate)
@@ -565,6 +938,14 @@ class WhatsAppTemplateAdmin(admin.ModelAdmin):
         if is_user_manager(request.user):
             return qs
         return qs.filter(created_by=request.user, is_global=False)
+
+    def get_readonly_fields(self, request, obj=None):
+        readonly = list(super().get_readonly_fields(request, obj) or [])
+        if not is_user_manager(request.user):
+            for field_name in ('is_global', 'created_by'):
+                if field_name not in readonly:
+                    readonly.append(field_name)
+        return readonly
 
     def has_view_permission(self, request, obj=None):
         if not super().has_view_permission(request, obj):
@@ -597,6 +978,51 @@ class WhatsAppTemplateAdmin(admin.ModelAdmin):
         if not is_user_manager(request.user) and db_field.name == 'created_by':
             kwargs['queryset'] = User.objects.filter(pk=request.user.pk)
         return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        base_form = super().get_form(request, obj=obj, change=change, **kwargs)
+        if is_user_manager(request.user):
+            return base_form
+
+        class NonManagerWhatsAppTemplateAdminForm(base_form):
+            def clean(self):
+                cleaned_data = super().clean()
+                requested_global = bool(cleaned_data.get('is_global'))
+                if self.is_bound:
+                    prefix_name = self.add_prefix('is_global')
+                    if prefix_name in self.data:
+                        requested_global = requested_global or parse_strict_bool(
+                            self.data.get(prefix_name),
+                            default=False,
+                        )
+                if requested_global:
+                    self.add_error(
+                        'is_global' if 'is_global' in self.fields else None,
+                        'Apenas gestores podem publicar ou editar modelos globais da imobiliária.',
+                    )
+                return cleaned_data
+
+        return NonManagerWhatsAppTemplateAdminForm
+
+    def save_model(self, request, obj, form, change):
+        if not is_user_manager(request.user):
+            if obj.is_global:
+                raise PermissionDenied('Apenas gestores podem publicar ou editar modelos globais da imobiliária.')
+            if not change:
+                obj.created_by = request.user
+            else:
+                orig = (
+                    WhatsAppTemplate.objects.filter(pk=obj.pk)
+                    .values_list('created_by_id', 'is_global')
+                    .first()
+                )
+                if orig is not None:
+                    orig_creator_id, orig_is_global = orig
+                    if orig_is_global:
+                        raise PermissionDenied('Apenas gestores podem editar modelos globais da imobiliária.')
+                    if orig_creator_id is not None:
+                        obj.created_by_id = orig_creator_id
+        super().save_model(request, obj, form, change)
 
 
 @admin.action(description='Rotacionar token secreto iCal (revogar link anterior)')

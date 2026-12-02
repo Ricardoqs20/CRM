@@ -5,9 +5,11 @@ from .leads import Pipeline, Stage, PropertyLead
 from .activities import Activity, InteractionLog
 from .visits import (
     KeyCustodyConflictError,
+    PropertyDeletionBlockedError,
     PropertyKeyCustody,
     PropertyKeyMovement,
     PropertyVisit,
+    delete_or_archive_property,
     return_property_key,
     withdraw_property_key,
 )
@@ -37,6 +39,8 @@ __all__ = [
     'PropertyKeyCustody',
     'PropertyKeyMovement',
     'KeyCustodyConflictError',
+    'PropertyDeletionBlockedError',
+    'delete_or_archive_property',
     'withdraw_property_key',
     'return_property_key',
     'WhatsAppTemplate',

@@ -51,6 +51,7 @@ def _record_pending_calendar_deletion(
     calendar_id=None,
     reason='agent_reassignment',
     error='',
+    origin_calendar_confirmed=True,
 ):
     """Registra ou incrementa pendência idempotente de remoção de evento no Google Calendar."""
     if not user or not google_event_id:
@@ -59,6 +60,7 @@ def _record_pending_calendar_deletion(
     explicit_cal_id = (calendar_id or '').strip()
     cal_id = explicit_cal_id or _resolve_user_calendar_id(user)
     err_text = str(error or '')
+    confirmed_flag = bool(origin_calendar_confirmed)
 
     with transaction.atomic():
         existing = (
@@ -74,11 +76,22 @@ def _record_pending_calendar_deletion(
         if existing:
             existing.attempts += 1
             existing.reason = reason
+            if not confirmed_flag:
+                existing.origin_calendar_confirmed = False
             if visit is not None:
                 existing.visit = visit
             if err_text:
                 existing.last_error = err_text
-            existing.save(update_fields=['attempts', 'reason', 'visit', 'last_error', 'updated_at'])
+            existing.save(
+                update_fields=[
+                    'attempts',
+                    'reason',
+                    'origin_calendar_confirmed',
+                    'visit',
+                    'last_error',
+                    'updated_at',
+                ]
+            )
             return existing
 
         try:
@@ -88,6 +101,7 @@ def _record_pending_calendar_deletion(
                     visit=visit,
                     google_event_id=google_event_id,
                     calendar_id=cal_id,
+                    origin_calendar_confirmed=confirmed_flag,
                     reason=reason,
                     last_error=err_text,
                     attempts=1,
@@ -107,11 +121,22 @@ def _record_pending_calendar_deletion(
             if raced:
                 raced.attempts += 1
                 raced.reason = reason
+                if not confirmed_flag:
+                    raced.origin_calendar_confirmed = False
                 if visit is not None:
                     raced.visit = visit
                 if err_text:
                     raced.last_error = err_text
-                raced.save(update_fields=['attempts', 'reason', 'visit', 'last_error', 'updated_at'])
+                raced.save(
+                    update_fields=[
+                        'attempts',
+                        'reason',
+                        'origin_calendar_confirmed',
+                        'visit',
+                        'last_error',
+                        'updated_at',
+                    ]
+                )
                 return raced
             raise
 
@@ -185,7 +210,7 @@ def format_visit_event_body(visit):
     }
 
 
-def sync_visit_to_google(visit_id, previous_agent_id=None, previous_event_id=None):
+def sync_visit_to_google(visit_id, previous_agent_id=None, previous_event_id=None, previous_calendar_id=None):
     """
     Sincroniza uma visita específica com o Google Calendar do corretor responsável.
     Insere, atualiza (patch) ou remove (delete) conforme o status e google_event_id.
@@ -203,13 +228,17 @@ def sync_visit_to_google(visit_id, previous_agent_id=None, previous_event_id=Non
 
             if previous_agent_id and previous_event_id and previous_agent_id != visit.agent_id:
                 prev_agent = User.objects.filter(pk=previous_agent_id).first()
+                prev_origin_cal = (
+                    (previous_calendar_id if previous_calendar_id is not None else visit.google_calendar_id) or ''
+                ).strip()
                 if prev_agent:
                     delete_visit_from_google(
                         prev_agent,
                         previous_event_id,
-                        calendar_id=(visit.google_calendar_id or '').strip() or _resolve_user_calendar_id(prev_agent),
+                        calendar_id=prev_origin_cal or _resolve_user_calendar_id(prev_agent),
                         visit=visit,
                         reason='agent_reassignment',
+                        origin_calendar_confirmed=bool(prev_origin_cal),
                     )
                 if visit.google_event_id == previous_event_id:
                     visit.google_event_id = None
@@ -228,15 +257,17 @@ def sync_visit_to_google(visit_id, previous_agent_id=None, previous_event_id=Non
 
             calendar_id = (integration.google_calendar_id or '').strip() or 'primary'
 
-            # Se visita foi cancelada e possui evento no Google, removemos o evento
+            # Se visita foi cancelada e possui evento no Google, removemos o evento no calendário de origem
             if visit.status == 'canceled':
                 if visit.google_event_id:
+                    visit_origin_cal = (visit.google_calendar_id or '').strip()
                     removed = delete_visit_from_google(
                         visit.agent,
                         visit.google_event_id,
-                        calendar_id=(visit.google_calendar_id or '').strip() or _resolve_user_calendar_id(visit.agent),
+                        calendar_id=visit_origin_cal or _resolve_user_calendar_id(visit.agent),
                         visit=visit,
                         reason='visit_canceled',
+                        origin_calendar_confirmed=bool(visit_origin_cal),
                     )
                     if removed:
                         visit.google_event_id = None
@@ -318,14 +349,23 @@ def delete_visit_from_google(
     *,
     visit=None,
     reason='visit_canceled',
+    origin_calendar_confirmed=None,
 ) -> bool:
-    """Remove o evento do Google Calendar e registra pendência em caso de falha ou falta de integração."""
+    """Remove o evento do Google Calendar e registra pendência em caso de falha ou falta de origem confirmada."""
     if not agent or not google_event_id:
         return False
 
-    cal_id = (calendar_id or '').strip() or 'primary'
+    explicit_cal = (calendar_id or '').strip()
+    visit_origin_cal = (visit.google_calendar_id or '').strip() if visit is not None else ''
+    if origin_calendar_confirmed is None:
+        origin_confirmed = bool(explicit_cal or visit_origin_cal)
+    else:
+        origin_confirmed = bool(origin_calendar_confirmed)
+
+    resolved_origin_cal = explicit_cal or visit_origin_cal
+    cal_id = resolved_origin_cal or 'primary'
     try:
-        effective_cal_id = (calendar_id or '').strip() or _resolve_user_calendar_id(agent)
+        effective_cal_id = resolved_origin_cal or _resolve_user_calendar_id(agent)
         cal_id = effective_cal_id
         service, integration = get_calendar_service_for_user(agent)
         if not service or not integration:
@@ -336,10 +376,11 @@ def delete_visit_from_google(
                 calendar_id=effective_cal_id,
                 reason=reason,
                 error='google_calendar_unavailable',
+                origin_calendar_confirmed=origin_confirmed,
             )
             return False
         cal_id = (
-            (calendar_id or '').strip()
+            resolved_origin_cal
             or (integration.google_calendar_id or '').strip()
             or effective_cal_id
             or 'primary'
@@ -348,8 +389,24 @@ def delete_visit_from_google(
         return True
     except Exception as e:
         status_code = _get_http_error_status(e)
-        if status_code in (404, 410):
+        if status_code in (404, 410) and origin_confirmed:
             return True
+        if status_code in (404, 410):
+            err_msg = (
+                f'HTTP {status_code} ao remover evento legado {google_event_id} '
+                f'sem google_calendar_id de origem confirmado (tentado em {cal_id}).'
+            )
+            logger.warning(err_msg)
+            _record_pending_calendar_deletion(
+                agent,
+                google_event_id,
+                visit=visit,
+                calendar_id=cal_id,
+                reason=reason,
+                error=err_msg,
+                origin_calendar_confirmed=False,
+            )
+            return False
         logger.warning(f"Falha ao deletar evento {google_event_id} do Google Calendar: {e}")
         _record_pending_calendar_deletion(
             agent,
@@ -358,6 +415,7 @@ def delete_visit_from_google(
             calendar_id=cal_id,
             reason=reason,
             error=str(e),
+            origin_calendar_confirmed=origin_confirmed,
         )
         return False
 
@@ -387,9 +445,15 @@ def resolve_pending_calendar_deletions(user=None) -> int:
             service.events().delete(calendarId=cal_id, eventId=item.google_event_id).execute()
         except Exception as exc:
             status_code = _get_http_error_status(exc)
-            if status_code not in (404, 410):
+            if status_code in (404, 410) and item.origin_calendar_confirmed:
+                pass
+            else:
                 item.attempts += 1
-                item.last_error = str(exc)
+                item.last_error = (
+                    f'HTTP {status_code} em registro legado sem calendário de origem confirmado (tentado em {cal_id}).'
+                    if status_code in (404, 410)
+                    else str(exc)
+                )
                 item.save(update_fields=['attempts', 'last_error', 'updated_at'])
                 continue
 
@@ -480,23 +544,28 @@ def anonymize_person_google_calendar_events(person) -> dict:
     for visit in visits:
         total += 1
         event_id = visit.google_event_id
+        origin_cal_id = (visit.google_calendar_id or '').strip()
+        origin_confirmed = bool(origin_cal_id)
 
         if not visit.agent:
             _record_pending_calendar_deletion(
                 visit.agent,
                 event_id,
                 visit=visit,
+                calendar_id=origin_cal_id or None,
                 reason='lgpd_anonymization',
                 error='google_calendar_unavailable',
+                origin_calendar_confirmed=origin_confirmed,
             )
             pending.append({
                 'visit_id': visit.id,
                 'google_event_id': event_id,
+                'calendar_id': origin_cal_id,
                 'reason': 'google_calendar_unavailable',
             })
             continue
 
-        resolved_cal_id = _resolve_user_calendar_id(visit.agent)
+        resolved_cal_id = origin_cal_id or _resolve_user_calendar_id(visit.agent)
         service, integration = get_calendar_service_for_user(visit.agent)
         if not service or not integration:
             _record_pending_calendar_deletion(
@@ -506,30 +575,40 @@ def anonymize_person_google_calendar_events(person) -> dict:
                 calendar_id=resolved_cal_id,
                 reason='lgpd_anonymization',
                 error='google_calendar_unavailable',
+                origin_calendar_confirmed=origin_confirmed,
             )
             pending.append({
                 'visit_id': visit.id,
                 'google_event_id': event_id,
+                'calendar_id': resolved_cal_id,
                 'reason': 'google_calendar_unavailable',
             })
             continue
 
-        cal_id = (integration.google_calendar_id or '').strip() or resolved_cal_id or 'primary'
+        cal_id = origin_cal_id or (integration.google_calendar_id or '').strip() or resolved_cal_id or 'primary'
         try:
             service.events().delete(calendarId=cal_id, eventId=event_id).execute()
-            PropertyVisit.objects.filter(pk=visit.pk).update(google_event_id=None)
+            PropertyVisit.objects.filter(pk=visit.pk).update(google_event_id=None, google_calendar_id='')
             removed += 1
         except Exception as exc:
             status_code = _get_http_error_status(exc)
-            if status_code in (404, 410):
-                PropertyVisit.objects.filter(pk=visit.pk).update(google_event_id=None)
+            if status_code in (404, 410) and origin_confirmed:
+                PropertyVisit.objects.filter(pk=visit.pk).update(google_event_id=None, google_calendar_id='')
                 removed += 1
                 continue
+            if status_code in (404, 410):
+                err_msg = (
+                    f'HTTP {status_code} ao remover evento legado {event_id} sem google_calendar_id '
+                    f'de origem confirmado (tentado em {cal_id}).'
+                )
+            else:
+                err_msg = str(exc)
             logger.warning(
-                'Falha ao remover evento Google Calendar na anonimização LGPD (visit_id=%s, event_id=%s): %s',
+                'Falha ao remover evento Google Calendar na anonimização LGPD (visit_id=%s, event_id=%s, calendar_id=%s): %s',
                 visit.id,
                 event_id,
-                exc,
+                cal_id,
+                err_msg,
             )
             _record_pending_calendar_deletion(
                 visit.agent,
@@ -537,12 +616,14 @@ def anonymize_person_google_calendar_events(person) -> dict:
                 visit=visit,
                 calendar_id=cal_id,
                 reason='lgpd_anonymization',
-                error=str(exc),
+                error=err_msg,
+                origin_calendar_confirmed=origin_confirmed,
             )
             pending.append({
                 'visit_id': visit.id,
                 'google_event_id': event_id,
-                'reason': str(exc),
+                'calendar_id': cal_id,
+                'reason': err_msg,
             })
 
     return {
