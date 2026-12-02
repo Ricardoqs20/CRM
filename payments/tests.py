@@ -117,7 +117,8 @@ class MercadoPagoPaymentsTests(TestCase):
         sent_order = mock_service.create_one_off_order.call_args[0][0]
         self.assertEqual(sent_order['type'], 'online')
         self.assertEqual(sent_order['total_amount'], '99.90')
-        self.assertEqual(sent_order['external_reference'], f'sub:{sub.id}')
+        self.assertEqual(sent_order['external_reference'], f'sub_{sub.id}')
+        self.assertNotIn(':', sent_order['external_reference'])
         tx_payment = sent_order['transactions']['payments'][0]
         self.assertEqual(tx_payment['amount'], '99.90')
         self.assertEqual(tx_payment['payment_method'], {'id': 'pix', 'type': 'bank_transfer'})
@@ -265,7 +266,7 @@ class MercadoPagoPaymentsTests(TestCase):
             'status': 'processed',
             'status_detail': 'accredited',
             'total_amount': '99.90',
-            'external_reference': f'sub:{sub.id}',
+            'external_reference': f'sub_{sub.id}',
             'transactions': {
                 'payments': [
                     {

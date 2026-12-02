@@ -155,7 +155,7 @@ def process_payment_view(request):
         'type': 'online',
         'processing_mode': 'automatic',
         'total_amount': total_amount_str,
-        'external_reference': f'sub:{subscription.id}',
+        'external_reference': f'sub_{subscription.id}',
         'description': str(payload.get('description') or 'Assinatura Mensal ImobiCRM').strip()[:255],
         'payer': payer_payload,
         'transactions': {

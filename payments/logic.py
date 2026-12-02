@@ -15,11 +15,11 @@ logger = logging.getLogger(__name__)
 
 
 def parse_subscription_id(external_reference: str | None) -> int | None:
-    """Extrai o ID numérico da assinatura a partir de external_reference (ex: 'sub:12' ou '12')."""
+    """Extrai o ID numérico da assinatura a partir de external_reference (ex: 'sub_12', 'sub:12' ou '12')."""
     raw = str(external_reference or '').strip()
     if not raw:
         return None
-    if raw.startswith('sub:'):
+    if raw.startswith('sub_') or raw.startswith('sub:'):
         raw = raw[4:].strip()
     if raw.isdigit():
         return int(raw)
@@ -238,7 +238,7 @@ def _record_payment_and_update_subscription(
                     payment = Payment.objects.create(
                         subscription=locked_sub,
                         mp_payment_id=mp_payment_id,
-                        external_reference=external_reference or f'sub:{locked_sub.id}',
+                        external_reference=external_reference or f'sub_{locked_sub.id}',
                         amount=amount,
                         payment_method=cleaned_method,
                         status=new_status,
