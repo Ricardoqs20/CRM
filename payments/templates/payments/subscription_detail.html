@@ -22,11 +22,11 @@
                 {% if subscription and subscription.is_active %}
                     {% if subscription.cancel_at_period_end %}
                     <span class="px-3 py-1.5 rounded-full text-xs font-bold bg-amber-400/20 text-amber-100 border border-amber-300/30">
-                        Cancelamento agendado
+                        Cancelamento agendado para {{ subscription.effective_period_end|date:"d/m/Y" }}
                     </span>
                     {% else %}
                     <span class="px-3 py-1.5 rounded-full text-xs font-bold bg-emerald-400/20 text-emerald-100 border border-emerald-300/30">
-                        Ativa (Renovação automática)
+                        Renovação Automática Ativa
                     </span>
                     {% endif %}
                 {% else %}
@@ -38,6 +38,35 @@
         </div>
 
         <div class="p-6 space-y-5">
+            {% if organization.account_type == 'agency' %}
+            <div class="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                <div class="flex items-center justify-between gap-2 text-xs">
+                    <span class="font-bold text-slate-800">Uso de Assentos da Imobiliária</span>
+                    <span class="font-extrabold text-[#01125B] tabular-nums">{{ active_members_count }} / {{ seat_limit }} corretores ativos</span>
+                </div>
+                <div class="w-full h-2 rounded-full bg-slate-200 overflow-hidden">
+                    <div class="h-full bg-[#01125B] rounded-full transition-all" style="width: {{ seat_usage_percent }}%;"></div>
+                </div>
+                {% if is_titular %}
+                <p class="text-[11px] text-slate-500">
+                    Gerencie membros e papéis em <a href="{% url 'agency_team_panel' %}" class="text-[#01125B] font-bold underline">Equipe da Imobiliária</a>.
+                </p>
+                {% endif %}
+            </div>
+            {% elif is_titular %}
+            <div class="p-4 rounded-xl bg-blue-50/70 border border-blue-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div>
+                    <p class="font-bold text-[#01125B]">Vai montar sua equipe de corretores?</p>
+                    <p class="text-slate-600 mt-0.5">Faça upgrade para o plano Imobiliária e libere até 30 usuários ativos na mesma organização.</p>
+                </div>
+                <a href="{{ upgrade_agency_url }}"
+                   class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#01125B] hover:bg-[#0A2580] text-white font-bold transition shrink-0">
+                    <span>Conhecer Plano Imobiliária</span>
+                    <i data-lucide="arrow-right" class="w-3.5 h-3.5"></i>
+                </a>
+            </div>
+            {% endif %}
+
             {% if subscription %}
             <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
                 <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200">

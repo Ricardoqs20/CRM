@@ -29,6 +29,7 @@ from payments.logic import (
 from payments.models import Subscription
 from payments.plans import (
     ACCOUNT_AGENCY,
+    PLAN_AGENCY_ANNUAL,
     PLAN_AGENCY_MONTHLY,
     PLAN_INDIVIDUAL_MONTHLY,
     VALID_PLAN_CODES,
@@ -75,6 +76,47 @@ def _resolve_back_url(request) -> str:
     if configured:
         return configured
     return request.build_absolute_uri(reverse('dashboard'))
+
+
+def translate_mercadopago_error(exc: MercadoPagoError) -> str:
+    """Converte erros técnicos do Mercado Pago em mensagens seguras e claras em português."""
+    payload = exc.payload if isinstance(exc.payload, dict) else {}
+    parts: list[str] = [
+        str(payload.get('status_detail') or ''),
+        str(payload.get('message') or ''),
+        str(payload.get('error') or ''),
+    ]
+    causes = payload.get('cause')
+    if isinstance(causes, list):
+        for item in causes:
+            if isinstance(item, dict):
+                parts.append(str(item.get('code') or ''))
+                parts.append(str(item.get('description') or ''))
+    parts.append(str(exc))
+    haystack = ' '.join(parts).lower()
+
+    if 'insufficient' in haystack or 'cc_rejected_insufficient_amount' in haystack:
+        return 'Saldo ou limite insuficiente no cartão para autorizar a assinatura.'
+    if 'cc_rejected_card_expired' in haystack or 'expired' in haystack:
+        return 'Cartão expirado. Confira a data de validade ou utilize outro cartão.'
+    if 'cc_rejected_bad_filled' in haystack or 'bad_filled' in haystack or 'invalid_card' in haystack:
+        return 'Dados do cartão inválidos. Confira número, validade, CVV e CPF do titular.'
+    if (
+        'cc_rejected_card_disabled' in haystack
+        or 'cc_rejected_call_for_authorize' in haystack
+        or 'cc_rejected_blacklist' in haystack
+        or 'cc_rejected_high_risk' in haystack
+    ):
+        return 'Cartão não autorizado ou bloqueado pelo banco emissor. Contate o emissor ou use outro cartão.'
+    if 'payer_email' in haystack or 'invalid_email' in haystack:
+        return 'Informe um e-mail válido do pagador para ativar a assinatura.'
+    if 'card_token' in haystack or 'invalid_token' in haystack or 'token' in haystack:
+        return 'Não foi possível validar o token seguro do cartão. Preencha os dados novamente.'
+    if 'cc_rejected' in haystack or 'rejected' in haystack or 'declined' in haystack:
+        return 'Cartão recusado pela operadora. Tente novamente ou utilize outro cartão de crédito.'
+    if exc.status_code is None or exc.status_code >= 500:
+        return 'Não foi possível concluir a comunicação com o Mercado Pago no momento. Tente novamente em instantes.'
+    return 'Não foi possível aprovar a assinatura recorrente com este cartão. Revise os dados ou tente outro cartão.'
 
 
 def _get_or_create_org_subscription(user, org, plan) -> Subscription:
@@ -156,7 +198,9 @@ def checkout_view(request):
     checkout_config = {
         'publicKey': mp_public_key,
         'createSubscriptionUrl': reverse('payments:create_subscription'),
+        'statusUrl': reverse('payments:subscription_status'),
         'subscriptionDetailUrl': reverse('payments:subscription_detail'),
+        'dashboardUrl': reverse('dashboard'),
         'userEmail': request.user.email or '',
         'defaultPlanCode': default_plan_code,
         'accountType': org.account_type,
@@ -211,6 +255,12 @@ def create_subscription_view(request):
     except ValueError as exc:
         return JsonResponse({'error': str(exc)}, status=400)
 
+    if any(k in payload for k in ('card_number', 'cardNumber', 'cvv', 'security_code', 'securityCode')):
+        return JsonResponse(
+            {'error': 'Dados brutos de cartão não são aceitos pelo servidor. Utilize o formulário seguro do Mercado Pago.'},
+            status=400,
+        )
+
     raw_plan_code = payload.get('plan_code')
     try:
         plan = get_plan_spec(raw_plan_code)
@@ -255,7 +305,7 @@ def create_subscription_view(request):
         )
     except MercadoPagoError as exc:
         return JsonResponse(
-            {'error': str(exc)},
+            {'error': translate_mercadopago_error(exc)},
             status=exc.status_code if exc.status_code and 400 <= exc.status_code < 500 else 502,
         )
 
@@ -280,13 +330,46 @@ def create_subscription_view(request):
             'preapproval_id': synced.mp_preapproval_id or mp_response.get('id', ''),
             'status': mp_response.get('status', ''),
             'subscription_status': synced.status,
+            'is_active': synced.is_active,
             'plan_code': synced.plan_code,
+            'plan_name': plan.name,
+            'plan_price_brl': plan.price_brl,
             'billing_cycle': synced.billing_cycle,
             'auto_renew': synced.auto_renew,
             'cancel_at_period_end': synced.cancel_at_period_end,
             'current_period_end': synced.current_period_end.isoformat() if synced.current_period_end else None,
             'organization_account_type': org.account_type,
             'organization_max_active_users': org.max_active_users,
+            'dashboard_url': reverse('dashboard'),
+            'status_url': reverse('payments:subscription_status'),
+        }
+    )
+
+
+@login_required
+@never_cache
+@rate_limit('payments_subscription_status', 60, 60, methods=('GET',), scope='user_ip')
+def subscription_status_view(request):
+    """Retorna o estado atual da assinatura estritamente da Organization do usuário autenticado (polling)."""
+    org = _ensure_user_organization(request.user)
+    subscription = get_organization_subscription(org)
+    plan_spec = subscription.plan_spec if subscription else None
+    effective_end = subscription.effective_period_end if subscription else None
+
+    return JsonResponse(
+        {
+            'organization_id': org.id,
+            'organization_name': org.name,
+            'has_subscription': subscription is not None,
+            'status': subscription.status if subscription else 'none',
+            'is_active': bool(subscription and subscription.is_active),
+            'plan_code': subscription.plan_code if subscription else '',
+            'plan_name': plan_spec.name if plan_spec else '',
+            'billing_cycle': subscription.billing_cycle if subscription else '',
+            'auto_renew': bool(subscription and subscription.auto_renew),
+            'cancel_at_period_end': bool(subscription and subscription.cancel_at_period_end),
+            'current_period_end': effective_end.isoformat() if effective_end else None,
+            'dashboard_url': reverse('dashboard'),
         }
     )
 
@@ -301,6 +384,9 @@ def subscription_detail_view(request):
     is_titular = is_subscription_titular(request.user, org)
     payments_history = list(subscription.payments.all()[:12]) if subscription else []
     plan_spec = subscription.plan_spec if subscription else None
+    active_members_count = org.active_members_count()
+    seat_limit = org.get_seat_limit()
+    seat_usage_percent = min(100, int(round((active_members_count / max(1, seat_limit)) * 100)))
 
     enterprise_whatsapp_url = build_whatsapp_support_url(
         f'Olá! Gostaria de saber mais sobre o plano ImobiCRM Enterprise (31+ corretores) para {org.name}.'
@@ -317,6 +403,10 @@ def subscription_detail_view(request):
             'subscription': subscription,
             'plan_spec': plan_spec,
             'is_titular': is_titular,
+            'active_members_count': active_members_count,
+            'seat_limit': seat_limit,
+            'seat_usage_percent': seat_usage_percent,
+            'upgrade_agency_url': f"{reverse('payments:checkout')}?plan={PLAN_AGENCY_ANNUAL}",
             'can_contact_whatsapp': is_titular or is_user_manager(request.user),
             'payments_history': payments_history,
             'enterprise_whatsapp_url': enterprise_whatsapp_url,

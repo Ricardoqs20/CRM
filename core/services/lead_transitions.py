@@ -19,6 +19,9 @@ class LeadTransitionError(ValueError):
         self.status_code = status_code
 
 
+WON_LEAD_Q = Q(status='won') | Q(stage__stage_type='won')
+
+
 def sync_lead_initial_stage_state(lead, *, user=None):
     """Sincroniza e valida status, datas e motivo de perda conforme o estágio inicial do lead."""
     stage = lead.stage
@@ -62,6 +65,7 @@ def transition_lead_stage(
     record_log=True,
     allow_reopen=True,
     check_permission=True,
+    allow_won_transition=True,
 ):
     """Realiza transição atômica e validada de etapa de um PropertyLead."""
     from core.security import can_access_lead
@@ -80,6 +84,12 @@ def transition_lead_stage(
             raise LeadTransitionError(
                 'Este lead não pertence mais à sua carteira.',
                 status_code=403,
+            )
+
+        if not allow_won_transition and new_stage.stage_type == 'won':
+            raise LeadTransitionError(
+                'Não é permitido mover diretamente para Fechado. Avance o lead para Proposta e utilize o fluxo oficial "Confirmar Venda".',
+                status_code=400,
             )
 
         if new_stage.pipeline_id != locked_lead.pipeline_id:
@@ -242,10 +252,16 @@ def confirm_lead_sale(
                     status_code=403,
                 )
 
-            if locked_lead.status == 'won':
+            if locked_lead.status == 'won' or (locked_lead.stage_id and locked_lead.stage.stage_type == 'won'):
                 raise LeadTransitionError(
                     'Esta venda já foi confirmada anteriormente.',
                     status_code=409,
+                )
+
+            if not locked_lead.can_confirm_sale:
+                raise LeadTransitionError(
+                    'A venda só pode ser confirmada quando o lead estiver na etapa Proposta / Negociação.',
+                    status_code=400,
                 )
 
             if target_stage is not None:
@@ -440,7 +456,9 @@ def reopen_closed_lead(lead, *, user, reason='', request=None):
                     status_code=403,
                 )
 
-            if locked_lead.status != 'won':
+            if locked_lead.status != 'won' and not (
+                locked_lead.stage_id and locked_lead.stage.stage_type == 'won'
+            ):
                 raise LeadTransitionError(
                     'Somente vendas fechadas (ganhas) podem ser estornadas.',
                     status_code=409,

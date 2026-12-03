@@ -6,6 +6,7 @@ import json
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -51,6 +52,7 @@ def build_mp_signature(
 )
 class MercadoPagoRecurringSaaSTests(TestCase):
     def setUp(self):
+        cache.clear()
         self.individual_org = Organization.objects.create(
             name='Corretor Autônomo Teste',
             account_type='individual',
@@ -77,6 +79,9 @@ class MercadoPagoRecurringSaaSTests(TestCase):
         self.create_subscription_url = reverse('payments:create_subscription')
         self.cancel_subscription_url = reverse('payments:cancel_subscription')
         self.webhook_url = reverse('payments:mercadopago_webhook')
+
+    def tearDown(self):
+        cache.clear()
 
     def test_plan_catalog_has_only_four_recurring_plans_and_no_oneoff_or_semiannual(self):
         catalog = get_plan_catalog()
@@ -564,3 +569,172 @@ class MercadoPagoRecurringSaaSTests(TestCase):
         with self.assertRaises(MercadoPagoError) as ctx:
             service.cancel_subscription('pre_cancel_1')
         self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_split_screen_checkout_preselected_plan_csp_and_no_oneoff(self):
+        self.client.force_login(self.user)
+        resp = self.client.get(f'{self.checkout_url}?plan={PLAN_AGENCY_ANNUAL}')
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode('utf-8')
+
+        self.assertEqual(resp.context['mp_public_key'], 'APP_USR-test-public')
+        self.assertEqual(resp.context['default_plan_code'], PLAN_AGENCY_ANNUAL)
+        self.assertIn('https://sdk.mercadopago.com/js/v2', html)
+        self.assertIn('maxInstallments: 1', html)
+        self.assertIn('APP_USR-test-public', html)
+        self.assertIn('Acessar meu Dashboard', html)
+        self.assertIn('Confirmando pagamento com a operadora...', html)
+        self.assertNotIn('Pagamento Avulso', html)
+        self.assertNotIn('Semestral', html)
+
+        csp_header = resp.headers.get('Content-Security-Policy', '')
+        self.assertIn('https://sdk.mercadopago.com', csp_header)
+        self.assertIn('https://api.mercadopago.com', csp_header)
+        self.assertIn('https://*.mercadopago.com', csp_header)
+        self.assertIn('https://*.mlstatic.com', csp_header)
+        self.assertNotIn('unsafe-eval', csp_header)
+
+    @patch('payments.views.MercadoPagoService')
+    def test_transparent_checkout_error_translation_and_raw_card_rejection(self, mock_service_cls):
+        self.client.force_login(self.user)
+
+        # Servidor jamais aceita número de cartão ou CVV bruto
+        raw_resp = self.client.post(
+            self.create_subscription_url,
+            data=json.dumps({
+                'plan_code': PLAN_INDIVIDUAL_MONTHLY,
+                'card_number': '4111111111111111',
+                'cvv': '123',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(raw_resp.status_code, 400)
+        self.assertIn('Dados brutos de cartão', raw_resp.json()['error'])
+        mock_service_cls.return_value.create_card_subscription.assert_not_called()
+
+        # Erros comuns do gateway são traduzidos para português sem vazar JSON/payload bruto
+        error_cases = [
+            ({'status_detail': 'cc_rejected_insufficient_amount'}, 400, 'Saldo ou limite insuficiente'),
+            ({'status_detail': 'cc_rejected_card_expired'}, 400, 'Cartão expirado'),
+            ({'status_detail': 'cc_rejected_bad_filled_security_code'}, 400, 'Dados do cartão inválidos'),
+            ({'message': 'internal gateway failure'}, 502, 'comunicação com o Mercado Pago'),
+        ]
+        for mp_payload, status_code, expected_pt_msg in error_cases:
+            mock_service_cls.return_value.create_card_subscription.side_effect = MercadoPagoError(
+                'Falha técnica MP raw payload',
+                status_code=status_code,
+                payload=mp_payload,
+            )
+            err_resp = self.client.post(
+                self.create_subscription_url,
+                data=json.dumps({
+                    'plan_code': PLAN_INDIVIDUAL_MONTHLY,
+                    'card_token_id': 'tok_decline_test',
+                    'payer_email': 'corretor@imobicrm.com.br',
+                }),
+                content_type='application/json',
+            )
+            self.assertEqual(err_resp.status_code, status_code)
+            err_msg = err_resp.json()['error']
+            self.assertIn(expected_pt_msg, err_msg)
+            self.assertNotIn('status_detail', err_msg)
+            self.assertNotIn('tok_decline_test', err_msg)
+
+    def test_subscription_status_polling_strictly_scoped_to_authenticated_organization(self):
+        other_org = Organization.objects.create(
+            name='Imobiliária Externa',
+            account_type='agency',
+            max_active_users=30,
+            is_active=True,
+        )
+        other_owner = User.objects.create_user(
+            username='ext_owner',
+            email='ext@org.com',
+            password='StrongPassword!2026',
+        )
+        other_org.owner = other_owner
+        other_org.save(update_fields=['owner'])
+        UserProfile.objects.create(user=other_owner, organization=other_org, role='owner', is_approved=True)
+        Subscription.objects.create(
+            user=other_owner,
+            organization=other_org,
+            status=Subscription.STATUS_ACTIVE,
+            plan_code=PLAN_AGENCY_ANNUAL,
+            billing_cycle='annual',
+            auto_renew=True,
+            current_period_end=timezone.now() + timedelta(days=30),
+        )
+
+        # Usuário local tem assinatura pendente; tentativa de forjar organization_id alheio via GET é ignorada
+        local_sub = Subscription.objects.create(
+            user=self.user,
+            organization=self.individual_org,
+            status=Subscription.STATUS_PENDING,
+            plan_code=PLAN_INDIVIDUAL_MONTHLY,
+            billing_cycle='monthly',
+            auto_renew=True,
+        )
+        self.client.force_login(self.user)
+        status_url = reverse('payments:subscription_status')
+        resp_pending = self.client.get(f'{status_url}?organization_id={other_org.id}&org={other_org.id}')
+        self.assertEqual(resp_pending.status_code, 200)
+        data_pending = resp_pending.json()
+        self.assertEqual(data_pending['organization_id'], self.individual_org.id)
+        self.assertFalse(data_pending['is_active'])
+
+        # Após ativação da própria Organization, polling retorna ativo imediatamente
+        local_sub.status = Subscription.STATUS_ACTIVE
+        local_sub.current_period_end = timezone.now() + timedelta(days=30)
+        local_sub.save(update_fields=['status', 'current_period_end'])
+        resp_active = self.client.get(status_url)
+        self.assertEqual(resp_active.status_code, 200)
+        self.assertTrue(resp_active.json()['is_active'])
+        self.assertEqual(resp_active.json()['plan_code'], PLAN_INDIVIDUAL_MONTHLY)
+
+    def test_subscription_detail_shows_seat_usage_badges_and_upgrade_banner(self):
+        # Individual ativo exibe banner de upgrade e badge Renovação Automática Ativa
+        sub = Subscription.objects.create(
+            user=self.user,
+            organization=self.individual_org,
+            status=Subscription.STATUS_ACTIVE,
+            plan_code=PLAN_INDIVIDUAL_MONTHLY,
+            billing_cycle='monthly',
+            auto_renew=True,
+            current_period_end=timezone.now() + timedelta(days=15),
+        )
+        self.client.force_login(self.user)
+        ind_resp = self.client.get(self.subscription_detail_url)
+        self.assertEqual(ind_resp.status_code, 200)
+        self.assertContains(ind_resp, 'Renovação Automática Ativa')
+        self.assertContains(ind_resp, 'Conhecer Plano Imobiliária')
+
+        # Agency exibe barra de uso de assentos e badge de cancelamento agendado com data
+        agency_org = Organization.objects.create(
+            name='Imobiliária Assentos',
+            account_type='agency',
+            max_active_users=30,
+            is_active=True,
+        )
+        ag_owner = User.objects.create_user(username='ag_seats_owner', email='s@ag.com', password='123')
+        agency_org.owner = ag_owner
+        agency_org.save(update_fields=['owner'])
+        UserProfile.objects.create(user=ag_owner, organization=agency_org, role='owner', is_approved=True)
+        ag_member = User.objects.create_user(username='ag_seats_m2', email='m2@ag.com', password='123')
+        UserProfile.objects.create(user=ag_member, organization=agency_org, role='agent', is_approved=True)
+
+        period_end = timezone.now() + timedelta(days=10)
+        Subscription.objects.create(
+            user=ag_owner,
+            organization=agency_org,
+            status=Subscription.STATUS_CANCELED,
+            plan_code=PLAN_AGENCY_ANNUAL,
+            billing_cycle='annual',
+            auto_renew=False,
+            cancel_at_period_end=True,
+            current_period_end=period_end,
+        )
+        self.client.force_login(ag_owner)
+        ag_resp = self.client.get(self.subscription_detail_url)
+        self.assertEqual(ag_resp.status_code, 200)
+        self.assertContains(ag_resp, '2 / 30 corretores ativos')
+        expected_end_str = timezone.localtime(period_end).strftime('%d/%m/%Y')
+        self.assertContains(ag_resp, f'Cancelamento agendado para {expected_end_str}')

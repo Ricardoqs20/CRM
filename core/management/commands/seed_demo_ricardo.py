@@ -437,10 +437,12 @@ class Command(BaseCommand):
 
             lead_status = stage.stage_type
             closed_at = None
+            closed_value = None
             lost_reason = None
             if lead_status == 'won':
                 days_ago = [2, 6, 14, 35, 65][idx % 5]
                 closed_at = now - timedelta(days=days_ago)
+                closed_value = budget
             elif lead_status == 'lost':
                 closed_at = now - timedelta(days=(idx % 12) + 1)
                 lost_reason = lost_reasons[idx % len(lost_reasons)]
@@ -461,6 +463,7 @@ class Command(BaseCommand):
                         )
                     ),
                     'budget': budget,
+                    'closed_value': closed_value,
                     'preferred_location': prop.neighborhood,
                     'origin': origins[idx % len(origins)],
                     'status': lead_status,

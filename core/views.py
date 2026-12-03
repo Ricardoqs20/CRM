@@ -122,6 +122,7 @@ from .serializers import (
 )
 from .services.lead_router import assign_lead_smart
 from .services.lead_transitions import (
+    WON_LEAD_Q,
     LeadTransitionError,
     _resolve_property_default_price,
     advance_lead_to_visit_stage_if_open,
@@ -302,7 +303,7 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
         if self.action == 'list':
             raw_show_closed = (self.request.GET.get('show_closed') or '').strip().lower()
             if raw_show_closed not in ('1', 'true', 'yes', 'on'):
-                qs = qs.exclude(status='won')
+                qs = qs.exclude(WON_LEAD_Q)
 
         visible_props_qs = (
             get_visible_properties_for_user(user)
@@ -503,6 +504,7 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
                 commission_rate=commission_rate,
                 record_log=True,
                 allow_reopen=True,
+                allow_won_transition=False,
             )
         except LeadTransitionError as exc:
             return Response({'error': str(exc)}, status=exc.status_code)
@@ -1176,7 +1178,7 @@ def kanban_view(request):
     show_closed = (request.GET.get('show_closed') or '').strip().lower() in ('1', 'true', 'yes', 'on')
 
     leads_scope_qs = get_accessible_leads_qs(request.user)
-    active_leads_qs = leads_scope_qs.exclude(status='won')
+    active_leads_qs = leads_scope_qs.exclude(WON_LEAD_Q)
     lead_filter = Q()
     if q:
         lead_filter &= (Q(title__icontains=q) | Q(client__name__icontains=q) | Q(client__phone__icontains=q))
@@ -1187,7 +1189,13 @@ def kanban_view(request):
         lead_filter &= Q(agent_id=agent_pk)
 
     if target_stage_id is not None and request.headers.get('HX-Request'):
-        target_stage = Stage.objects.filter(pipeline=pipeline, pk=target_stage_id).first() if pipeline else None
+        target_stage = (
+            Stage.objects.filter(pipeline=pipeline, pk=target_stage_id)
+            .exclude(stage_type='won')
+            .first()
+            if pipeline
+            else None
+        )
         if target_stage is None:
             return HttpResponseBadRequest('Etapa inválida para este funil.')
 
@@ -1200,7 +1208,7 @@ def kanban_view(request):
         if total_count > 0 and offset < total_count:
             page_leads = list(
                 active_leads_qs.filter(lead_filter, stage_id=target_stage.id)
-                .select_related('client', 'agent')
+                .select_related('client', 'agent', 'stage')
                 .order_by('-created_at', '-id')[offset:offset + per_stage]
             )
         else:
@@ -1233,17 +1241,19 @@ def kanban_view(request):
             },
         )
 
-    stages = list(Stage.objects.filter(pipeline=pipeline).order_by('order', 'id')) if pipeline else []
-    won_stage_obj = next((stg for stg in stages if stg.stage_type == 'won'), None)
+    all_pipeline_stages = list(Stage.objects.filter(pipeline=pipeline).order_by('order', 'id')) if pipeline else []
+    won_stage_obj = next((stg for stg in all_pipeline_stages if stg.stage_type == 'won'), None)
     won_stage_id = won_stage_obj.id if won_stage_obj is not None else None
-    closed_sales_count = leads_scope_qs.filter(status='won').count()
+    stages = [stg for stg in all_pipeline_stages if stg.stage_type != 'won']
+    closed_sales_count = leads_scope_qs.filter(WON_LEAD_Q).count()
     closed_leads = []
 
     if show_closed:
         closed_leads = list(
-            leads_scope_qs.filter(lead_filter, status='won')
+            leads_scope_qs.filter(lead_filter)
+            .filter(WON_LEAD_Q)
             .select_related('client', 'agent', 'closed_property', 'stage')
-            .order_by('-closed_at', '-id')[:100]
+            .order_by('-closed_at', '-updated_at', '-id')[:100]
         )
     else:
         stage_totals_map = {}
@@ -1267,7 +1277,7 @@ def kanban_view(request):
             if total_count > 0 and offset < total_count:
                 page_leads = list(
                     active_leads_qs.filter(lead_filter, stage_id=stg.id)
-                    .select_related('client', 'agent')
+                    .select_related('client', 'agent', 'stage')
                     .order_by('-created_at', '-id')[offset:offset + per_stage]
                 )
             else:
@@ -1332,7 +1342,7 @@ def lead_detail_drawer_view(request, pk):
         )
         raise Http404("Você não tem permissão para visualizar este lead.")
 
-    stages = Stage.objects.filter(pipeline=lead.pipeline).order_by('order')
+    all_stages = list(Stage.objects.filter(pipeline=lead.pipeline).order_by('order', 'id'))
     visible_properties_qs = get_visible_properties_for_user(request.user)
     matching_properties = get_matching_properties_for_lead(lead, user=request.user)
     all_properties = visible_properties_qs.filter(status__in=['available', 'draft', 'reserved']).order_by('code')
@@ -1340,7 +1350,8 @@ def lead_detail_drawer_view(request, pk):
 
     tpl_qs = get_accessible_whatsapp_templates_qs(request.user).filter(is_active=True)
     active_templates = tpl_qs.order_by('category', 'title')
-    won_stage_obj = next((stg for stg in stages if stg.stage_type == 'won'), None)
+    won_stage_obj = next((stg for stg in all_stages if stg.stage_type == 'won'), None)
+    stages = [stg for stg in all_stages if stg.stage_type != 'won']
 
     return render(request, 'kanban/partials/lead_drawer.html', {
         'lead': lead,
@@ -1497,12 +1508,13 @@ def lead_move_stage_view(request, pk):
             commission_rate=commission_rate,
             record_log=True,
             allow_reopen=True,
+            allow_won_transition=False,
         )
     except LeadTransitionError as exc:
         return JsonResponse({'success': False, 'error': str(exc)}, status=exc.status_code)
 
     pipeline_ref = new_stage.pipeline or lead.pipeline
-    scope_qs = get_accessible_leads_qs(request.user).exclude(status='won').filter(pipeline=pipeline_ref)
+    scope_qs = get_accessible_leads_qs(request.user).exclude(WON_LEAD_Q).filter(pipeline=pipeline_ref)
 
     stage_aggs = {
         row['stage_id']: row
@@ -1605,6 +1617,8 @@ def lead_close_data_view(request, pk):
         'client_name': lead.client.name if lead.client_id else '',
         'transaction_type': lead.transaction_type,
         'status': lead.status,
+        'stage_name': lead.stage.name if lead.stage_id else '',
+        'can_confirm_sale': lead.can_confirm_sale,
         'won_stage_id': won_stage_id,
         'default_property_id': default_prop['id'] if default_prop else '',
         'default_closed_value': float(default_value_dec),
@@ -1682,7 +1696,7 @@ def lead_confirm_sale_view(request, pk):
 
     pipeline_ref = updated_lead.pipeline
     scope_qs = get_accessible_leads_qs(request.user)
-    active_qs = scope_qs.exclude(status='won').filter(pipeline=pipeline_ref)
+    active_qs = scope_qs.exclude(WON_LEAD_Q).filter(pipeline=pipeline_ref)
     stage_aggs = {
         row['stage_id']: row
         for row in active_qs.values('stage_id').annotate(count=Count('id'), total_budget=Sum('budget'))
@@ -1697,7 +1711,7 @@ def lead_confirm_sale_view(request, pk):
             'total_budget_brl': format_brl(total_val),
         }
 
-    closed_sales_count = scope_qs.filter(status='won').count()
+    closed_sales_count = scope_qs.filter(WON_LEAD_Q).count()
     return JsonResponse({
         'success': True,
         'lead_id': updated_lead.id,

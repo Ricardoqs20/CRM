@@ -1,0 +1,806 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="pt-br" class="scroll-smooth">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#01125B">
+    <title>ImobiCRM — O CRM Imobiliário para Transformar Leads em Vendas Fechadas</title>
+    <meta name="description" content="O CRM imobiliário feito para corretores autônomos e imobiliárias: funil Kanban inteligente, código automático de imóveis, feed XML para portais, equipe de até 30 corretores e Dashboard de VGV em tempo real.">
+    <link rel="canonical" href="{{ canonical_url }}">
+
+    <!-- Open Graph / Compartilhamento -->
+    <meta property="og:title" content="ImobiCRM — CRM Imobiliário para Corretores e Imobiliárias">
+    <meta property="og:description" content="Transforme leads em vendas fechadas com funil Kanban, gestão de imóveis com feed XML, equipe de até 30 corretores e VGV em tempo real.">
+    <meta property="og:type" content="website">
+    <meta property="og:url" content="{{ canonical_url }}">
+    <meta property="og:image" content="{{ og_image_url }}">
+    <meta property="og:locale" content="pt_BR">
+
+    <!-- Twitter Card -->
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="ImobiCRM — CRM Imobiliário Completo">
+    <meta name="twitter:description" content="Funil Kanban inteligente, gestão de imóveis com feed XML, gestão de equipe e VGV em tempo real.">
+
+    <link rel="icon" type="image/png" sizes="32x32" href="{% static 'img/favicon-32x32.png' %}?v=2">
+    <link rel="icon" type="image/png" sizes="16x16" href="{% static 'img/favicon-16x16.png' %}?v=2">
+    <link rel="apple-touch-icon" sizes="180x180" href="{% static 'img/apple-touch-icon.png' %}?v=2">
+    <link rel="manifest" href="/static/manifest.json">
+
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="{% static 'css/app.css' %}?v=20261127">
+    <script defer src="{% static 'js/vendor/alpine.min.js' %}?v=20261127"></script>
+    <script defer src="{% static 'js/vendor/lucide.min.js' %}?v=20261127"></script>
+
+    <script type="application/ld+json">{{ json_ld_str|safe }}</script>
+
+    <style>
+        :root {
+            --brand-navy: #01125B;
+            --brand-navy-dark: #000C3D;
+            --brand-navy-light: #0A2580;
+            --brand-emerald: #059669;
+            --brand-emerald-dark: #047857;
+            --brand-bg: #F8FAFC;
+        }
+        [x-cloak] { display: none !important; }
+        body {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            background-color: #FFFFFF;
+            color: #1E293B;
+            margin: 0;
+        }
+        h1, h2, h3, .font-display {
+            font-family: 'Plus Jakarta Sans', 'Inter', sans-serif;
+        }
+        .tabular-nums { font-variant-numeric: tabular-nums; }
+        .lp-container {
+            max-width: 1180px;
+            margin: 0 auto;
+            padding: 0 1.25rem;
+        }
+        .lp-navbar {
+            position: sticky;
+            top: 0;
+            z-index: 50;
+            background: rgba(255, 255, 255, 0.96);
+            backdrop-filter: blur(10px);
+            border-bottom: 1px solid #E2E8F0;
+        }
+        .lp-hero {
+            background: linear-gradient(155deg, #01125B 0%, #051D7A 58%, #0B2D9B 100%);
+            color: #FFFFFF;
+            position: relative;
+            overflow: hidden;
+        }
+        .lp-hero-grid {
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 2.5rem;
+            align-items: center;
+        }
+        @media (min-width: 1024px) {
+            .lp-hero-grid {
+                grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+                gap: 3rem;
+            }
+        }
+        .lp-feature-grid {
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 1.25rem;
+        }
+        @media (min-width: 768px) {
+            .lp-feature-grid {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+        }
+        @media (min-width: 1024px) {
+            .lp-feature-grid {
+                grid-template-columns: repeat(3, minmax(0, 1fr));
+            }
+        }
+        .lp-steps-grid {
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 1.25rem;
+        }
+        @media (min-width: 768px) {
+            .lp-steps-grid {
+                grid-template-columns: repeat(3, minmax(0, 1fr));
+            }
+        }
+        .lp-pricing-grid {
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 1.5rem;
+            align-items: stretch;
+        }
+        @media (min-width: 1024px) {
+            .lp-pricing-grid {
+                grid-template-columns: repeat(3, minmax(0, 1fr));
+            }
+        }
+        .lp-plan-card {
+            background: #FFFFFF;
+            border: 1px solid #E2E8F0;
+            border-radius: 1.25rem;
+            padding: 1.75rem;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            box-shadow: 0 4px 18px rgba(15, 23, 42, 0.04);
+        }
+        .lp-plan-card-featured {
+            border: 2px solid #01125B;
+            box-shadow: 0 18px 38px rgba(1, 18, 91, 0.14);
+            position: relative;
+        }
+        .lp-btn-primary {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 0.5rem;
+            background: #01125B;
+            color: #FFFFFF;
+            font-weight: 700;
+            border-radius: 0.75rem;
+            padding: 0.75rem 1.25rem;
+            text-decoration: none;
+            transition: background-color 0.15s ease, transform 0.15s ease;
+        }
+        .lp-btn-primary:hover { background: #0A2580; }
+        .lp-btn-emerald {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 0.5rem;
+            background: #059669;
+            color: #FFFFFF;
+            font-weight: 700;
+            border-radius: 0.75rem;
+            padding: 0.85rem 1.4rem;
+            text-decoration: none;
+            transition: background-color 0.15s ease;
+        }
+        .lp-btn-emerald:hover { background: #047857; }
+    </style>
+</head>
+<body class="antialiased bg-white text-slate-800"
+      x-data="{
+          mobileNavOpen: false,
+          billingCycle: 'annual',
+          openFaq: 0
+      }">
+
+    <!-- Navbar Fixa Limpa -->
+    <header class="lp-navbar">
+        <div class="lp-container h-16 flex items-center justify-between gap-4">
+            <a href="{% url 'landing_page' %}" class="flex items-center gap-2.5 text-decoration-none shrink-0">
+                <img src="{% static 'img/logo-imobicrm.png' %}" alt="ImobiCRM" class="w-9 h-9 rounded-xl object-contain bg-[#01125B] border border-slate-200 p-0.5">
+                <span class="font-display font-extrabold text-lg tracking-tight text-[#01125B]">
+                    Imobi<span class="text-emerald-600">CRM</span>
+                </span>
+            </a>
+
+            <nav aria-label="Navegação principal" class="hidden md:flex items-center gap-7 text-sm font-semibold text-slate-600">
+                <a href="#recursos" class="hover:text-[#01125B] transition">Recursos</a>
+                <a href="#como-funciona" class="hover:text-[#01125B] transition">Como funciona</a>
+                <a href="#planos" class="hover:text-[#01125B] transition">Planos</a>
+                <a href="#faq" class="hover:text-[#01125B] transition">FAQ</a>
+            </nav>
+
+            <div class="hidden md:flex items-center gap-2.5">
+                <a href="{% url 'crm_login' %}"
+                   class="px-4 py-2 rounded-xl border border-slate-300 text-slate-700 hover:bg-slate-50 text-xs font-bold transition">
+                    Entrar
+                </a>
+                <a href="#planos" class="lp-btn-primary text-xs">
+                    Ver Planos
+                </a>
+            </div>
+
+            <button type="button"
+                    @click="mobileNavOpen = !mobileNavOpen"
+                    aria-label="Abrir menu"
+                    class="md:hidden p-2 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50">
+                <i data-lucide="menu" class="w-5 h-5"></i>
+            </button>
+        </div>
+
+        <!-- Menu Mobile -->
+        <div x-show="mobileNavOpen" x-cloak class="md:hidden border-t border-slate-200 bg-white px-5 py-4 space-y-3">
+            <div class="flex flex-col gap-2 text-sm font-semibold text-slate-700">
+                <a href="#recursos" @click="mobileNavOpen = false" class="py-1.5">Recursos</a>
+                <a href="#como-funciona" @click="mobileNavOpen = false" class="py-1.5">Como funciona</a>
+                <a href="#planos" @click="mobileNavOpen = false" class="py-1.5">Planos</a>
+                <a href="#faq" @click="mobileNavOpen = false" class="py-1.5">FAQ</a>
+            </div>
+            <div class="pt-2 border-t border-slate-100 flex flex-col gap-2">
+                <a href="{% url 'crm_login' %}"
+                   class="w-full text-center py-2.5 rounded-xl border border-slate-300 text-slate-700 text-xs font-bold">
+                    Entrar
+                </a>
+                <a href="#planos" @click="mobileNavOpen = false" class="lp-btn-primary w-full text-xs">
+                    Ver Planos
+                </a>
+            </div>
+        </div>
+    </header>
+
+    <main>
+        <!-- Hero Section -->
+        <section class="lp-hero py-14 sm:py-20">
+            <div class="lp-container lp-hero-grid">
+                <div class="space-y-6">
+                    <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/10 border border-white/20 text-xs font-semibold text-emerald-300">
+                        <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
+                        <span>Para corretores autônomos e imobiliárias de até 30+ corretores</span>
+                    </div>
+
+                    <h1 class="font-display text-3xl sm:text-4xl lg:text-5xl font-extrabold leading-tight tracking-tight text-white">
+                        O CRM imobiliário feito para transformar leads em vendas fechadas
+                    </h1>
+
+                    <p class="text-sm sm:text-base text-slate-200 leading-relaxed max-w-xl">
+                        Controle cada oportunidade do primeiro contato à escritura: funil Kanban com confirmação oficial de venda na etapa Proposta, imóveis com código automático e feed XML, Dashboard de VGV em tempo real e equipe organizada.
+                    </p>
+
+                    <div class="flex flex-wrap items-center gap-3 pt-1">
+                        <a href="#planos" class="lp-btn-emerald text-sm shadow-lg">
+                            <i data-lucide="sparkles" class="w-4 h-4"></i>
+                            <span>Ver Planos e Preços</span>
+                        </a>
+                        <a href="{{ hero_whatsapp_url }}" target="_blank" rel="noopener noreferrer"
+                           class="inline-flex items-center justify-center gap-2 px-5 py-3.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/25 text-white text-sm font-bold transition">
+                            <i data-lucide="message-circle" class="w-4 h-4 text-emerald-300"></i>
+                            <span>Falar no WhatsApp</span>
+                        </a>
+                    </div>
+
+                    <div class="grid grid-cols-3 gap-4 pt-4 border-t border-white/15 max-w-lg text-xs">
+                        <div>
+                            <p class="font-display text-lg sm:text-xl font-extrabold text-white tabular-nums">100%</p>
+                            <p class="text-slate-300">Foco imobiliário</p>
+                        </div>
+                        <div>
+                            <p class="font-display text-lg sm:text-xl font-extrabold text-emerald-300 tabular-nums">30</p>
+                            <p class="text-slate-300">Corretores no plano Imobiliária</p>
+                        </div>
+                        <div>
+                            <p class="font-display text-lg sm:text-xl font-extrabold text-white tabular-nums">VRSync</p>
+                            <p class="text-slate-300">Feed XML para portais</p>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Composição Visual: Ilustração Arquitetônica + Preview Real do ImobiCRM -->
+                <div class="relative">
+                    <div class="bg-white text-slate-800 rounded-2xl border border-white/20 shadow-2xl overflow-hidden">
+                        <!-- Barra superior simulada do sistema -->
+                        <div class="bg-slate-900 text-white px-4 py-3 flex items-center justify-between border-b border-slate-800">
+                            <div class="flex items-center gap-2">
+                                <span class="w-2.5 h-2.5 rounded-full bg-emerald-400"></span>
+                                <span class="text-xs font-bold tracking-tight">ImobiCRM • Funil &amp; VGV ao Vivo</span>
+                            </div>
+                            <span class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
+                                Meta mensal: 92%
+                            </span>
+                        </div>
+
+                        <div class="p-4 sm:p-5 space-y-4 bg-[#F8FAFC]">
+                            <!-- Mini KPIs de Dashboard -->
+                            <div class="grid grid-cols-3 gap-2.5">
+                                <div class="bg-white p-3 rounded-xl border border-slate-200">
+                                    <p class="text-[10px] font-bold uppercase text-slate-400">VGV Fechado</p>
+                                    <p class="text-sm sm:text-base font-extrabold text-[#01125B] tabular-nums mt-0.5">R$ 2,48M</p>
+                                </div>
+                                <div class="bg-white p-3 rounded-xl border border-slate-200">
+                                    <p class="text-[10px] font-bold uppercase text-slate-400">Em Proposta</p>
+                                    <p class="text-sm sm:text-base font-extrabold text-slate-900 tabular-nums mt-0.5">R$ 1,92M</p>
+                                </div>
+                                <div class="bg-white p-3 rounded-xl border border-slate-200">
+                                    <p class="text-[10px] font-bold uppercase text-slate-400">Comissão</p>
+                                    <p class="text-sm sm:text-base font-extrabold text-emerald-600 tabular-nums mt-0.5">R$ 124 mil</p>
+                                </div>
+                            </div>
+
+                            <!-- Preview Kanban: Coluna Visita vs Proposta -->
+                            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <div class="bg-slate-100/90 border border-slate-200 rounded-xl p-2.5 space-y-2">
+                                    <div class="flex items-center justify-between text-[11px] font-bold text-slate-700">
+                                        <span class="flex items-center gap-1.5">
+                                            <span class="w-2 h-2 rounded-full bg-purple-600"></span>
+                                            <span>Visita Agendada</span>
+                                        </span>
+                                        <span class="px-1.5 py-0.5 rounded-full bg-white border border-slate-200 text-[10px] tabular-nums">4</span>
+                                    </div>
+                                    <div class="bg-white border border-slate-200 rounded-lg p-2.5 space-y-1">
+                                        <p class="text-[11px] font-bold text-slate-900">Marina Castro</p>
+                                        <p class="text-[10px] text-slate-500">[AP0014] Vista Lagoa • R$ 680.000</p>
+                                    </div>
+                                </div>
+
+                                <div class="bg-emerald-50/60 border border-emerald-200 rounded-xl p-2.5 space-y-2">
+                                    <div class="flex items-center justify-between text-[11px] font-bold text-slate-800">
+                                        <span class="flex items-center gap-1.5">
+                                            <span class="w-2 h-2 rounded-full bg-emerald-600"></span>
+                                            <span>Proposta / Negociação</span>
+                                        </span>
+                                        <span class="px-1.5 py-0.5 rounded-full bg-white border border-emerald-200 text-[10px] tabular-nums">3</span>
+                                    </div>
+                                    <div class="bg-white border border-emerald-200 rounded-lg p-2.5 space-y-2 shadow-xs">
+                                        <div>
+                                            <p class="text-[11px] font-bold text-slate-900">Roberto &amp; Camila</p>
+                                            <p class="text-[10px] text-slate-500">[PH0008] Cobertura • R$ 1.250.000</p>
+                                        </div>
+                                        <div class="flex justify-end pt-1 border-t border-slate-100">
+                                            <span class="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-600 text-white text-[10px] font-bold">
+                                                <i data-lucide="badge-check" class="w-3 h-3"></i>
+                                                <span>Confirmar Venda</span>
+                                            </span>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- Faixa de Destaque SVG + Automação -->
+                            <div class="bg-white border border-slate-200 rounded-xl p-3 flex items-center justify-between gap-3">
+                                <div class="flex items-center gap-2.5">
+                                    <svg width="36" height="36" viewBox="0 0 40 40" fill="none" aria-hidden="true" class="shrink-0">
+                                        <rect width="40" height="40" rx="10" fill="#EFF6FF"/>
+                                        <path d="M10 30V16L20 10L30 16V30H23V22H17V30H10Z" fill="#01125B"/>
+                                        <rect x="18" y="14" width="4" height="4" rx="1" fill="#10B981"/>
+                                    </svg>
+                                    <div>
+                                        <p class="text-xs font-bold text-slate-900">Venda confirmada atualiza imóvel e Dashboard</p>
+                                        <p class="text-[11px] text-slate-500">Saída automática do estoque e registro no Histórico de Vendas</p>
+                                    </div>
+                                </div>
+                                <span class="text-[11px] font-extrabold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-1 rounded-lg shrink-0">
+                                    Em tempo real
+                                </span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Seção de Recursos -->
+        <section id="recursos" class="py-16 sm:py-20 bg-[#F8FAFC] border-b border-slate-200">
+            <div class="lp-container space-y-10">
+                <div class="max-w-2xl space-y-3">
+                    <span class="inline-block text-xs font-extrabold uppercase tracking-wider text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-full">
+                        Recursos completos
+                    </span>
+                    <h2 class="font-display text-2xl sm:text-3xl font-extrabold text-[#01125B] tracking-tight">
+                        Tudo que sua operação imobiliária precisa em um só lugar
+                    </h2>
+                    <p class="text-sm sm:text-base text-slate-600">
+                        Ferramentas pensadas para a rotina real de captação, visitas, propostas, fechamento e gestão de carteira.
+                    </p>
+                </div>
+
+                <div class="lp-feature-grid">
+                    <!-- Recurso 1 -->
+                    <article class="bg-white border border-slate-200 rounded-2xl p-6 space-y-3 shadow-xs">
+                        <div class="w-10 h-10 rounded-xl bg-[#01125B] text-white flex items-center justify-center">
+                            <i data-lucide="kanban" class="w-5 h-5"></i>
+                        </div>
+                        <h3 class="font-display text-base font-bold text-slate-900">1. Funil Kanban inteligente</h3>
+                        <p class="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                            Etapas claras do primeiro contato à Proposta, com confirmação oficial de venda na etapa Proposta e atualização imediata do VGV e histórico de vendas.
+                        </p>
+                    </article>
+
+                    <!-- Recurso 2 -->
+                    <article class="bg-white border border-slate-200 rounded-2xl p-6 space-y-3 shadow-xs">
+                        <div class="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center">
+                            <i data-lucide="building-2" class="w-5 h-5"></i>
+                        </div>
+                        <h3 class="font-display text-base font-bold text-slate-900">2. Gestão de Imóveis e Feed XML</h3>
+                        <p class="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                            Código sequencial automático e imutável por organização (AP0001, CA0001...), fotos 16:9 e feed XML VRSync pronto para integração com portais.
+                        </p>
+                    </article>
+
+                    <!-- Recurso 3 -->
+                    <article class="bg-white border border-slate-200 rounded-2xl p-6 space-y-3 shadow-xs">
+                        <div class="w-10 h-10 rounded-xl bg-[#01125B] text-white flex items-center justify-center">
+                            <i data-lucide="users" class="w-5 h-5"></i>
+                        </div>
+                        <h3 class="font-display text-base font-bold text-slate-900">3. Gestão de Equipe (até 30 corretores)</h3>
+                        <p class="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                            Controle papéis de Gestor e Corretor em `/imobiliaria/equipe/`, garanta isolamento multi-tenant dos dados e transfira carteiras com segurança.
+                        </p>
+                    </article>
+
+                    <!-- Recurso 4 -->
+                    <article class="bg-white border border-slate-200 rounded-2xl p-6 space-y-3 shadow-xs">
+                        <div class="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center">
+                            <i data-lucide="bar-chart-3" class="w-5 h-5"></i>
+                        </div>
+                        <h3 class="font-display text-base font-bold text-slate-900">4. Dashboard, Metas e Relatórios</h3>
+                        <p class="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                            Acompanhe VGV realizado, taxa de conversão, comissões, metas mensais e exporte relatórios gerenciais em PDF e Excel em segundos.
+                        </p>
+                    </article>
+
+                    <!-- Recurso 5 -->
+                    <article class="bg-white border border-slate-200 rounded-2xl p-6 space-y-3 shadow-xs md:col-span-2 lg:col-span-2">
+                        <div class="w-10 h-10 rounded-xl bg-[#01125B] text-white flex items-center justify-center">
+                            <i data-lucide="smartphone" class="w-5 h-5"></i>
+                        </div>
+                        <h3 class="font-display text-base font-bold text-slate-900">5. PWA e Produtividade em Campo</h3>
+                        <p class="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                            Agenda de visitas com Google Agenda/Apple iCal e custódia de chaves, follow-ups de atividades, templates dinâmicos de WhatsApp e aplicativo instalável no celular (PWA).
+                        </p>
+                    </article>
+                </div>
+            </div>
+        </section>
+
+        <!-- Como Funciona -->
+        <section id="como-funciona" class="py-16 bg-white border-b border-slate-200">
+            <div class="lp-container space-y-10">
+                <div class="text-center max-w-2xl mx-auto space-y-2">
+                    <span class="inline-block text-xs font-extrabold uppercase tracking-wider text-[#01125B] bg-slate-100 px-3 py-1 rounded-full">
+                        Implantação rápida
+                    </span>
+                    <h2 class="font-display text-2xl sm:text-3xl font-extrabold text-[#01125B]">
+                        Do cadastro à primeira venda controlada em 3 passos
+                    </h2>
+                </div>
+
+                <div class="lp-steps-grid">
+                    <div class="bg-[#F8FAFC] border border-slate-200 rounded-2xl p-6 space-y-2">
+                        <span class="inline-flex w-8 h-8 rounded-full bg-[#01125B] text-white text-xs font-extrabold items-center justify-center">1</span>
+                        <h3 class="font-display text-base font-bold text-slate-900">Escolha seu plano</h3>
+                        <p class="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                            Selecione Individual ou Imobiliária, mensal ou anual com 2 meses grátis, e crie sua organização automaticamente.
+                        </p>
+                    </div>
+                    <div class="bg-[#F8FAFC] border border-slate-200 rounded-2xl p-6 space-y-2">
+                        <span class="inline-flex w-8 h-8 rounded-full bg-[#01125B] text-white text-xs font-extrabold items-center justify-center">2</span>
+                        <h3 class="font-display text-base font-bold text-slate-900">Cadastre imóveis e equipe</h3>
+                        <p class="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                            Cada imóvel ganha código sequencial único automaticamente; no plano Imobiliária, adicione corretores sem custo extra até 30 usuários.
+                        </p>
+                    </div>
+                    <div class="bg-[#F8FAFC] border border-slate-200 rounded-2xl p-6 space-y-2">
+                        <span class="inline-flex w-8 h-8 rounded-full bg-emerald-600 text-white text-xs font-extrabold items-center justify-center">3</span>
+                        <h3 class="font-display text-base font-bold text-slate-900">Feche vendas com VGV real</h3>
+                        <p class="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                            Conduza leads até Proposta, clique em Confirmar Venda para atualizar o estoque e acompanhe metas e relatórios sem planilhas manuais.
+                        </p>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Planos e Preços (100% Recorrente) -->
+        <section id="planos" class="py-16 sm:py-20 bg-[#F8FAFC] border-b border-slate-200">
+            <div class="lp-container space-y-10">
+                <div class="text-center max-w-2xl mx-auto space-y-4">
+                    <span class="inline-block text-xs font-extrabold uppercase tracking-wider text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-full">
+                        Planos transparentes • Renovação automática
+                    </span>
+                    <h2 class="font-display text-2xl sm:text-4xl font-extrabold text-[#01125B] tracking-tight">
+                        Escolha o plano ideal para o seu momento
+                    </h2>
+                    <p class="text-sm sm:text-base text-slate-600">
+                        Assinaturas mensais ou anuais com cobrança recorrente automática no cartão e liberdade total para cancelar.
+                    </p>
+
+                    <!-- Toggle Mensal | Anual -->
+                    <div class="inline-flex items-center gap-1.5 p-1.5 bg-white border border-slate-200 rounded-2xl shadow-xs">
+                        <button type="button"
+                                @click="billingCycle = 'monthly'"
+                                :class="billingCycle === 'monthly' ? 'bg-[#01125B] text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'"
+                                class="px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer">
+                            Mensal
+                        </button>
+                        <button type="button"
+                                @click="billingCycle = 'annual'"
+                                :class="billingCycle === 'annual' ? 'bg-[#01125B] text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'"
+                                class="px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer">
+                            <span>Anual</span>
+                            <span class="px-2 py-0.5 rounded-full bg-emerald-500 text-white text-[10px] font-extrabold">
+                                Ganhe 2 meses grátis
+                            </span>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- 3 Cards Lado a Lado -->
+                <div class="lp-pricing-grid">
+                    <!-- Plano Individual -->
+                    <div class="lp-plan-card">
+                        <div class="space-y-4">
+                            <div>
+                                <span class="inline-block text-[11px] font-bold uppercase tracking-wider text-slate-500">1 corretor autônomo</span>
+                                <h3 class="font-display text-xl font-extrabold text-[#01125B] mt-1">Individual</h3>
+                                <p class="text-xs text-slate-600 mt-1">Para o corretor que quer organizar carteira, visitas e metas profissionais.</p>
+                            </div>
+
+                            <div class="pt-3 border-t border-slate-100">
+                                <div x-show="billingCycle === 'monthly'" x-cloak>
+                                    <div class="flex items-baseline gap-1">
+                                        <span class="text-sm font-bold text-slate-500">R$</span>
+                                        <span class="font-display text-3xl font-extrabold text-slate-900 tabular-nums">{{ plans.individual_monthly.price_brl }}</span>
+                                        <span class="text-xs font-semibold text-slate-500">/mês</span>
+                                    </div>
+                                    <p class="text-[11px] text-slate-500 mt-1">Cobrança mensal recorrente no cartão</p>
+                                </div>
+                                <div x-show="billingCycle === 'annual'">
+                                    <div class="flex items-baseline gap-1">
+                                        <span class="text-sm font-bold text-slate-500">R$</span>
+                                        <span class="font-display text-3xl font-extrabold text-slate-900 tabular-nums">{{ plans.individual_annual.monthly_equivalent_brl }}</span>
+                                        <span class="text-xs font-semibold text-slate-500">/mês no anual</span>
+                                    </div>
+                                    <p class="text-xs font-semibold text-emerald-700 mt-1 tabular-nums">
+                                        Cobrado R$ {{ plans.individual_annual.price_brl }}/ano — economize R$ {{ plans.individual_annual.annual_savings_brl }}
+                                    </p>
+                                </div>
+                            </div>
+
+                            <ul class="space-y-2.5 pt-2 text-xs text-slate-700">
+                                <li class="flex items-start gap-2">
+                                    <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-600 shrink-0 mt-0.5"></i>
+                                    <span><strong>1 usuário ativo</strong> (corretor titular)</span>
+                                </li>
+                                <li class="flex items-start gap-2">
+                                    <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-600 shrink-0 mt-0.5"></i>
+                                    <span>Funil Kanban completo e confirmação de vendas</span>
+                                </li>
+                                <li class="flex items-start gap-2">
+                                    <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-600 shrink-0 mt-0.5"></i>
+                                    <span>Imóveis ilimitados com código automático + XML</span>
+                                </li>
+                                <li class="flex items-start gap-2">
+                                    <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-600 shrink-0 mt-0.5"></i>
+                                    <span>Dashboard de VGV, relatórios PDF/Excel e PWA</span>
+                                </li>
+                            </ul>
+                        </div>
+
+                        <div class="pt-6">
+                            <a href="{% url 'crm_register' %}?plan={{ plans.individual_annual.code }}"
+                               :href="billingCycle === 'annual' ? '{% url 'crm_register' %}?plan={{ plans.individual_annual.code }}' : '{% url 'crm_register' %}?plan={{ plans.individual_monthly.code }}'"
+                               class="w-full inline-flex items-center justify-center gap-2 py-3 px-4 rounded-xl border-2 border-[#01125B] text-[#01125B] hover:bg-[#01125B] hover:text-white text-xs font-extrabold transition">
+                                <span>Assinar Individual</span>
+                                <i data-lucide="arrow-right" class="w-4 h-4"></i>
+                            </a>
+                        </div>
+                    </div>
+
+                    <!-- Plano Imobiliária (Mais escolhido) -->
+                    <div class="lp-plan-card lp-plan-card-featured">
+                        <div class="space-y-4">
+                            <div>
+                                <div class="flex items-center justify-between gap-2">
+                                    <span class="inline-block text-[11px] font-bold uppercase tracking-wider text-emerald-700">Até 30 corretores</span>
+                                    <span class="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#01125B] text-white text-[10px] font-extrabold uppercase tracking-wide">
+                                        Mais escolhido
+                                    </span>
+                                </div>
+                                <h3 class="font-display text-xl font-extrabold text-[#01125B] mt-1">Imobiliária</h3>
+                                <p class="text-xs text-slate-600 mt-1">Gestão multiusuário completa para equipes comerciais e metas consolidadas.</p>
+                            </div>
+
+                            <div class="pt-3 border-t border-slate-100">
+                                <div x-show="billingCycle === 'monthly'" x-cloak>
+                                    <div class="flex items-baseline gap-1">
+                                        <span class="text-sm font-bold text-slate-500">R$</span>
+                                        <span class="font-display text-3xl font-extrabold text-[#01125B] tabular-nums">{{ plans.agency_monthly.price_brl }}</span>
+                                        <span class="text-xs font-semibold text-slate-500">/mês</span>
+                                    </div>
+                                    <p class="text-[11px] text-slate-500 mt-1">Cobrança mensal recorrente no cartão</p>
+                                </div>
+                                <div x-show="billingCycle === 'annual'">
+                                    <div class="flex items-baseline gap-1">
+                                        <span class="text-sm font-bold text-slate-500">R$</span>
+                                        <span class="font-display text-3xl font-extrabold text-[#01125B] tabular-nums">{{ plans.agency_annual.monthly_equivalent_brl }}</span>
+                                        <span class="text-xs font-semibold text-slate-500">/mês no anual</span>
+                                    </div>
+                                    <p class="text-xs font-semibold text-emerald-700 mt-1 tabular-nums">
+                                        Cobrado R$ {{ plans.agency_annual.price_brl }}/ano — economize R$ {{ plans.agency_annual.annual_savings_brl }}
+                                    </p>
+                                </div>
+                            </div>
+
+                            <ul class="space-y-2.5 pt-2 text-xs text-slate-700">
+                                <li class="flex items-start gap-2">
+                                    <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-600 shrink-0 mt-0.5"></i>
+                                    <span><strong>Até 30 usuários ativos</strong> na mesma imobiliária</span>
+                                </li>
+                                <li class="flex items-start gap-2">
+                                    <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-600 shrink-0 mt-0.5"></i>
+                                    <span>Painel exclusivo da equipe com papéis Gestor/Corretor</span>
+                                </li>
+                                <li class="flex items-start gap-2">
+                                    <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-600 shrink-0 mt-0.5"></i>
+                                    <span>Transferência de carteira e estorno gerencial de vendas</span>
+                                </li>
+                                <li class="flex items-start gap-2">
+                                    <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-600 shrink-0 mt-0.5"></i>
+                                    <span>Ranking de corretores, VGV da equipe e suporte prioritário</span>
+                                </li>
+                            </ul>
+                        </div>
+
+                        <div class="pt-6">
+                            <a href="{% url 'crm_register' %}?plan={{ plans.agency_annual.code }}"
+                               :href="billingCycle === 'annual' ? '{% url 'crm_register' %}?plan={{ plans.agency_annual.code }}' : '{% url 'crm_register' %}?plan={{ plans.agency_monthly.code }}'"
+                               class="lp-btn-primary w-full text-xs shadow-md">
+                                <span>Assinar Imobiliária</span>
+                                <i data-lucide="arrow-right" class="w-4 h-4"></i>
+                            </a>
+                        </div>
+                    </div>
+
+                    <!-- Plano Enterprise -->
+                    <div class="lp-plan-card bg-slate-900 text-white border-slate-800">
+                        <div class="space-y-4">
+                            <div>
+                                <span class="inline-block text-[11px] font-bold uppercase tracking-wider text-emerald-400">31+ corretores</span>
+                                <h3 class="font-display text-xl font-extrabold text-white mt-1">Enterprise</h3>
+                                <p class="text-xs text-slate-300 mt-1">Para grandes imobiliárias, redes e operações com múltiplas equipes comerciais.</p>
+                            </div>
+
+                            <div class="pt-3 border-t border-slate-800">
+                                <p class="font-display text-2xl font-extrabold text-white">Sob consulta</p>
+                                <p class="text-xs text-slate-400 mt-1">Capacidade personalizada acima de 30 assentos</p>
+                            </div>
+
+                            <ul class="space-y-2.5 pt-2 text-xs text-slate-200">
+                                <li class="flex items-start gap-2">
+                                    <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-400 shrink-0 mt-0.5"></i>
+                                    <span>Limite customizado acima de 30 corretores ativos</span>
+                                </li>
+                                <li class="flex items-start gap-2">
+                                    <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-400 shrink-0 mt-0.5"></i>
+                                    <span>Implantação assistida e parametrização de funis</span>
+                                </li>
+                                <li class="flex items-start gap-2">
+                                    <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-400 shrink-0 mt-0.5"></i>
+                                    <span>Atendimento consultivo direto no WhatsApp</span>
+                                </li>
+                            </ul>
+                        </div>
+
+                        <div class="pt-6 space-y-2">
+                            <a href="{{ enterprise_whatsapp_url }}" target="_blank" rel="noopener noreferrer"
+                               class="lp-btn-emerald w-full text-xs">
+                                <i data-lucide="message-circle" class="w-4 h-4"></i>
+                                <span>Falar no WhatsApp</span>
+                            </a>
+                            <p class="text-[11px] text-center text-slate-400 tabular-nums">+55 98 99221-6778</p>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Nota transparente -->
+                <p class="text-center text-xs text-slate-500 max-w-2xl mx-auto">
+                    Assinatura com renovação automática no cartão. Cancele quando quiser em 1 clique na aba Assinatura.
+                </p>
+            </div>
+        </section>
+
+        <!-- FAQ Accordion -->
+        <section id="faq" class="py-16 bg-white">
+            <div class="lp-container max-w-3xl space-y-8">
+                <div class="text-center space-y-2">
+                    <span class="inline-block text-xs font-extrabold uppercase tracking-wider text-[#01125B] bg-slate-100 px-3 py-1 rounded-full">
+                        Dúvidas frequentes
+                    </span>
+                    <h2 class="font-display text-2xl sm:text-3xl font-extrabold text-[#01125B]">
+                        Perguntas frequentes sobre o ImobiCRM
+                    </h2>
+                </div>
+
+                <div class="space-y-3">
+                    <!-- Pergunta 1 -->
+                    <div class="border border-slate-200 rounded-2xl overflow-hidden">
+                        <button type="button" @click="openFaq = openFaq === 1 ? 0 : 1"
+                                class="w-full px-5 py-4 text-left flex items-center justify-between gap-3 bg-white hover:bg-slate-50 transition">
+                            <span class="text-sm font-bold text-slate-900">1. Como funciona a renovação e o cancelamento da assinatura?</span>
+                            <i data-lucide="chevron-down" class="w-4 h-4 text-slate-500 shrink-0 transition-transform" :class="openFaq === 1 ? 'rotate-180' : ''"></i>
+                        </button>
+                        <div x-show="openFaq === 1" x-cloak class="px-5 pb-4 text-xs sm:text-sm text-slate-600 leading-relaxed border-t border-slate-100 pt-3">
+                            As assinaturas são 100% recorrentes no cartão de crédito (mensal ou anual com 2 meses grátis). Você pode cancelar a renovação automática em 1 clique dentro da aba <strong>Assinatura</strong>, mantendo seu acesso normalmente até o fim do período já pago.
+                        </div>
+                    </div>
+
+                    <!-- Pergunta 2 -->
+                    <div class="border border-slate-200 rounded-2xl overflow-hidden">
+                        <button type="button" @click="openFaq = openFaq === 2 ? 0 : 2"
+                                class="w-full px-5 py-4 text-left flex items-center justify-between gap-3 bg-white hover:bg-slate-50 transition">
+                            <span class="text-sm font-bold text-slate-900">2. Como funciona o limite de 30 corretores no plano Imobiliária?</span>
+                            <i data-lucide="chevron-down" class="w-4 h-4 text-slate-500 shrink-0 transition-transform" :class="openFaq === 2 ? 'rotate-180' : ''"></i>
+                        </button>
+                        <div x-show="openFaq === 2" x-cloak class="px-5 pb-4 text-xs sm:text-sm text-slate-600 leading-relaxed border-t border-slate-100 pt-3">
+                            O titular gerencia a equipe diretamente em <code>/imobiliaria/equipe/</code>, podendo cadastrar, suspender ou reativar até 30 usuários ativos. Se um corretor sair, você pode transferir leads, contatos e imóveis dele para outro membro e liberar a vaga sem perder histórico.
+                        </div>
+                    </div>
+
+                    <!-- Pergunta 3 -->
+                    <div class="border border-slate-200 rounded-2xl overflow-hidden">
+                        <button type="button" @click="openFaq = openFaq === 3 ? 0 : 3"
+                                class="w-full px-5 py-4 text-left flex items-center justify-between gap-3 bg-white hover:bg-slate-50 transition">
+                            <span class="text-sm font-bold text-slate-900">3. Posso começar no plano Individual e migrar depois para Imobiliária?</span>
+                            <i data-lucide="chevron-down" class="w-4 h-4 text-slate-500 shrink-0 transition-transform" :class="openFaq === 3 ? 'rotate-180' : ''"></i>
+                        </button>
+                        <div x-show="openFaq === 3" x-cloak class="px-5 pb-4 text-xs sm:text-sm text-slate-600 leading-relaxed border-t border-slate-100 pt-3">
+                            Sim. Ao fazer upgrade para o plano Imobiliária diretamente no checkout do painel, sua organização é promovida automaticamente para 30 assentos ativos preservando todos os seus leads, imóveis, clientes e histórico de vendas.
+                        </div>
+                    </div>
+
+                    <!-- Pergunta 4 -->
+                    <div class="border border-slate-200 rounded-2xl overflow-hidden">
+                        <button type="button" @click="openFaq = openFaq === 4 ? 0 : 4"
+                                class="w-full px-5 py-4 text-left flex items-center justify-between gap-3 bg-white hover:bg-slate-50 transition">
+                            <span class="text-sm font-bold text-slate-900">4. Meus dados ficam isolados e protegidos conforme a LGPD?</span>
+                            <i data-lucide="chevron-down" class="w-4 h-4 text-slate-500 shrink-0 transition-transform" :class="openFaq === 4 ? 'rotate-180' : ''"></i>
+                        </button>
+                        <div x-show="openFaq === 4" x-cloak class="px-5 pb-4 text-xs sm:text-sm text-slate-600 leading-relaxed border-t border-slate-100 pt-3">
+                            Sim. Cada organização possui isolamento estrito multi-tenant em banco e APIs, documentos sensíveis (CPF/CNPJ) são armazenados criptografados e corretores acessam apenas a própria carteira, além de trilha de auditoria de segurança e recursos completos de LGPD.
+                        </div>
+                    </div>
+
+                    <!-- Pergunta 5 -->
+                    <div class="border border-slate-200 rounded-2xl overflow-hidden">
+                        <button type="button" @click="openFaq = openFaq === 5 ? 0 : 5"
+                                class="w-full px-5 py-4 text-left flex items-center justify-between gap-3 bg-white hover:bg-slate-50 transition">
+                            <span class="text-sm font-bold text-slate-900">5. Como funciona o suporte pelo WhatsApp?</span>
+                            <i data-lucide="chevron-down" class="w-4 h-4 text-slate-500 shrink-0 transition-transform" :class="openFaq === 5 ? 'rotate-180' : ''"></i>
+                        </button>
+                        <div x-show="openFaq === 5" x-cloak class="px-5 pb-4 text-xs sm:text-sm text-slate-600 leading-relaxed border-t border-slate-100 pt-3">
+                            Titulares, gestores e corretores individuais contam com canal direto via WhatsApp (<a href="{{ footer_whatsapp_url }}" target="_blank" rel="noopener noreferrer" class="text-emerald-700 font-bold underline">+55 98 99221-6778</a>) para dúvidas comerciais, implantação, assinatura ou contratação Enterprise (31+ corretores).
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <!-- Rodapé -->
+    <footer class="bg-[#01125B] text-white py-10">
+        <div class="lp-container flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
+            <div class="space-y-2">
+                <div class="flex items-center gap-2.5">
+                    <img src="{% static 'img/logo-imobicrm.png' %}" alt="ImobiCRM" class="w-8 h-8 rounded-lg object-contain bg-[#01125B] border border-white/15">
+                    <span class="font-display font-extrabold text-base tracking-tight">Imobi<span class="text-emerald-400">CRM</span></span>
+                </div>
+                <p class="text-xs text-white/70">CRM Imobiliário para gestão comercial, imóveis, visitas e equipe.</p>
+                <p class="text-[11px] text-white/50">&copy; {% now "Y" %} ImobiCRM. Todos os direitos reservados.</p>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-5 text-xs font-semibold text-white/80">
+                <a href="#recursos" class="hover:text-white transition">Recursos</a>
+                <a href="#planos" class="hover:text-white transition">Planos</a>
+                <a href="#faq" class="hover:text-white transition">FAQ</a>
+                <a href="{% url 'crm_login' %}" class="hover:text-white transition">Entrar</a>
+                <a href="{% url 'crm_register' %}" class="hover:text-white transition">Criar conta</a>
+                <a href="{% url 'privacy_policy' %}" class="hover:text-white transition">Privacidade (LGPD)</a>
+                <a href="{{ footer_whatsapp_url }}" target="_blank" rel="noopener noreferrer"
+                   class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold transition">
+                    <i data-lucide="message-circle" class="w-3.5 h-3.5"></i>
+                    <span>WhatsApp Suporte</span>
+                </a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        document.addEventListener('DOMContentLoaded', () => {
+            if (window.lucide && typeof window.lucide.createIcons === 'function') {
+                window.lucide.createIcons();
+            }
+        });
+    </script>
+</body>
+</html>

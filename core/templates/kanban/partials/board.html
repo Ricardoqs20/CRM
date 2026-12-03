@@ -90,6 +90,7 @@
 <!-- Quadro Kanban Compacto e Responsivo -->
 <div class="flex gap-3 overflow-x-auto pb-4 items-start select-none snap-x snap-mandatory lg:grid lg:grid-flow-col lg:auto-cols-fr lg:gap-2 lg:overflow-x-visible lg:pb-2 lg:snap-none">
     {% for stage in stages %}
+    {% if stage.stage_type != 'won' %}
     <div class="bg-slate-50/80 rounded-xl p-2 w-[260px] shrink-0 snap-center lg:w-auto lg:min-w-0 flex flex-col max-h-[calc(100vh-195px)] border border-slate-200 shadow-xs"
          ondragover="handleDragOver(event)"
          ondrop="handleDrop(event, {{ stage.id }}, '{{ stage.stage_type }}')"
@@ -98,7 +99,7 @@
         <!-- Topo da Coluna: Nome do Estágio, Contagem e VGV Compacto -->
         <div class="pb-2 border-b border-slate-200 mb-2 flex flex-col gap-1">
             <div class="flex items-center justify-between gap-1.5">
-                <div class="flex items-center gap-1.5 min-w-0" title="{% if stage.name == 'Novo Lead' %}Acabou de chegar. Qualifique o contato e o orçamento.{% elif stage.name == 'Em Atendimento' %}Contato estabelecido. Apresente imóveis e tire dúvidas.{% elif stage.name == 'Visita Agendada' %}Interesse real. Agende visita e controle chaves.{% elif stage.name == 'Proposta / Negociação' %}Quer fechar. Proposta, valores e documentação.{% elif stage.name == 'Fechado (Ganho)' %}Área de fechamento. Solte aqui para confirmar venda.{% elif stage.name == 'Perdido (Arquivado)' %}Não compra agora. Guarde para reabordagem.{% endif %}">
+                <div class="flex items-center gap-1.5 min-w-0" title="{% if stage.name == 'Novo Lead' %}Acabou de chegar. Qualifique o contato e o orçamento.{% elif stage.name == 'Em Atendimento' %}Contato estabelecido. Apresente imóveis e tire dúvidas.{% elif stage.name == 'Visita Agendada' %}Interesse real. Agende visita e controle chaves.{% elif stage.is_proposal_stage %}Quer fechar. Envie proposta, negocie e use Confirmar Venda.{% elif stage.stage_type == 'lost' %}Não compra agora. Guarde para reabordagem.{% endif %}">
                     <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {{ stage.color }};"></span>
                     <h3 class="font-bold text-slate-800 text-[11px] truncate">{{ stage.name }}</h3>
                 </div>
@@ -120,14 +121,8 @@
                 {% include 'kanban/partials/lead_card.html' with lead=lead won_stage_id=won_stage_id %}
             {% empty %}
             <div class="py-6 px-2 text-center text-slate-400 text-[11px] flex flex-col items-center justify-center border border-dashed border-slate-300 rounded-xl bg-white/60">
-                {% if stage.stage_type == 'won' %}
-                <i data-lucide="trophy" class="w-4 h-4 stroke-1.5 mb-1 text-emerald-600"></i>
-                <span class="font-semibold text-slate-600">Solte aqui para confirmar venda</span>
-                <span class="text-[10px] text-slate-400 mt-0.5">Vendas concluídas vão para Histórico e Dashboard.</span>
-                {% else %}
                 <i data-lucide="inbox" class="w-4 h-4 stroke-1 mb-1 text-slate-400"></i>
                 <span>Sem leads</span>
-                {% endif %}
             </div>
             {% endfor %}
             {% if stage.has_more_leads %}
@@ -144,6 +139,7 @@
         </div>
 
     </div>
+    {% endif %}
     {% empty %}
     <div class="col-span-6 w-full text-center py-12 bg-white rounded-xl border border-slate-200 shadow-xs">
         <p class="text-sm font-semibold text-slate-600">Nenhum estágio configurado para este funil.</p>

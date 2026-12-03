@@ -1,13 +1,13 @@
 {% extends "base.html" %}
 {% load static %}
 
-{% block title %}Planos e Assinatura - ImobiCRM{% endblock %}
-{% block header_title %}Planos e Assinatura Recorrente{% endblock %}
+{% block title %}Checkout Seguro - Planos e Assinatura - ImobiCRM{% endblock %}
+{% block header_title %}Checkout Transparente &amp; Assinatura{% endblock %}
 
 {% block extra_head %}
 <style>
-    .mp-page-wrap {
-        max-width: 1140px;
+    .mp-split-wrap {
+        max-width: 1180px;
         margin: 0 auto;
         display: flex;
         flex-direction: column;
@@ -27,7 +27,7 @@
         padding: 1rem 1.25rem;
     }
 
-    .mp-checkout-grid {
+    .mp-split-grid {
         display: grid;
         grid-template-columns: 1fr;
         gap: 1.5rem;
@@ -35,8 +35,8 @@
     }
 
     @media (min-width: 1024px) {
-        .mp-checkout-grid {
-            grid-template-columns: minmax(320px, 410px) minmax(0, 1fr);
+        .mp-split-grid {
+            grid-template-columns: minmax(340px, 440px) minmax(0, 1fr);
         }
     }
 
@@ -44,12 +44,12 @@
         background: #FFFFFF;
         border: 1px solid #E2E8F0;
         border-radius: 1.125rem;
-        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+        box-shadow: 0 4px 20px rgba(15, 23, 42, 0.04);
         overflow: hidden;
     }
 
     .mp-plan-header {
-        background: linear-gradient(135deg, #01125B 0%, #0A2580 100%);
+        background: linear-gradient(145deg, #01125B 0%, #0A2580 100%);
         color: #FFFFFF;
         padding: 1.5rem;
     }
@@ -60,12 +60,12 @@
         gap: 0.375rem;
         font-size: 0.7rem;
         font-weight: 700;
-        letter-spacing: 0.05em;
+        letter-spacing: 0.04em;
         text-transform: uppercase;
         background: rgba(255, 255, 255, 0.14);
         border: 1px solid rgba(255, 255, 255, 0.22);
         color: #DBEAFE;
-        padding: 0.25rem 0.625rem;
+        padding: 0.25rem 0.65rem;
         border-radius: 9999px;
     }
 
@@ -77,46 +77,14 @@
         font-weight: 800;
         background: #10B981;
         color: #FFFFFF;
-        padding: 0.2rem 0.55rem;
+        padding: 0.22rem 0.6rem;
         border-radius: 9999px;
-    }
-
-    .mp-plan-price-row {
-        display: flex;
-        align-items: baseline;
-        gap: 0.35rem;
-        margin-top: 1rem;
-    }
-
-    .mp-plan-currency {
-        font-size: 1rem;
-        font-weight: 700;
-        color: #BFDBFE;
-    }
-
-    .mp-plan-value {
-        font-family: 'Plus Jakarta Sans', 'Inter', sans-serif;
-        font-size: 2.25rem;
-        font-weight: 800;
-        line-height: 1;
-        letter-spacing: -0.02em;
-        font-variant-numeric: tabular-nums;
-    }
-
-    .mp-plan-period {
-        font-size: 0.85rem;
-        color: #DBEAFE;
-        font-weight: 500;
-    }
-
-    .mp-plan-body {
-        padding: 1.35rem 1.5rem;
     }
 
     .mp-switch-group {
         display: grid;
         grid-template-columns: 1fr 1fr;
-        gap: 0.5rem;
+        gap: 0.45rem;
         background: #F1F5F9;
         padding: 0.3rem;
         border-radius: 0.875rem;
@@ -128,7 +96,7 @@
         align-items: center;
         justify-content: center;
         gap: 0.15rem;
-        padding: 0.55rem 0.75rem;
+        padding: 0.6rem 0.75rem;
         border-radius: 0.65rem;
         font-size: 0.8rem;
         font-weight: 700;
@@ -142,49 +110,57 @@
     .mp-switch-btn.is-active {
         background: #FFFFFF;
         color: #01125B;
-        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
+        box-shadow: 0 1px 4px rgba(15, 23, 42, 0.1);
     }
 
-    .mp-feature-list {
-        list-style: none;
-        margin: 0;
-        padding: 0;
+    .mp-summary-box {
+        background: #F8FAFC;
+        border: 1px solid #E2E8F0;
+        border-radius: 0.9rem;
+        padding: 1rem;
         display: flex;
         flex-direction: column;
-        gap: 0.7rem;
+        gap: 0.6rem;
     }
 
-    .mp-feature-item {
+    .mp-summary-row {
         display: flex;
-        align-items: flex-start;
-        gap: 0.625rem;
-        font-size: 0.85rem;
-        color: #334155;
-        line-height: 1.4;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        font-size: 0.8rem;
+        color: #475569;
     }
 
-    .mp-feature-icon {
-        width: 1.1rem;
-        height: 1.1rem;
-        color: #059669;
-        flex-shrink: 0;
-        margin-top: 0.1rem;
+    .mp-summary-total {
+        padding-top: 0.6rem;
+        border-top: 1px dashed #CBD5E1;
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 0.5rem;
     }
 
-    .mp-security-note {
-        margin-top: 1.15rem;
-        padding-top: 1rem;
+    .mp-trust-grid {
+        display: grid;
+        grid-template-columns: 1fr;
+        gap: 0.5rem;
+        padding-top: 0.85rem;
         border-top: 1px solid #F1F5F9;
+    }
+
+    .mp-trust-item {
         display: flex;
         align-items: flex-start;
         gap: 0.5rem;
-        font-size: 0.78rem;
-        color: #64748B;
+        font-size: 0.75rem;
+        color: #475569;
+        line-height: 1.4;
     }
 
     .mp-brick-area {
         padding: 1.5rem;
-        min-height: 360px;
+        min-height: 410px;
     }
 
     .mp-alert {
@@ -193,7 +169,7 @@
         gap: 0.625rem;
         padding: 0.875rem 1rem;
         border-radius: 0.75rem;
-        font-size: 0.85rem;
+        font-size: 0.82rem;
         font-weight: 500;
         margin-bottom: 1rem;
     }
@@ -214,12 +190,6 @@
         color: #92400E;
     }
 
-    .mp-alert-info {
-        background: #EFF6FF;
-        border: 1px solid #BFDBFE;
-        color: #1E40AF;
-    }
-
     .mp-loading-box {
         display: none;
         flex-direction: column;
@@ -228,7 +198,8 @@
         gap: 0.75rem;
         padding: 2.5rem 1rem;
         color: #475569;
-        font-size: 0.875rem;
+        font-size: 0.85rem;
+        text-align: center;
     }
 
     .mp-loading-box.is-visible {
@@ -250,15 +221,24 @@
 
     .mp-result-card {
         display: none;
-        border: 1px solid #A7F3D0;
         border-radius: 1rem;
         padding: 1.5rem;
-        background: #ECFDF5;
-        color: #065F46;
     }
 
     .mp-result-card.is-visible {
         display: block;
+    }
+
+    .mp-result-success {
+        border: 1px solid #A7F3D0;
+        background: #ECFDF5;
+        color: #065F46;
+    }
+
+    .mp-result-pending {
+        border: 1px solid #BFDBFE;
+        background: #EFF6FF;
+        color: #1E3A8A;
     }
 
     .mp-btn-primary {
@@ -269,8 +249,8 @@
         background: #01125B;
         color: #FFFFFF;
         font-size: 0.85rem;
-        font-weight: 600;
-        padding: 0.65rem 1.2rem;
+        font-weight: 700;
+        padding: 0.7rem 1.25rem;
         border-radius: 0.75rem;
         border: none;
         cursor: pointer;
@@ -278,9 +258,26 @@
         transition: background 0.15s ease;
     }
 
-    .mp-btn-primary:hover {
-        background: #0A2580;
+    .mp-btn-primary:hover { background: #0A2580; }
+
+    .mp-btn-emerald {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 0.5rem;
+        background: #059669;
+        color: #FFFFFF;
+        font-size: 0.85rem;
+        font-weight: 700;
+        padding: 0.7rem 1.25rem;
+        border-radius: 0.75rem;
+        border: none;
+        cursor: pointer;
+        text-decoration: none;
+        transition: background 0.15s ease;
     }
+
+    .mp-btn-emerald:hover { background: #047857; }
 
     .mp-btn-secondary {
         display: inline-flex;
@@ -291,7 +288,7 @@
         color: #1E293B;
         font-size: 0.82rem;
         font-weight: 600;
-        padding: 0.55rem 1rem;
+        padding: 0.6rem 1rem;
         border-radius: 0.75rem;
         border: 1px solid #CBD5E1;
         cursor: pointer;
@@ -299,18 +296,53 @@
         transition: background 0.15s ease;
     }
 
-    .mp-btn-secondary:hover {
-        background: #F1F5F9;
-    }
+    .mp-btn-secondary:hover { background: #F1F5F9; }
 
-    .mp-hidden {
-        display: none !important;
-    }
+    .mp-hidden { display: none !important; }
 </style>
 {% endblock %}
 
 {% block content %}
-<div class="mp-page-wrap">
+{{ checkout_config|json_script:"mp-checkout-config" }}
+<div class="mp-split-wrap"
+     x-data="{
+         plans: {},
+         selectedAccount: '{{ default_plan_code }}'.startsWith('agency') ? 'agency' : 'individual',
+         selectedCycle: '{{ default_plan_code }}'.endsWith('annual') ? 'annual' : 'monthly',
+         downgradeBlocked: {{ downgrade_blocked|yesno:'true,false' }},
+         init() {
+             try {
+                 const parsed = JSON.parse(document.getElementById('mp-checkout-config').textContent);
+                 this.plans = parsed.plans || {};
+             } catch (e) {
+                 this.plans = {};
+             }
+         },
+         get currentCode() {
+             return this.selectedAccount + '_' + this.selectedCycle;
+         },
+         get currentPlan() {
+             return this.plans[this.currentCode] || this.plans.individual_monthly || {
+                 name: 'Plano ImobiCRM',
+                 price_brl: '249,99',
+                 monthly_equivalent_brl: '249,99',
+                 annual_savings_brl: '0,00'
+             };
+         },
+         get monthlyPreview() {
+             return this.plans[this.selectedAccount + '_monthly'] || this.plans.individual_monthly || { price_brl: '249,99' };
+         },
+         selectAccount(acc) {
+             if (this.selectedAccount === acc) return;
+             this.selectedAccount = acc;
+             if (window.imobiCheckoutSync) window.imobiCheckoutSync(this.selectedAccount, this.selectedCycle);
+         },
+         selectCycle(cyc) {
+             if (this.selectedCycle === cyc) return;
+             this.selectedCycle = cyc;
+             if (window.imobiCheckoutSync) window.imobiCheckoutSync(this.selectedAccount, this.selectedCycle);
+         }
+     }">
     <div style="display: none;" aria-hidden="true">{% csrf_token %}</div>
 
     {% if subscription and subscription.is_active %}
@@ -340,8 +372,8 @@
         <div class="flex items-start gap-2.5">
             <i data-lucide="alert-triangle" class="w-5 h-5 shrink-0 mt-0.5"></i>
             <div>
-                <strong>Assinatura expirada ou pendente de regularização.</strong>
-                Escolha seu plano recorrente abaixo para reativar imediatamente o acesso de {{ organization.name }} ao ImobiCRM.
+                <strong>Assinatura pendente de ativação ou renovação.</strong>
+                Conclua o pagamento seguro ao lado para liberar imediatamente o acesso de {{ organization.name }} ao ImobiCRM.
             </div>
         </div>
         <a href="{{ support_whatsapp_url }}" target="_blank" rel="noopener noreferrer"
@@ -352,98 +384,151 @@
     </div>
     {% endif %}
 
-    <div class="mp-checkout-grid">
-        <!-- Coluna Esquerda: Seletor de Plano Recorrente + Enterprise -->
+    <div class="mp-split-grid">
+        <!-- Coluna Esquerda: Resumo do Plano e Confiança (Padrão Stripe) -->
         <div class="space-y-4">
             <aside class="mp-card">
                 <div class="mp-plan-header">
                     <div class="flex items-center justify-between gap-2 flex-wrap">
-                        <span id="mp-selected-badge" class="mp-plan-badge">
+                        <span class="mp-plan-badge">
                             <i data-lucide="sparkles" class="w-3.5 h-3.5"></i>
-                            <span id="mp-selected-badge-text">Individual &bull; 1 corretor</span>
+                            <span id="mp-selected-badge-text" x-text="selectedAccount === 'agency' ? 'Imobiliária • Até 30 corretores' : 'Individual • 1 corretor'">
+                                {% if 'agency' in default_plan_code %}Imobiliária &bull; Até 30 corretores{% else %}Individual &bull; 1 corretor{% endif %}
+                            </span>
                         </span>
-                        <span id="mp-annual-promo-pill" class="mp-promo-badge mp-hidden">
+                        <span id="mp-annual-promo-pill"
+                              x-show="selectedCycle === 'annual'"
+                              class="mp-promo-badge">
                             Ganhe 2 meses grátis
                         </span>
                     </div>
 
-                    <h2 id="mp-selected-title" class="text-xl font-bold mt-3 tracking-tight">
-                        Plano Individual Mensal
+                    <h2 id="mp-selected-title" class="text-xl font-bold mt-3 tracking-tight" x-text="currentPlan.name">
+                        Plano ImobiCRM
                     </h2>
-                    <p id="mp-selected-subtitle" class="text-xs text-blue-100 mt-1">
-                        Para 1 corretor autônomo com gestão completa de leads e imóveis.
+                    <p id="mp-selected-subtitle" class="text-xs text-blue-100 mt-1"
+                       x-text="selectedAccount === 'agency' ? 'Equipe de até 30 corretores com painel de gestão e isolamento total de carteiras.' : 'Para 1 corretor autônomo com operação completa no ImobiCRM.'">
+                        Gestão imobiliária completa com renovação recorrente.
                     </p>
 
-                    <div class="mp-plan-price-row">
-                        <span class="mp-plan-currency">R$</span>
-                        <span id="mp-selected-price" class="mp-plan-value">249,99</span>
-                        <span id="mp-selected-period" class="mp-plan-period">/ mês</span>
+                    <div class="flex items-baseline gap-1.5 mt-4">
+                        <span class="text-base font-bold text-blue-200">R$</span>
+                        <span id="mp-selected-price" class="text-4xl font-extrabold tracking-tight tabular-nums"
+                              x-text="currentPlan.price_brl">
+                            {{ plans.individual_monthly.price_brl }}
+                        </span>
+                        <span id="mp-selected-period" class="text-xs font-semibold text-blue-100"
+                              x-text="selectedCycle === 'annual' ? '/ todo ano' : '/ todo mês'">
+                            / todo mês
+                        </span>
                     </div>
-                    <p id="mp-annual-breakdown" class="text-xs text-emerald-200 font-semibold mt-1.5 mp-hidden"></p>
+                    <p id="mp-annual-breakdown"
+                       x-show="selectedCycle === 'annual'"
+                       class="text-xs text-emerald-200 font-semibold mt-1.5 tabular-nums"
+                       x-text="'Equivale a R$ ' + currentPlan.monthly_equivalent_brl + '/mês — economize R$ ' + currentPlan.annual_savings_brl + '/ano'">
+                    </p>
                 </div>
 
-                <div class="mp-plan-body space-y-4">
+                <div class="p-5 space-y-4">
+                    <!-- 1. Tipo de Conta -->
                     <div>
                         <p class="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-2">
-                            1. Perfil da Conta
+                            1. Tipo de Conta
                         </p>
                         <div class="mp-switch-group" role="group" aria-label="Tipo de plano">
-                            <button type="button" id="btn-account-individual" class="mp-switch-btn" data-account="individual">
+                            <button type="button" id="btn-account-individual"
+                                    @click="selectAccount('individual')"
+                                    :class="selectedAccount === 'individual' ? 'is-active' : ''"
+                                    class="mp-switch-btn" data-account="individual">
                                 <span>Individual</span>
                                 <span class="text-[11px] font-medium opacity-75">1 corretor</span>
                             </button>
-                            <button type="button" id="btn-account-agency" class="mp-switch-btn" data-account="agency">
+                            <button type="button" id="btn-account-agency"
+                                    @click="selectAccount('agency')"
+                                    :class="selectedAccount === 'agency' ? 'is-active' : ''"
+                                    class="mp-switch-btn" data-account="agency">
                                 <span>Imobiliária</span>
                                 <span class="text-[11px] font-medium opacity-75">Até 30 corretores</span>
                             </button>
                         </div>
                     </div>
 
+                    <!-- 2. Ciclo -->
                     <div>
                         <p class="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-2">
-                            2. Ciclo de Recorrência
+                            2. Ciclo de Cobrança
                         </p>
                         <div class="mp-switch-group" role="group" aria-label="Ciclo de cobrança">
-                            <button type="button" id="btn-cycle-monthly" class="mp-switch-btn" data-cycle="monthly">
+                            <button type="button" id="btn-cycle-monthly"
+                                    @click="selectCycle('monthly')"
+                                    :class="selectedCycle === 'monthly' ? 'is-active' : ''"
+                                    class="mp-switch-btn" data-cycle="monthly">
                                 <span>Mensal</span>
-                                <span id="lbl-monthly-preview" class="text-[11px] font-medium opacity-75">R$ 249,99/mês</span>
+                                <span id="lbl-monthly-preview" class="text-[11px] font-medium opacity-75 tabular-nums"
+                                      x-text="'R$ ' + monthlyPreview.price_brl + '/mês'">
+                                    R$ 249,99/mês
+                                </span>
                             </button>
-                            <button type="button" id="btn-cycle-annual" class="mp-switch-btn" data-cycle="annual">
+                            <button type="button" id="btn-cycle-annual"
+                                    @click="selectCycle('annual')"
+                                    :class="selectedCycle === 'annual' ? 'is-active' : ''"
+                                    class="mp-switch-btn" data-cycle="annual">
                                 <span>Anual</span>
                                 <span class="text-[11px] font-extrabold text-emerald-700">Ganhe 2 meses grátis</span>
                             </button>
                         </div>
                     </div>
 
-                    <ul class="mp-feature-list pt-1">
-                        <li class="mp-feature-item">
-                            <i data-lucide="check-circle-2" class="mp-feature-icon"></i>
-                            <span>Funil Kanban ilimitado com matching automático de imóveis</span>
-                        </li>
-                        <li class="mp-feature-item">
-                            <i data-lucide="check-circle-2" class="mp-feature-icon"></i>
-                            <span>Gestão de contatos, imóveis, visitas e sincronização Google Agenda</span>
-                        </li>
-                        <li class="mp-feature-item">
-                            <i data-lucide="check-circle-2" class="mp-feature-icon"></i>
-                            <span id="mp-seat-feature-text">1 usuário ativo dedicado para sua operação</span>
-                        </li>
-                        <li class="mp-feature-item">
-                            <i data-lucide="check-circle-2" class="mp-feature-icon"></i>
-                            <span>Relatórios Excel/PDF com auditoria e segurança LGPD</span>
-                        </li>
-                    </ul>
+                    <!-- Resumo Financeiro Claro -->
+                    <div class="mp-summary-box">
+                        <div class="mp-summary-row">
+                            <span>Organização</span>
+                            <strong class="text-slate-900">{{ organization.name }}</strong>
+                        </div>
+                        <div class="mp-summary-row">
+                            <span>Periodicidade</span>
+                            <strong class="text-slate-900" x-text="selectedCycle === 'annual' ? 'Cobrança todo ano (12 meses)' : 'Cobrança todo mês'">
+                                Cobrança todo mês
+                            </strong>
+                        </div>
+                        <div class="mp-summary-row" x-show="selectedCycle === 'annual'">
+                            <span>Economia anual</span>
+                            <strong class="text-emerald-700 tabular-nums" x-text="'R$ ' + currentPlan.annual_savings_brl">
+                                R$ 499,98
+                            </strong>
+                        </div>
+                        <div class="mp-summary-total">
+                            <span class="text-xs font-bold text-slate-700">Total da cobrança hoje</span>
+                            <span class="text-lg font-extrabold text-[#01125B] tabular-nums" x-text="'R$ ' + currentPlan.price_brl">
+                                R$ 249,99
+                            </span>
+                        </div>
+                    </div>
 
-                    <div class="mp-security-note">
-                        <i data-lucide="refresh-cw" class="w-4 h-4 text-[#01125B] shrink-0 mt-0.5"></i>
-                        <span>
-                            <strong>Assinatura com renovação automática. Você pode cancelar quando quiser na aba Assinatura.</strong>
-                        </span>
+                    <!-- Catálogo explícito para leitura transparente -->
+                    <div class="text-[11px] text-slate-500 flex flex-wrap items-center justify-between gap-2 px-1 tabular-nums">
+                        <span>Individual: R$ {{ plans.individual_monthly.price_brl }}/mês ou R$ {{ plans.individual_annual.price_brl }}/ano</span>
+                        <span>Imobiliária: R$ {{ plans.agency_monthly.price_brl }}/mês ou R$ {{ plans.agency_annual.price_brl }}/ano</span>
+                    </div>
+
+                    <!-- Selos de Segurança & Renovação -->
+                    <div class="mp-trust-grid">
+                        <div class="mp-trust-item">
+                            <i data-lucide="refresh-cw" class="w-4 h-4 text-[#01125B] shrink-0 mt-0.5"></i>
+                            <span>
+                                <strong>Renovação automática. Cancele quando quiser em 1 clique na aba Assinatura.</strong>
+                                Assinatura com renovação automática. Você pode cancelar quando quiser na aba Assinatura.
+                            </span>
+                        </div>
+                        <div class="mp-trust-item">
+                            <i data-lucide="lock" class="w-4 h-4 text-emerald-600 shrink-0 mt-0.5"></i>
+                            <span>Pagamento criptografado processado diretamente pelo <strong>Mercado Pago</strong>. Os dados do cartão nunca passam pelo servidor do ImobiCRM.</span>
+                        </div>
                     </div>
                 </div>
             </aside>
 
-            <!-- Card Enterprise (31+ corretores) sem checkout online -->
+            <!-- Enterprise & Suporte WhatsApp -->
             <div class="mp-card p-5 bg-gradient-to-br from-slate-50 to-blue-50/50 space-y-3">
                 <div class="flex items-center justify-between gap-2">
                     <span class="text-[11px] font-bold uppercase tracking-wider text-[#01125B]">
@@ -453,15 +538,12 @@
                         Sob consulta
                     </span>
                 </div>
-                <h3 class="text-sm font-bold text-slate-900">
-                    Precisa de mais de 30 corretores ou contrato dedicado?
-                </h3>
                 <p class="text-xs text-slate-600 leading-relaxed">
-                    Para operações acima de 30 assentos ativos, fale diretamente com nossa equipe pelo WhatsApp para liberação personalizada.
+                    Operação com mais de 30 corretores ativos? Nossa equipe libera um limite personalizado via WhatsApp.
                 </p>
                 <div class="flex flex-wrap gap-2 pt-1">
                     <a href="{{ enterprise_whatsapp_url }}" target="_blank" rel="noopener noreferrer"
-                       class="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition shadow-xs">
+                       class="mp-btn-emerald text-xs">
                         <i data-lucide="message-circle" class="w-4 h-4"></i>
                         <span>Falar sobre Plano Enterprise</span>
                     </a>
@@ -473,15 +555,16 @@
             </div>
         </div>
 
-        <!-- Coluna Direita: Checkout Recorrente Mercado Pago (/preapproval) -->
-        <section class="mp-card" aria-label="Checkout de Assinatura Recorrente">
+        <!-- Coluna Direita: Checkout Transparente Mercado Pago Card Payment Brick -->
+        <section class="mp-card" aria-label="Checkout Transparente de Assinatura Recorrente">
             <div class="px-6 py-4 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
                 <div>
-                    <h3 class="text-sm font-bold text-slate-900">
-                        Pagamento com Cartão de Crédito Recorrente
+                    <h3 class="text-sm font-bold text-slate-900 flex items-center gap-2">
+                        <i data-lucide="credit-card" class="w-4 h-4 text-[#01125B]"></i>
+                        <span>Pagamento Transparente com Cartão de Crédito</span>
                     </h3>
                     <p class="text-xs text-slate-600 mt-0.5">
-                        Assinatura com renovação automática. Você pode cancelar quando quiser na aba Assinatura.
+                        Cobrança recorrente em 1x por ciclo com ativação imediata após autorização.
                     </p>
                 </div>
                 <a href="{% url 'payments:subscription_detail' %}" class="mp-btn-secondary">
@@ -506,7 +589,7 @@
                     <i data-lucide="alert-circle" class="w-5 h-5 shrink-0 mt-0.5"></i>
                     <div>
                         <strong>Chave pública do Mercado Pago não configurada.</strong>
-                        Configure a variável de ambiente <code>MP_PUBLIC_KEY</code> para renderizar o formulário recorrente.
+                        Configure a variável de ambiente <code>MP_PUBLIC_KEY</code> para renderizar o checkout transparente.
                     </div>
                 </div>
                 {% endif %}
@@ -518,28 +601,61 @@
 
                 <div id="mp-brick-loading" class="mp-loading-box" aria-live="polite">
                     <div class="mp-spinner"></div>
-                    <span>Carregando módulo seguro do Mercado Pago...</span>
+                    <span id="mp-brick-loading-text">Carregando módulo seguro do Mercado Pago...</span>
                 </div>
 
                 <div id="mp-panel-recurring">
                     <div id="mp-card-brick-container"></div>
 
-                    <div id="mp-recurring-success" class="mp-result-card">
+                    <!-- Estado 1: Aguardando Confirmação com Polling -->
+                    <div id="mp-recurring-pending" class="mp-result-card mp-result-pending">
                         <div class="flex items-start gap-3">
-                            <i data-lucide="check-circle-2" class="w-6 h-6 shrink-0 mt-0.5"></i>
-                            <div class="space-y-2">
-                                <h3 id="mp-recurring-success-title" class="text-base font-bold">
-                                    Assinatura recorrente ativada com sucesso!
+                            <div class="mp-spinner shrink-0 mt-0.5"></div>
+                            <div class="space-y-2 flex-1">
+                                <h3 id="mp-pending-title" class="text-base font-bold">
+                                    Confirmando pagamento com a operadora...
                                 </h3>
-                                <p id="mp-recurring-success-subtitle" class="text-sm">
-                                    Seu pagamento recorrente foi autorizado e o acesso completo ao ImobiCRM está liberado.
+                                <p id="mp-pending-subtitle" class="text-xs sm:text-sm leading-relaxed">
+                                    Recebemos os dados da sua assinatura recorrente e estamos verificando a aprovação junto ao Mercado Pago. Isso leva apenas alguns segundos.
                                 </p>
                                 <p class="text-xs opacity-80">
-                                    Código da assinatura: <code id="mp-recurring-id"></code>
+                                    Referência da assinatura: <code id="mp-pending-id"></code>
                                 </p>
+                                <div id="mp-pending-fallback-actions" class="pt-2 flex flex-wrap gap-2 mp-hidden">
+                                    <button type="button" id="mp-btn-retry-status" class="mp-btn-primary">
+                                        Verificar novamente
+                                    </button>
+                                    <a href="{% url 'payments:subscription_detail' %}" class="mp-btn-secondary">
+                                        Acompanhar na aba Assinatura
+                                    </a>
+                                    <a href="{{ support_whatsapp_url }}" target="_blank" rel="noopener noreferrer" class="mp-btn-emerald">
+                                        Suporte no WhatsApp
+                                    </a>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Estado 2: Assinatura Ativada Imediatamente ou após Polling -->
+                    <div id="mp-recurring-success" class="mp-result-card mp-result-success">
+                        <div class="flex items-start gap-3">
+                            <i data-lucide="check-circle-2" class="w-6 h-6 shrink-0 mt-0.5"></i>
+                            <div class="space-y-2.5 flex-1">
+                                <h3 id="mp-recurring-success-title" class="text-base font-bold">
+                                    Assinatura ativada com sucesso!
+                                </h3>
+                                <p id="mp-recurring-success-subtitle" class="text-sm">
+                                    Sua cobrança recorrente foi aprovada e o acesso completo ao ImobiCRM está liberado para <strong id="mp-success-org-name">{{ organization.name }}</strong>.
+                                </p>
+                                <div class="bg-white/75 border border-emerald-200 rounded-xl p-3 text-xs space-y-1">
+                                    <p><strong>Plano ativado:</strong> <span id="mp-success-plan-name"></span></p>
+                                    <p><strong>Valor recorrente:</strong> R$ <span id="mp-success-plan-price" class="tabular-nums"></span></p>
+                                    <p><strong>Código da assinatura:</strong> <code id="mp-recurring-id"></code></p>
+                                </div>
                                 <div class="pt-2 flex flex-wrap gap-2">
                                     <a href="{% url 'dashboard' %}" class="mp-btn-primary">
-                                        Ir para o Painel do CRM
+                                        <span>Acessar meu Dashboard</span>
+                                        <i data-lucide="arrow-right" class="w-4 h-4"></i>
                                     </a>
                                     <a href="{% url 'payments:subscription_detail' %}" class="mp-btn-secondary">
                                         Gerenciar Assinatura
@@ -553,8 +669,6 @@
         </section>
     </div>
 </div>
-
-{{ checkout_config|json_script:"mp-checkout-config" }}
 {% endblock %}
 
 {% block extra_scripts %}
@@ -569,36 +683,34 @@
     const config = JSON.parse(configEl.textContent);
     const plans = config.plans || {};
 
-    const btnAccountInd = document.getElementById('btn-account-individual');
-    const btnAccountAg = document.getElementById('btn-account-agency');
-    const btnCycleMonthly = document.getElementById('btn-cycle-monthly');
-    const btnCycleAnnual = document.getElementById('btn-cycle-annual');
-
-    const badgeTextEl = document.getElementById('mp-selected-badge-text');
-    const annualPromoPill = document.getElementById('mp-annual-promo-pill');
-    const titleEl = document.getElementById('mp-selected-title');
-    const subtitleEl = document.getElementById('mp-selected-subtitle');
-    const priceEl = document.getElementById('mp-selected-price');
-    const periodEl = document.getElementById('mp-selected-period');
-    const breakdownEl = document.getElementById('mp-annual-breakdown');
-    const monthlyPreviewEl = document.getElementById('lbl-monthly-preview');
-    const seatFeatureEl = document.getElementById('mp-seat-feature-text');
     const downgradeWarning = document.getElementById('mp-downgrade-warning');
-
     const cardContainer = document.getElementById('mp-card-brick-container');
+    const recurringPendingBox = document.getElementById('mp-recurring-pending');
+    const pendingTitle = document.getElementById('mp-pending-title');
+    const pendingSubtitle = document.getElementById('mp-pending-subtitle');
+    const pendingIdEl = document.getElementById('mp-pending-id');
+    const pendingFallbackActions = document.getElementById('mp-pending-fallback-actions');
+    const btnRetryStatus = document.getElementById('mp-btn-retry-status');
+
     const recurringSuccessBox = document.getElementById('mp-recurring-success');
     const recurringSuccessTitle = document.getElementById('mp-recurring-success-title');
     const recurringSuccessSubtitle = document.getElementById('mp-recurring-success-subtitle');
     const recurringIdEl = document.getElementById('mp-recurring-id');
+    const successPlanNameEl = document.getElementById('mp-success-plan-name');
+    const successPlanPriceEl = document.getElementById('mp-success-plan-price');
+
     const alertBox = document.getElementById('mp-feedback-alert');
     const alertText = document.getElementById('mp-feedback-alert-text');
     const loadingBox = document.getElementById('mp-brick-loading');
+    const loadingText = document.getElementById('mp-brick-loading-text');
 
     const defaultSpec = plans[config.defaultPlanCode] || plans.individual_monthly;
     let selectedAccount = defaultSpec ? defaultSpec.account_type : 'individual';
     let selectedCycle = defaultSpec ? defaultSpec.billing_cycle : 'monthly';
     let activeController = null;
     let mountSequence = 0;
+    let isSubmitting = false;
+    let pollTimerId = null;
 
     function currentPlanCode() {
         return selectedAccount + '_' + selectedCycle;
@@ -632,51 +744,105 @@
         alertBox.classList.remove('is-visible');
     }
 
-    function setLoading(visible) {
+    function setLoading(visible, text) {
+        if (loadingText && text) {
+            loadingText.textContent = text;
+        }
         loadingBox.classList.toggle('is-visible', Boolean(visible));
     }
 
-    function updatePlanUI() {
-        const plan = currentPlan();
-        const monthlySameAccount = plans[selectedAccount + '_monthly'];
-
-        btnAccountInd.classList.toggle('is-active', selectedAccount === 'individual');
-        btnAccountAg.classList.toggle('is-active', selectedAccount === 'agency');
-        btnCycleMonthly.classList.toggle('is-active', selectedCycle === 'monthly');
-        btnCycleAnnual.classList.toggle('is-active', selectedCycle === 'annual');
-
-        if (monthlySameAccount && monthlyPreviewEl) {
-            monthlyPreviewEl.textContent = 'R$ ' + monthlySameAccount.price_brl + '/mês';
+    function stopPolling() {
+        if (pollTimerId) {
+            clearInterval(pollTimerId);
+            pollTimerId = null;
         }
+    }
 
-        if (plan) {
-            titleEl.textContent = plan.name;
-            priceEl.textContent = plan.price_brl;
-            periodEl.textContent = plan.billing_cycle === 'annual' ? '/ ano' : '/ mês';
+    function showActivatedSuccess(data, planSnapshot) {
+        stopPolling();
+        recurringPendingBox.classList.remove('is-visible');
+        cardContainer.classList.add('mp-hidden');
+        setLoading(false);
 
-            if (plan.account_type === 'agency') {
-                badgeTextEl.textContent = 'Imobiliária • Até 30 corretores';
-                subtitleEl.textContent = 'Equipe de até 30 corretores com painel de gestão e transferência de carteiras.';
-                seatFeatureEl.textContent = 'Até 30 corretores ativos, equipes e painel de gestão da imobiliária';
-            } else {
-                badgeTextEl.textContent = 'Individual • 1 corretor';
-                subtitleEl.textContent = 'Para 1 corretor autônomo com operação completa no CRM.';
-                seatFeatureEl.textContent = '1 usuário ativo dedicado para sua operação';
-            }
-
-            if (plan.billing_cycle === 'annual') {
-                annualPromoPill.classList.remove('mp-hidden');
-                breakdownEl.textContent =
-                    'Equivale a R$ ' + plan.monthly_equivalent_brl + '/mês (economia de R$ ' + plan.annual_savings_brl + '/ano)';
-                breakdownEl.classList.remove('mp-hidden');
-            } else {
-                annualPromoPill.classList.add('mp-hidden');
-                breakdownEl.classList.add('mp-hidden');
-            }
+        const activePlan = planSnapshot || currentPlan();
+        recurringIdEl.textContent = data.preapproval_id || 'ativa';
+        if (successPlanNameEl) {
+            successPlanNameEl.textContent = data.plan_name || (activePlan ? activePlan.name : '');
         }
+        if (successPlanPriceEl) {
+            successPlanPriceEl.textContent = data.plan_price_brl || (activePlan ? activePlan.price_brl : '');
+        }
+        recurringSuccessTitle.textContent = 'Assinatura recorrente ativada com sucesso!';
+        recurringSuccessSubtitle.textContent =
+            'Seu pagamento recorrente foi aprovado e o acesso completo ao ImobiCRM está liberado.';
+        recurringSuccessBox.classList.add('is-visible');
+    }
 
-        const isDowngradeBlocked = Boolean(config.downgradeBlocked && selectedAccount === 'individual');
-        downgradeWarning.classList.toggle('is-visible', isDowngradeBlocked);
+    async function pollSubscriptionStatusOnce(preapprovalId, planSnapshot) {
+        if (!config.statusUrl) return false;
+        const resp = await fetch(config.statusUrl, {
+            method: 'GET',
+            credentials: 'same-origin',
+            headers: { 'Accept': 'application/json' },
+        });
+        if (!resp.ok) return false;
+        const statusData = await resp.json().catch(() => ({}));
+        if (statusData && statusData.is_active) {
+            showActivatedSuccess(
+                {
+                    preapproval_id: preapprovalId,
+                    plan_name: statusData.plan_name,
+                    plan_price_brl: planSnapshot ? planSnapshot.price_brl : '',
+                },
+                planSnapshot
+            );
+            return true;
+        }
+        return false;
+    }
+
+    function startStatusPolling(preapprovalId, planSnapshot) {
+        stopPolling();
+        cardContainer.classList.add('mp-hidden');
+        recurringSuccessBox.classList.remove('is-visible');
+        pendingIdEl.textContent = preapprovalId || 'processando';
+        pendingTitle.textContent = 'Confirmando pagamento com a operadora...';
+        pendingSubtitle.textContent =
+            'Recebemos sua solicitação de assinatura e estamos validando a autorização com o Mercado Pago.';
+        pendingFallbackActions.classList.add('mp-hidden');
+        recurringPendingBox.classList.add('is-visible');
+
+        const startedAt = Date.now();
+        const maxDurationMs = 30000;
+
+        pollTimerId = setInterval(async () => {
+            try {
+                const activated = await pollSubscriptionStatusOnce(preapprovalId, planSnapshot);
+                if (activated) {
+                    return;
+                }
+            } catch (e) {
+                // Continua tentando até atingir 30s
+            }
+            if ((Date.now() - startedAt) >= maxDurationMs) {
+                stopPolling();
+                pendingTitle.textContent = 'Pagamento ainda em confirmação pela operadora';
+                pendingSubtitle.textContent =
+                    'O banco emissor pode levar mais alguns instantes para concluir a análise. Você pode verificar novamente abaixo ou acompanhar pela aba Assinatura.';
+                pendingFallbackActions.classList.remove('mp-hidden');
+            }
+        }, 3000);
+    }
+
+    function translateBrickClientError(err) {
+        const raw = JSON.stringify(err || '').toLowerCase();
+        if (raw.includes('empty') || raw.includes('missing')) {
+            return 'Preencha todos os campos obrigatórios do cartão antes de finalizar.';
+        }
+        if (raw.includes('invalid') || raw.includes('card')) {
+            return 'Confira os dados do cartão informados (número, validade, CVV e CPF).';
+        }
+        return 'Ocorreu um erro ao validar os dados do cartão no módulo seguro. Tente novamente.';
     }
 
     async function unmountActiveBrick() {
@@ -684,7 +850,7 @@
             try {
                 await activeController.unmount();
             } catch (err) {
-                // Ignora erros caso o nó já tenha sido limpo
+                // Ignora erros de nó já removido
             }
         }
         activeController = null;
@@ -697,11 +863,13 @@
     const bricksBuilder = mp ? mp.bricks() : null;
 
     async function mountRecurringBrick() {
-        updatePlanUI();
+        stopPolling();
         clearError();
         recurringSuccessBox.classList.remove('is-visible');
+        recurringPendingBox.classList.remove('is-visible');
 
         const isDowngradeBlocked = Boolean(config.downgradeBlocked && selectedAccount === 'individual');
+        downgradeWarning.classList.toggle('is-visible', isDowngradeBlocked);
         if (isDowngradeBlocked) {
             await unmountActiveBrick();
             cardContainer.classList.add('mp-hidden');
@@ -715,7 +883,7 @@
         }
 
         const seq = ++mountSequence;
-        setLoading(true);
+        setLoading(true, 'Carregando módulo seguro do Mercado Pago...');
         await unmountActiveBrick();
         if (seq !== mountSequence) {
             return;
@@ -731,11 +899,23 @@
             },
             customization: {
                 paymentMethods: {
+                    minInstallments: 1,
                     maxInstallments: 1,
                 },
                 visual: {
                     style: {
                         theme: 'default',
+                        customVariables: {
+                            baseColor: '#01125B',
+                            baseColorFirstVariant: '#0A2580',
+                            baseColorSecondVariant: '#000C3D',
+                            formBackgroundColor: '#FFFFFF',
+                            inputBackgroundColor: '#F8FAFC',
+                            textPrimaryColor: '#0F172A',
+                            textSecondaryColor: '#475569',
+                            borderRadiusMedium: '12px',
+                            borderRadiusLarge: '14px',
+                        },
                     },
                 },
             },
@@ -746,14 +926,24 @@
                     }
                 },
                 onSubmit: (cardFormData) => {
+                    if (isSubmitting) {
+                        return Promise.reject();
+                    }
+                    isSubmitting = true;
                     clearError();
                     const activePlan = currentPlan();
+                    setLoading(true, 'Autorizando assinatura segura no Mercado Pago...');
+
                     return new Promise((resolve, reject) => {
                         const payerEmail = (
                             (cardFormData && cardFormData.payer && cardFormData.payer.email)
                             || config.userEmail
                             || ''
                         );
+                        const payerIdentification = (
+                            cardFormData && cardFormData.payer && cardFormData.payer.identification
+                        ) ? cardFormData.payer.identification : null;
+
                         fetch(config.createSubscriptionUrl, {
                             method: 'POST',
                             credentials: 'same-origin',
@@ -765,6 +955,7 @@
                                 plan_code: activePlan.code,
                                 card_token_id: cardFormData ? cardFormData.token : '',
                                 payer_email: payerEmail,
+                                payer_identification: payerIdentification,
                             }),
                         })
                             .then(async (response) => {
@@ -778,32 +969,28 @@
                             })
                             .then(async (data) => {
                                 await unmountActiveBrick();
-                                cardContainer.classList.add('mp-hidden');
-                                recurringIdEl.textContent = data.preapproval_id || 'confirmada';
-
-                                if (data.status === 'authorized' || data.subscription_status === 'active') {
-                                    recurringSuccessTitle.textContent = 'Assinatura recorrente ativada com sucesso!';
-                                    recurringSuccessSubtitle.textContent =
-                                        'Sua renovação automática foi configurada e o acesso completo ao ImobiCRM já está liberado.';
+                                setLoading(false);
+                                if (data.is_active || data.status === 'authorized' || data.subscription_status === 'active') {
+                                    showActivatedSuccess(data, activePlan);
                                 } else {
-                                    recurringSuccessTitle.textContent = 'Assinatura registrada em processamento';
-                                    recurringSuccessSubtitle.textContent =
-                                        'Assim que o Mercado Pago confirmar a autorização, sua assinatura será ativada automaticamente.';
+                                    startStatusPolling(data.preapproval_id || '', activePlan);
                                 }
-
-                                recurringSuccessBox.classList.add('is-visible');
                                 resolve();
                             })
                             .catch((error) => {
+                                setLoading(false);
                                 showError(error.message || 'Erro ao processar assinatura. Verifique os dados do cartão.');
                                 reject();
+                            })
+                            .finally(() => {
+                                isSubmitting = false;
                             });
                     });
                 },
-                onError: () => {
+                onError: (err) => {
                     if (seq === mountSequence) {
                         setLoading(false);
-                        showError('Ocorreu um erro ao carregar o formulário de cartão. Tente novamente.');
+                        showError(translateBrickClientError(err));
                     }
                 },
             },
@@ -821,35 +1008,24 @@
         } catch (err) {
             if (seq === mountSequence) {
                 setLoading(false);
-                showError('Não foi possível inicializar o checkout de assinatura.');
+                showError('Não foi possível inicializar o checkout transparente de assinatura.');
             }
         }
     }
 
-    btnAccountInd.addEventListener('click', () => {
-        if (selectedAccount !== 'individual') {
-            selectedAccount = 'individual';
+    window.imobiCheckoutSync = function (acc, cyc) {
+        if (selectedAccount !== acc || selectedCycle !== cyc) {
+            selectedAccount = acc;
+            selectedCycle = cyc;
             mountRecurringBrick();
         }
-    });
-    btnAccountAg.addEventListener('click', () => {
-        if (selectedAccount !== 'agency') {
-            selectedAccount = 'agency';
-            mountRecurringBrick();
-        }
-    });
-    btnCycleMonthly.addEventListener('click', () => {
-        if (selectedCycle !== 'monthly') {
-            selectedCycle = 'monthly';
-            mountRecurringBrick();
-        }
-    });
-    btnCycleAnnual.addEventListener('click', () => {
-        if (selectedCycle !== 'annual') {
-            selectedCycle = 'annual';
-            mountRecurringBrick();
-        }
-    });
+    };
+
+    if (btnRetryStatus) {
+        btnRetryStatus.addEventListener('click', () => {
+            pollSubscriptionStatusOnce(pendingIdEl.textContent, currentPlan());
+        });
+    }
 
     if (config.publicKey && !mp) {
         showError('Não foi possível carregar o SDK do Mercado Pago. Recarregue a página e tente novamente.');

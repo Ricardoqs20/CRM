@@ -43,6 +43,12 @@ from core.views_agency import (
     agency_team_panel_view,
     agency_transfer_portfolio_view,
 )
+from core.views_public import (
+    crm_register_view,
+    landing_page_view,
+    robots_txt_view,
+    sitemap_xml_view,
+)
 
 router = DefaultRouter()
 router.register(r'persons', PersonViewSet)
@@ -51,12 +57,16 @@ router.register(r'leads', PropertyLeadViewSet)
 router.register(r'properties', PropertyViewSet)
 
 urlpatterns = [
-    # Healthcheck & PWA Service Worker raiz
+    # Landing Page pública, SEO & PWA Service Worker raiz
+    path('', landing_page_view, name='landing_page'),
+    path('robots.txt', robots_txt_view, name='robots_txt'),
+    path('sitemap.xml', sitemap_xml_view, name='sitemap_xml'),
     path('health/', healthcheck_view, name='healthcheck'),
     path('sw.js', service_worker_view, name='service_worker'),
 
-    # Autenticação frontend & Privacidade (LGPD)
+    # Autenticação frontend, Auto-cadastro & Privacidade (LGPD)
     path('login/', crm_login_view, name='crm_login'),
+    path('cadastro/', crm_register_view, name='crm_register'),
     path('logout/', crm_logout_view, name='crm_logout'),
     path('login/google/', google_login_start, name='google_login'),
     path('login/google/callback/', google_login_callback, name='google_callback'),
@@ -67,7 +77,7 @@ urlpatterns = [
     path('dashboard/meta/', update_monthly_goal_view, name='update_monthly_goal'),
 
     # Funil Kanban & Lead 360°
-    path('', kanban_view, name='kanban'),
+    path('funil/', kanban_view, name='kanban'),
     path('leads/quick/', lead_quick_create_view, name='lead_quick_create'),
     path('leads/<int:pk>/drawer/', lead_detail_drawer_view, name='lead_detail_drawer'),
     path('leads/<int:pk>/add_note/', lead_add_note_view, name='lead_add_note'),

@@ -1,3 +1,4 @@
+import unicodedata
 import urllib.parse
 from decimal import Decimal
 
@@ -45,6 +46,25 @@ class Stage(models.Model):
 
     def __str__(self):
         return f"{self.pipeline.name} - {self.name}"
+
+    @staticmethod
+    def _normalize_stage_label(name: str) -> str:
+        """Normaliza o nome da etapa removendo acentos e convertendo para minúsculas."""
+        return (
+            unicodedata.normalize('NFKD', str(name or ''))
+            .encode('ascii', 'ignore')
+            .decode('ascii')
+            .strip()
+            .lower()
+        )
+
+    @property
+    def is_proposal_stage(self) -> bool:
+        """Indica se a etapa representa Proposta / Negociação em aberto."""
+        if self.stage_type != 'open':
+            return False
+        norm = self._normalize_stage_label(self.name)
+        return 'proposta' in norm or 'negociacao' in norm
 
     @property
     def total_budget(self):
@@ -259,6 +279,16 @@ class PropertyLead(models.Model):
     def effective_commission_rate(self):
         """Alias legado que delega para estimated_commission_rate para compatibilidade de callers/serializers."""
         return self.estimated_commission_rate
+
+    @property
+    def is_won_closed(self) -> bool:
+        """Indica se o lead está encerrado como ganho (status 'won' ou etapa won)."""
+        return bool(self.status == 'won' or (self.stage_id is not None and self.stage.stage_type == 'won'))
+
+    @property
+    def can_confirm_sale(self) -> bool:
+        """Permite confirmar venda apenas quando o lead está em aberto na etapa Proposta."""
+        return bool(self.status == 'open' and self.stage_id is not None and self.stage.is_proposal_stage)
 
     @property
     def agent_display_name(self):

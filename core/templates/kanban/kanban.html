@@ -122,7 +122,7 @@
                 <a href="{% url 'kanban' %}?show_closed=1"
                    class="px-3 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold transition flex items-center gap-1.5">
                     <i data-lucide="trophy" class="w-3.5 h-3.5"></i>
-                    <span>Histórico de Vendas ({{ closed_sales_count|default:0 }})</span>
+                    <span>Histórico de Vendas (<span id="closed-sales-count-badge">{{ closed_sales_count|default:0 }}</span>)</span>
                 </a>
                 {% endif %}
                 
@@ -437,12 +437,8 @@
             return;
         }
 
-        // Se o estágio for 'won', abre o modal de fechamento (valor real e comissão)
+        // Não permite mover diretamente para estágio 'won' via drag-and-drop
         if (stageType === 'won') {
-            const alpineData = getKanbanAlpine();
-            if (alpineData) {
-                alpineData.openWonModal(leadId, newStageId);
-            }
             return;
         }
 
@@ -473,9 +469,9 @@
         }
 
         if (stageType === 'won') {
-            const alpineData = getKanbanAlpine();
-            if (alpineData) {
-                alpineData.openWonModal(leadId, newStageId);
+            if (errorEl) {
+                errorEl.textContent = 'Avance o lead para Proposta e utilize o botão "Confirmar Venda Fechada".';
+                errorEl.classList.remove('hidden');
             }
             return;
         }
@@ -609,6 +605,10 @@
                     cardEl.parentNode.removeChild(cardEl);
                 }
                 updateColumnSummaries(data.columns);
+                const closedBadgeEl = document.getElementById('closed-sales-count-badge');
+                if (closedBadgeEl && typeof data.closed_sales_count !== 'undefined') {
+                    closedBadgeEl.textContent = String(data.closed_sales_count);
+                }
                 if (alpineData.leadDrawerOpen && String(alpineData.selectedLeadId) === String(alpineData.selectedWonLeadId)) {
                     alpineData.leadDrawerOpen = false;
                     alpineData.selectedLeadId = null;

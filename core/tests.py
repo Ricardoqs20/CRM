@@ -1310,7 +1310,7 @@ class CoreRoutesSmokeTests(TestCase):
 
     MAIN_ROUTES = [
         '/dashboard/',
-        '/',
+        '/funil/',
         '/properties/',
         '/contatos/',
         '/visits/',
@@ -1420,16 +1420,27 @@ class KanbanMoveStageAndLostReasonTests(TestCase):
             ).exists()
         )
 
-        # Reabrir lead para etapa Ganho limpa lost_reason e mantém closed_at
-        res_won = self.client.post(
+        # Movimentação genérica para estágio Ganho é bloqueada (deve usar Confirmar Venda)
+        res_won_blocked = self.client.post(
             reverse('lead_move_stage', kwargs={'pk': self.lead.id}),
             data=json.dumps({'stage_id': self.stage_won.id}),
             content_type='application/json',
         )
-        self.assertEqual(res_won.status_code, 200)
+        self.assertEqual(res_won_blocked.status_code, 400)
+        self.assertFalse(res_won_blocked.json().get('success'))
+
+        # Reabrir lead perdido para etapa em aberto limpa lost_reason e zera closed_at
+        res_reopen = self.client.post(
+            reverse('lead_move_stage', kwargs={'pk': self.lead.id}),
+            data=json.dumps({'stage_id': self.stage_prop.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_reopen.status_code, 200)
         self.lead.refresh_from_db()
-        self.assertEqual(self.lead.status, 'won')
+        self.assertEqual(self.lead.status, 'open')
+        self.assertEqual(self.lead.stage_id, self.stage_prop.id)
         self.assertEqual(self.lead.lost_reason, '')
+        self.assertIsNone(self.lead.closed_at)
 
     def test_move_stage_respects_agent_isolation_and_manager_access(self):
         self.client.force_login(self.agent_b)

@@ -77,6 +77,10 @@
         {% endif %}
 
         <div class="pt-3 border-t border-slate-100 flex flex-col items-center gap-2.5 text-center">
+          <a href="{% url 'landing_page' %}#planos"
+             class="inline-flex items-center justify-center gap-1.5 w-full py-2 px-3 rounded-xl border border-slate-200 hover:bg-slate-50 text-[#01125B] text-xs font-bold transition">
+            <span>Ainda não tem conta? Ver planos</span>
+          </a>
           <a href="{{ support_whatsapp_url }}" target="_blank" rel="noopener noreferrer"
              class="inline-flex items-center justify-center gap-2 w-full py-2 px-3 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-xs font-bold transition">
             <i data-lucide="message-circle" class="w-4 h-4 shrink-0"></i>

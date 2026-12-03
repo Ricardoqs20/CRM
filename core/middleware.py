@@ -29,9 +29,12 @@ class AuthenticatedNoStoreMiddleware:
         '/static/',
         '/integrations/feed-portais.xml',
         '/privacidade/',
+        '/robots.txt',
+        '/sitemap.xml',
     )
 
     SENSITIVE_PREFIXES = (
+        '/funil/',
         '/contatos/',
         '/leads/',
         '/dashboard/',
@@ -73,6 +76,38 @@ class AuthenticatedNoStoreMiddleware:
             response['Pragma'] = 'no-cache'
             response['Expires'] = '0'
 
+        return response
+
+
+class ContentSecurityPolicyMiddleware:
+    """
+    Aplica cabeçalho Content-Security-Policy cirúrgico nas rotas de /payments/,
+    liberando estritamente os domínios do Mercado Pago SDK v2 (Card Payment Brick)
+    sem usar 'unsafe-eval' nem enfraquecer proteções XSS/clickjacking.
+    """
+
+    PAYMENTS_CSP_POLICY = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' https://sdk.mercadopago.com https://*.mercadopago.com https://*.mlstatic.com; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://*.mercadopago.com https://*.mlstatic.com; "
+        "font-src 'self' https://fonts.gstatic.com https://*.mlstatic.com data:; "
+        "img-src 'self' data: https://*.mercadopago.com https://*.mercadopago.com.br https://*.mlstatic.com; "
+        "frame-src 'self' https://*.mercadopago.com https://*.mercadopago.com.br https://*.mercadolibre.com; "
+        "connect-src 'self' https://api.mercadopago.com https://*.mercadopago.com https://*.mercadopago.com.br https://*.mlstatic.com; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'; "
+        "frame-ancestors 'self'"
+    )
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        response = self.get_response(request)
+        path = getattr(request, 'path', '') or ''
+        if path.startswith('/payments/'):
+            response.setdefault('Content-Security-Policy', self.PAYMENTS_CSP_POLICY)
         return response
 
 
@@ -182,8 +217,12 @@ class ApprovedUserMiddleware:
     """
 
     EXEMPT_EXACT_PATHS = {
+        '/',
         '/favicon.ico',
         '/robots.txt',
+        '/sitemap.xml',
+        '/cadastro/',
+        '/cadastro',
         '/sw.js',
         '/manifest.json',
         '/api/webhooks/leads/',
@@ -198,6 +237,8 @@ class ApprovedUserMiddleware:
         '/payments/assinatura-pendente',
         '/payments/api/create-subscription/',
         '/payments/api/create-subscription',
+        '/payments/api/subscription-status/',
+        '/payments/api/subscription-status',
         '/payments/api/cancel-subscription/',
         '/payments/api/cancel-subscription',
         '/payments/webhooks/mercadopago/',
@@ -321,8 +362,12 @@ class OrganizationSubscriptionMiddleware:
     """
 
     EXEMPT_EXACT_PATHS = {
+        '/',
         '/favicon.ico',
         '/robots.txt',
+        '/sitemap.xml',
+        '/cadastro/',
+        '/cadastro',
         '/sw.js',
         '/manifest.json',
         '/api/webhooks/leads/',

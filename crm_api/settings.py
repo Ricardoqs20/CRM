@@ -177,6 +177,7 @@ MIDDLEWARE = [
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'core.middleware.AuthenticatedNoStoreMiddleware',
+    'core.middleware.ContentSecurityPolicyMiddleware',
     'core.middleware.AuthRateLimitMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'core.middleware.ApprovedUserMiddleware',

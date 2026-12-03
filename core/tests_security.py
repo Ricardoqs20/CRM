@@ -2343,7 +2343,7 @@ class Phase3ABackendPerformanceTests(TestCase):
         self.assertFalse(loader.detect_conflicts())
         leaves = loader.graph.leaf_nodes('core')
         self.assertEqual(len(leaves), 1)
-        self.assertEqual(leaves[0][1], '0036_propertylead_closed_property_and_more')
+        self.assertEqual(leaves[0][1], '0037_sync_won_stages_and_closed_leads')
 
         # Nenhuma migração posterior à 0003 deve usar default=1 em Pipeline/Stage ou DeleteModel em entidades core
         protected_models = {'person', 'pipeline', 'stage', 'property', 'propertylead', 'propertyvisit'}
@@ -11063,8 +11063,11 @@ class ConfirmSaleAndActiveFunnelTests(TestCase):
 
         self.pipeline = Pipeline.objects.create(name='Funil Vendas Confirmadas', is_default=True)
         self.stage_open = Stage.objects.create(pipeline=self.pipeline, name='1. Novo Lead', order=1, stage_type='open')
+        self.stage_contact = Stage.objects.create(pipeline=self.pipeline, name='2. Contato Inicial', order=2, stage_type='open')
+        self.stage_visit = Stage.objects.create(pipeline=self.pipeline, name='3. Visita Agendada', order=3, stage_type='open')
         self.stage_neg = Stage.objects.create(pipeline=self.pipeline, name='4. Proposta / Negociação', order=4, stage_type='open')
         self.stage_won = Stage.objects.create(pipeline=self.pipeline, name='5. Fechado (Ganho)', order=5, stage_type='won')
+        self.stage_lost = Stage.objects.create(pipeline=self.pipeline, name='6. Perdido (Arquivado)', order=6, stage_type='lost')
 
         self.buyer_a = Person.objects.create(
             name='Comprador Confirmado Silva',
@@ -11332,6 +11335,451 @@ class ConfirmSaleAndActiveFunnelTests(TestCase):
 
         kanban_after = self.client.get(reverse('kanban'))
         self.assertContains(kanban_after, 'Comprador Confirmado Silva')
+
+    def test_kanban_omits_won_column_blocks_direct_won_move_and_shows_confirm_only_in_proposal(self):
+        import re
+
+        lead_new = PropertyLead.objects.create(
+            title='Lead Etapa Novo',
+            organization=self.org_a,
+            client=self.buyer_a,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+            budget=Decimal('500000.00'),
+            status='open',
+        )
+        lead_contact = PropertyLead.objects.create(
+            title='Lead Etapa Contato',
+            organization=self.org_a,
+            client=self.buyer_a,
+            pipeline=self.pipeline,
+            stage=self.stage_contact,
+            agent=self.agent_a,
+            budget=Decimal('520000.00'),
+            status='open',
+        )
+        lead_visit = PropertyLead.objects.create(
+            title='Lead Etapa Visita',
+            organization=self.org_a,
+            client=self.buyer_a,
+            pipeline=self.pipeline,
+            stage=self.stage_visit,
+            agent=self.agent_a,
+            budget=Decimal('540000.00'),
+            status='open',
+        )
+        lead_lost = PropertyLead.objects.create(
+            title='Lead Etapa Perdido',
+            organization=self.org_a,
+            client=self.buyer_a,
+            pipeline=self.pipeline,
+            stage=self.stage_lost,
+            agent=self.agent_a,
+            budget=Decimal('560000.00'),
+            status='lost',
+            lost_reason='Desistiu',
+        )
+
+        self.client.force_login(self.agent_a)
+        res_kanban = self.client.get(reverse('kanban'))
+        self.assertEqual(res_kanban.status_code, 200)
+        html = res_kanban.content.decode('utf-8')
+
+        # 1. A coluna Fechado (stage_won) NÃO é renderizada no Kanban
+        self.assertNotIn(f'id="stage-column-{self.stage_won.id}"', html)
+        self.assertNotIn(self.stage_won.name, html)
+        for operational_stage in (
+            self.stage_open,
+            self.stage_contact,
+            self.stage_visit,
+            self.stage_neg,
+            self.stage_lost,
+        ):
+            self.assertIn(f'id="stage-column-{operational_stage.id}"', html)
+
+        # 2. Botão Confirmar Venda aparece EXCLUSIVAMENTE no card em Proposta
+        def _card_block(lead_id):
+            marker = f'<div id="lead-card-{lead_id}"'
+            start = html.find(marker)
+            self.assertNotEqual(start, -1, f'Card do lead {lead_id} não encontrado no HTML.')
+            depth = 0
+            for tag_m in re.finditer(r'<(/?)div\b[^>]*>', html[start:]):
+                if tag_m.group(1):
+                    depth -= 1
+                    if depth == 0:
+                        return html[start:start + tag_m.end()]
+                else:
+                    depth += 1
+            self.fail(f'Card do lead {lead_id} não possui fechamento </div> balanceado.')
+
+        self.assertIn(f'openWonModal({self.lead_a.id},', _card_block(self.lead_a.id))
+        self.assertIn('Confirmar Venda', _card_block(self.lead_a.id))
+        for non_prop_lead in (lead_new, lead_contact, lead_visit, lead_lost):
+            card_html = _card_block(non_prop_lead.id)
+            self.assertNotIn('Confirmar Venda', card_html)
+            self.assertNotIn(f'openWonModal({non_prop_lead.id},', card_html)
+
+        # Drawer: Confirmar Venda Fechada visível apenas em Proposta; <select name="stage_id"> exclui etapa Fechado
+        for non_prop_lead in (lead_new, lead_contact, lead_visit, lead_lost):
+            res_drawer_other = self.client.get(reverse('lead_detail_drawer', kwargs={'pk': non_prop_lead.pk}))
+            self.assertEqual(res_drawer_other.status_code, 200)
+            drawer_html = res_drawer_other.content.decode('utf-8')
+            self.assertNotIn('Confirmar Venda Fechada', drawer_html)
+            stage_select_m = re.search(r'<select name="stage_id"[\s\S]*?</select>', drawer_html)
+            self.assertIsNotNone(stage_select_m)
+            self.assertNotIn(f'value="{self.stage_won.id}"', stage_select_m.group(0))
+            self.assertNotIn(self.stage_won.name, stage_select_m.group(0))
+
+        res_drawer_prop = self.client.get(reverse('lead_detail_drawer', kwargs={'pk': self.lead_a.pk}))
+        self.assertEqual(res_drawer_prop.status_code, 200)
+        prop_drawer_html = res_drawer_prop.content.decode('utf-8')
+        self.assertIn('Confirmar Venda Fechada', prop_drawer_html)
+        prop_stage_select_m = re.search(r'<select name="stage_id"[\s\S]*?</select>', prop_drawer_html)
+        self.assertIsNotNone(prop_stage_select_m)
+        self.assertNotIn(f'value="{self.stage_won.id}"', prop_stage_select_m.group(0))
+        self.assertNotIn(self.stage_won.name, prop_stage_select_m.group(0))
+
+        # Transição direta para Fechado bloqueada em lead_move_stage e DRF /api/leads/<id>/move_stage/
+        res_move_web = self.client.post(
+            reverse('lead_move_stage', kwargs={'pk': self.lead_a.pk}),
+            data=json.dumps({'stage_id': self.stage_won.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_move_web.status_code, 400)
+        res_move_api = self.client.post(
+            f'/api/leads/{self.lead_a.pk}/move_stage/',
+            data=json.dumps({'stage_id': self.stage_won.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_move_api.status_code, 400)
+        self.lead_a.refresh_from_db()
+        self.assertEqual(self.lead_a.stage_id, self.stage_neg.id)
+        self.assertEqual(self.lead_a.status, 'open')
+
+    def test_confirm_sale_backend_requires_proposal_stage_and_moves_to_history(self):
+        lead_new = PropertyLead.objects.create(
+            title='Lead Sem Proposta Ainda',
+            organization=self.org_a,
+            client=self.buyer_a,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+            budget=Decimal('450000.00'),
+            status='open',
+        )
+        lead_visit = PropertyLead.objects.create(
+            title='Lead Em Visita Ainda',
+            organization=self.org_a,
+            client=self.buyer_a,
+            pipeline=self.pipeline,
+            stage=self.stage_visit,
+            agent=self.agent_a,
+            budget=Decimal('480000.00'),
+            status='open',
+        )
+        lead_lost = PropertyLead.objects.create(
+            title='Lead Perdido Nao Confirma',
+            organization=self.org_a,
+            client=self.buyer_a,
+            pipeline=self.pipeline,
+            stage=self.stage_lost,
+            agent=self.agent_a,
+            budget=Decimal('490000.00'),
+            status='lost',
+            lost_reason='Sem interesse',
+        )
+
+        self.client.force_login(self.agent_a)
+        for blocked_lead in (lead_new, lead_visit, lead_lost):
+            res_err = self.client.post(
+                reverse('lead_confirm_sale', kwargs={'pk': blocked_lead.pk}),
+                data=json.dumps({'closed_value': '450000.00'}),
+                content_type='application/json',
+            )
+            self.assertEqual(res_err.status_code, 400)
+            blocked_lead.refresh_from_db()
+            self.assertNotEqual(blocked_lead.stage_id, self.stage_won.id)
+
+        dash_before = self.client.get(reverse('dashboard'))
+        self.assertEqual(dash_before.context['vgv_fechado_mes'], Decimal('0.00'))
+
+        # Avança para Proposta e confirma com sucesso
+        res_advance = self.client.post(
+            reverse('lead_move_stage', kwargs={'pk': lead_visit.pk}),
+            data=json.dumps({'stage_id': self.stage_neg.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_advance.status_code, 200)
+
+        res_ok = self.client.post(
+            reverse('lead_confirm_sale', kwargs={'pk': lead_visit.pk}),
+            data=json.dumps({
+                'property_id': self.prop_a.id,
+                'closed_value': '790.000,00',
+                'closed_date': timezone.localdate().isoformat(),
+                'commission_rate': '5,00',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_ok.status_code, 200)
+        self.assertEqual(res_ok.json()['closed_sales_count'], 1)
+
+        dash_after = self.client.get(reverse('dashboard'))
+        self.assertEqual(dash_after.context['vgv_fechado_mes'], Decimal('790000.00'))
+        res_hist = self.client.get(reverse('kanban') + '?show_closed=1')
+        self.assertContains(res_hist, 'Lead Em Visita Ainda')
+
+    def test_legacy_leads_in_won_stage_appear_in_sales_history_and_migration_sync(self):
+        import importlib
+        from django.apps import apps as django_apps
+
+        # Caso 1: lead legado em stage_type='won' com status='open'
+        legacy_won_lead = PropertyLead.objects.create(
+            title='Lead Legado Em Estagio Fechado',
+            organization=self.org_a,
+            client=self.buyer_a,
+            pipeline=self.pipeline,
+            stage=self.stage_won,
+            agent=self.agent_a,
+            budget=Decimal('700000.00'),
+            status='open',
+        )
+
+        self.client.force_login(self.agent_a)
+        res_kanban = self.client.get(reverse('kanban'))
+        self.assertEqual(res_kanban.status_code, 200)
+        self.assertEqual(res_kanban.context['closed_sales_count'], 1)
+        self.assertContains(res_kanban, 'id="closed-sales-count-badge">1<')
+        self.assertNotContains(res_kanban, 'Lead Legado Em Estagio Fechado')
+
+        res_history = self.client.get(reverse('kanban') + '?show_closed=1')
+        self.assertEqual(res_history.status_code, 200)
+        self.assertContains(res_history, 'Lead Legado Em Estagio Fechado')
+
+        # Caso 2: stage legado nomeado 'Fechado' com stage_type='open' é corrigido pela migration 0037
+        legacy_pipe = Pipeline.objects.create(name='Funil Legado Migration 0037', is_default=False)
+        legacy_closed_stage = Stage.objects.create(
+            pipeline=legacy_pipe,
+            name='Fechado',
+            order=6,
+            stage_type='open',
+        )
+        lead_pipe_legacy = PropertyLead.objects.create(
+            title='Lead Stage Fechado Open Legado',
+            organization=self.org_a,
+            client=self.buyer_a,
+            pipeline=legacy_pipe,
+            stage=legacy_closed_stage,
+            agent=self.agent_a,
+            budget=Decimal('610000.00'),
+            status='open',
+        )
+
+        mig_0037 = importlib.import_module('core.migrations.0037_sync_won_stages_and_closed_leads')
+        mig_0037.sync_won_stages_and_closed_leads(django_apps, None)
+
+        legacy_closed_stage.refresh_from_db()
+        lead_pipe_legacy.refresh_from_db()
+        legacy_won_lead.refresh_from_db()
+        self.assertEqual(legacy_closed_stage.stage_type, 'won')
+        self.assertEqual(lead_pipe_legacy.status, 'won')
+        self.assertIsNotNone(lead_pipe_legacy.closed_at)
+        self.assertEqual(lead_pipe_legacy.closed_value, Decimal('610000.00'))
+        self.assertEqual(legacy_won_lead.status, 'won')
+        self.assertEqual(legacy_won_lead.closed_value, Decimal('700000.00'))
+
+
+class LandingPageSeoAndSignupFlowTests(TestCase):
+    """
+    Valida Landing Page pública em '/', rotas SEO (/robots.txt, /sitemap.xml), redirecionamento autenticado
+    e fluxo self-serve Plano -> Cadastro (/cadastro/?plan=...) -> Checkout sem travar no ApprovedUserMiddleware.
+    """
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_anonymous_landing_page_seo_plans_and_authenticated_redirect(self):
+        import re
+
+        res = self.client.get('/')
+        self.assertEqual(res.status_code, 200)
+        self.assertNotIn('no-store', res.headers.get('Cache-Control', ''))
+        html = res.content.decode('utf-8')
+        lower_html = html.lower()
+
+        # Planos 100% recorrentes com valores corretos e zero referência a semestral ou Pix
+        for expected in (
+            '249,99',
+            '208,33',
+            '2.499,90',
+            '499,98',
+            '2.499,99',
+            '2.083,33',
+            '24.999,90',
+            '4.999,98',
+            'Ganhe 2 meses grátis',
+            'https://wa.me/5598992216778',
+            'Assinar Individual',
+            'Assinar Imobiliária',
+            'Mais escolhido',
+        ):
+            self.assertIn(expected, html)
+
+        self.assertNotIn('semestral', lower_html)
+        self.assertIsNone(re.search(r'\bpix\b', lower_html))
+
+        # SEO Meta tags + Open Graph + Twitter + JSON-LD SoftwareApplication em BRL
+        for seo_tag in (
+            '<title>',
+            'name="description"',
+            'rel="canonical"',
+            'property="og:title"',
+            'property="og:description"',
+            'property="og:type"',
+            'property="og:url"',
+            'name="twitter:card"',
+            'application/ld+json',
+            '"SoftwareApplication"',
+            '"BRL"',
+        ):
+            self.assertIn(seo_tag, html)
+
+        # Usuário autenticado em '/' vai para /dashboard/; /funil/ permanece protegido para anônimos
+        self.assertEqual(self.client.get(reverse('kanban')).status_code, 302)
+        self.assertIn('/login/', self.client.get(reverse('kanban'))['Location'])
+
+        user = User.objects.create_user(
+            username='landing_auth_user',
+            email='auth@imobicrm.com.br',
+            password='StrongPassword!2026',
+        )
+        UserProfile.objects.create(user=user, role='agent', is_approved=True)
+        self.client.force_login(user)
+
+        res_auth_root = self.client.get('/')
+        self.assertEqual(res_auth_root.status_code, 302)
+        self.assertEqual(res_auth_root['Location'], reverse('dashboard'))
+        self.assertEqual(self.client.get(reverse('kanban')).status_code, 200)
+
+    def test_robots_txt_and_sitemap_xml_endpoints(self):
+        res_robots = self.client.get('/robots.txt')
+        self.assertEqual(res_robots.status_code, 200)
+        self.assertIn('text/plain', res_robots.headers.get('Content-Type', ''))
+        robots_txt = res_robots.content.decode('utf-8')
+        self.assertIn('Allow: /', robots_txt)
+        self.assertIn('Disallow: /admin/', robots_txt)
+        self.assertIn('Disallow: /api/', robots_txt)
+        self.assertIn('Disallow: /payments/', robots_txt)
+        self.assertIn('Disallow: /dashboard/', robots_txt)
+        self.assertIn('Sitemap:', robots_txt)
+
+        res_sitemap = self.client.get('/sitemap.xml')
+        self.assertEqual(res_sitemap.status_code, 200)
+        self.assertIn('application/xml', res_sitemap.headers.get('Content-Type', ''))
+        sitemap_xml = res_sitemap.content.decode('utf-8')
+        self.assertIn('<urlset', sitemap_xml)
+        self.assertIn('<loc>http://testserver/</loc>', sitemap_xml)
+
+    def test_signup_flow_with_agency_annual_creates_org_owner_and_redirects_to_checkout(self):
+        from payments.models import Subscription
+
+        get_reg = self.client.get('/cadastro/?plan=agency_annual')
+        self.assertEqual(get_reg.status_code, 200)
+        self.assertContains(get_reg, '24.999,90')
+
+        post_reg = self.client.post(
+            '/cadastro/?plan=agency_annual',
+            {
+                'plan': 'agency_annual',
+                'full_name': 'Marcos Vinícius Diniz',
+                'email': 'marcos@dinizimoveis.com.br',
+                'organization_name': 'Diniz Imóveis LTDA',
+                'phone': '(98) 99123-4567',
+                'password': 'StrongPassword!2026',
+                'password_confirm': 'StrongPassword!2026',
+            },
+        )
+        self.assertEqual(post_reg.status_code, 302)
+        self.assertEqual(post_reg['Location'], f"{reverse('payments:checkout')}?plan=agency_annual")
+
+        user = User.objects.get(email='marcos@dinizimoveis.com.br')
+        self.assertFalse(user.is_staff)
+        self.assertFalse(user.is_superuser)
+        self.assertEqual(user.first_name, 'Marcos')
+
+        org = Organization.objects.get(owner=user)
+        self.assertEqual(org.name, 'Diniz Imóveis LTDA')
+        self.assertEqual(org.account_type, 'agency')
+        self.assertEqual(org.max_active_users, 30)
+
+        profile = UserProfile.objects.get(user=user)
+        self.assertEqual(profile.organization_id, org.id)
+        self.assertEqual(profile.role, 'owner')
+        self.assertTrue(profile.is_approved)
+
+        sub = Subscription.objects.get(organization=org)
+        self.assertEqual(sub.status, Subscription.STATUS_PENDING)
+        self.assertEqual(sub.plan_code, 'agency_annual')
+
+        # Novo titular consegue abrir o checkout imediatamente sem bloqueio manual
+        res_checkout = self.client.get('/payments/checkout/?plan=agency_annual')
+        self.assertEqual(res_checkout.status_code, 200)
+        self.assertContains(res_checkout, '24.999,90')
+
+        # Acesso ao CRM continua estritamente bloqueado até a assinatura ser ativada
+        res_dash_blocked = self.client.get(reverse('dashboard'))
+        self.assertEqual(res_dash_blocked.status_code, 302)
+        self.assertIn('/payments/checkout/', res_dash_blocked['Location'])
+
+        res_kanban_blocked = self.client.get(reverse('kanban'))
+        self.assertEqual(res_kanban_blocked.status_code, 302)
+        self.assertIn('/payments/checkout/', res_kanban_blocked['Location'])
+
+        # Usuário já autenticado clicando em plano vai direto para o checkout
+        res_logged_reg = self.client.get('/cadastro/?plan=individual_monthly')
+        self.assertEqual(res_logged_reg.status_code, 302)
+        self.assertEqual(res_logged_reg['Location'], f"{reverse('payments:checkout')}?plan=individual_monthly")
+
+    def test_payments_checkout_csp_headers_allow_mercadopago_sdk_without_weakening_security(self):
+        user = User.objects.create_user(
+            username='csp_checkout_owner',
+            email='csp@imobicrm.com.br',
+            password='StrongPassword!2026',
+        )
+        org = Organization.objects.create(
+            name='Imobiliária CSP',
+            account_type='agency',
+            owner=user,
+            max_active_users=30,
+            is_active=True,
+        )
+        UserProfile.objects.create(user=user, organization=org, role='owner', is_approved=True)
+        self.client.force_login(user)
+
+        with override_settings(MP_PUBLIC_KEY='APP_USR-csp-test-key'):
+            res_checkout = self.client.get(reverse('payments:checkout'))
+
+        self.assertEqual(res_checkout.status_code, 200)
+        csp = res_checkout.headers.get('Content-Security-Policy', '')
+        self.assertIn('https://sdk.mercadopago.com', csp)
+        self.assertIn('https://api.mercadopago.com', csp)
+        self.assertIn('https://*.mercadopago.com', csp)
+        self.assertIn('https://*.mlstatic.com', csp)
+        self.assertIn("object-src 'none'", csp)
+        self.assertIn("frame-ancestors 'self'", csp)
+        self.assertNotIn("'unsafe-eval'", csp)
+        self.assertIn('no-store', res_checkout.headers.get('Cache-Control', ''))
+        self.assertEqual(res_checkout.headers.get('X-Frame-Options'), 'DENY')
+
+        # Rotas fora de /payments/ não expõem permissões do SDK Mercado Pago
+        res_dash = self.client.get(reverse('dashboard'))
+        self.assertEqual(res_dash.status_code, 200)
+        self.assertNotIn('sdk.mercadopago.com', res_dash.headers.get('Content-Security-Policy', ''))
 
 
 

@@ -215,20 +215,23 @@ def get_or_create_default_pipeline():
         name=DEMO_PIPELINE_NAME,
         defaults={'is_default': not has_default, 'is_active': True},
     )
-    stage_names = [
-        'Novo Lead',
-        'Contato Inicial',
-        'Qualificação',
-        'Visita Agendada',
-        'Negociação',
-        'Fechado',
+    stages_spec = [
+        ('Novo Lead', 'open', '#2563eb'),
+        ('Contato Inicial', 'open', '#0ea5e9'),
+        ('Qualificação', 'open', '#d97706'),
+        ('Visita Agendada', 'open', '#7c3aed'),
+        ('Proposta / Negociação', 'open', '#db2777'),
+        ('Fechado (Ganho)', 'won', '#059669'),
     ]
-    for order, name in enumerate(stage_names, start=1):
-        Stage.objects.get_or_create(
+    for order, (name, stg_type, color) in enumerate(stages_spec, start=1):
+        stg, created = Stage.objects.get_or_create(
             pipeline=pipeline,
             order=order,
-            defaults={'name': name},
+            defaults={'name': name, 'stage_type': stg_type, 'color': color},
         )
+        if not created and stg.stage_type != stg_type:
+            stg.stage_type = stg_type
+            stg.save(update_fields=['stage_type'])
     return pipeline
 
 
@@ -248,18 +251,23 @@ def create_leads(user, contacts, properties, pipeline, count=15):
         client = random.choice(contacts)
         prop = random.choice(properties)
         title = f"{prefix}{prop.title}"
+        chosen_stage = random.choice(stages)
+        budget = prop.sale_price if prop.sale_price > 0 else prop.rental_price
+        is_won = chosen_stage.stage_type == 'won'
         lead = PropertyLead.objects.create(
             title=title,
             client=client,
             pipeline=pipeline,
-            stage=random.choice(stages),
+            stage=chosen_stage,
             agent=user,
             transaction_type='buy' if prop.transaction_type == 'sale' else 'rent',
             property_type=prop.property_type,
-            budget=prop.sale_price if prop.sale_price > 0 else prop.rental_price,
+            budget=budget,
+            closed_value=budget if is_won and budget else None,
+            closed_at=(timezone.now() - datetime.timedelta(days=random.randint(1, 15))) if is_won else None,
             preferred_location=prop.neighborhood,
             origin='manual',
-            status='open',
+            status='won' if is_won else 'open',
             last_contact_at=timezone.now() - datetime.timedelta(hours=random.choice([24, 72, 120])),
         )
         lead.interested_properties.add(prop)

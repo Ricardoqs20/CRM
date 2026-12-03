@@ -25,8 +25,8 @@
         <span class="font-bold text-[#01125B] tabular-nums shrink-0">R$ {{ lead.budget|brl }}</span>
     </div>
 
-    {% if lead.status == 'open' %}
-    <!-- Ação rápida: Confirmar Venda -->
+    {% if lead.can_confirm_sale %}
+    <!-- Ação rápida: Confirmar Venda (exclusiva da etapa Proposta) -->
     <div class="pt-1 border-t border-slate-100 flex justify-end">
         <button type="button"
                 @click.stop="openWonModal({{ lead.id }}, {{ won_stage_id|default:'null' }})"
