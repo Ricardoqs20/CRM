@@ -206,9 +206,9 @@ class RealEstateCRMTestCase(TestCase):
         }
         bad_response = self.client.post(reverse('property_create'), bad_post_data)
         self.assertEqual(bad_response.status_code, 400)
-        self.assertIsNone(Property.objects.filter(code='AP9999').first())
+        self.assertIsNone(Property.objects.filter(title='Apartamento com Upload Inválido').first())
 
-        # 2) Upload com 2 imagens válidas deve persistir imóvel e ambas as fotos
+        # 2) Upload com 2 imagens válidas deve persistir imóvel e ambas as fotos (ignorando código manual)
         image1 = make_test_image('foto1.jpg')
         image2 = make_test_image('foto2.jpg')
 
@@ -226,8 +226,10 @@ class RealEstateCRMTestCase(TestCase):
         response = self.client.post(reverse('property_create'), post_data)
         self.assertEqual(response.status_code, 302)
 
-        prop = Property.objects.filter(code='AP9999').first()
+        prop = Property.objects.filter(title='Apartamento com Fotos e Proprietário').first()
         self.assertIsNotNone(prop)
+        self.assertNotEqual(prop.code, 'AP9999')
+        self.assertRegex(prop.code, r'^AP\d{4,}$')
         self.assertEqual(prop.owner, self.owner)
         self.assertEqual(prop.images.count(), 2)
         
@@ -3093,7 +3095,7 @@ class PropertyProductEnhancementsTests(TestCase):
         self.assertEqual(res_po.status_code, 200)
         self.assertEqual(res_po.json(), {'prefix': 'PO', 'code': 'PO0001'})
 
-        # Simulação de colisão concorrente na criação com auto_code='1'
+        # Simulação de colisão concorrente na criação automática (retenta até encontrar código livre)
         Property.objects.create(
             code='AP0002',
             title='Apartamento Concorrente',
@@ -3101,17 +3103,17 @@ class PropertyProductEnhancementsTests(TestCase):
             neighborhood='Renascença',
             captured_by=self.agent_b,
         )
+        from core.models import PropertyCodeSequence
+
         with patch.object(
-            Property,
-            'get_next_code_for_prefix',
+            PropertyCodeSequence,
+            'allocate_next_code',
             side_effect=['AP0002', 'AP0003'],
         ) as mocked_next_code:
             res_create = self.client.post(
                 reverse('property_create'),
                 {
-                    'auto_code': '1',
                     'code_prefix': 'AP',
-                    'code': '',
                     'property_type': 'apartment',
                     'transaction_type': 'sale',
                     'title': 'Apartamento Pós-Colisão',
@@ -3124,8 +3126,8 @@ class PropertyProductEnhancementsTests(TestCase):
         self.assertIsNotNone(created_prop)
         self.assertEqual(created_prop.title, 'Apartamento Pós-Colisão')
 
-        # Envio manual com código já existente deve retornar HTTP 400 preservando os dados
-        res_dup = self.client.post(
+        # Tentativa de envio manual ('auto_code': '0', 'code': 'AP0001') é ignorada e gera AP0004
+        res_manual_ignored = self.client.post(
             reverse('property_create'),
             {
                 'auto_code': '0',
@@ -3133,12 +3135,13 @@ class PropertyProductEnhancementsTests(TestCase):
                 'code': 'AP0001',
                 'property_type': 'apartment',
                 'transaction_type': 'sale',
-                'title': 'Título Preservado Duplicado',
+                'title': 'Código Manual Ignorado',
                 'neighborhood': 'Olho d Água',
             },
         )
-        self.assertEqual(res_dup.status_code, 400)
-        self.assertContains(res_dup, 'Título Preservado Duplicado', status_code=400)
+        self.assertEqual(res_manual_ignored.status_code, 302)
+        ignored_prop = Property.objects.get(title='Código Manual Ignorado')
+        self.assertEqual(ignored_prop.code, 'AP0004')
         self.assertEqual(Property.objects.filter(code='AP0001').count(), 1)
 
     def test_property_create_attaches_multiple_images_and_preserves_a13_and_crop_form_structure(self):

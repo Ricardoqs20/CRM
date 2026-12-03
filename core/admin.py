@@ -10,7 +10,7 @@ from django.shortcuts import redirect
 from django.urls import reverse
 from django.utils.html import format_html
 from .models import (
-    Team, UserProfile, Person, Company, ClientPreference,
+    Organization, Team, UserProfile, Person, Company, ClientPreference,
     Property, PropertyImage,
     Pipeline, Stage, PropertyLead,
     Activity, InteractionLog,
@@ -40,12 +40,60 @@ from .security import (
     can_edit_property,
     can_edit_whatsapp_template,
     can_view_property,
+    filter_queryset_by_organization,
     get_accessible_persons_qs,
+    get_accessible_properties_qs,
+    get_organization_users_qs,
     get_permitted_owners_qs,
+    get_user_organization_id,
     get_visible_properties_for_user,
+    is_same_organization,
     is_user_manager,
     log_security_event,
 )
+
+
+def _is_platform_superuser(user) -> bool:
+    """Superusuário global da plataforma (sem Organization vinculada no perfil)."""
+    return bool(
+        user
+        and getattr(user, 'is_authenticated', False)
+        and getattr(user, 'is_superuser', False)
+        and get_user_organization_id(user) is None
+    )
+
+
+def _exclude_org_for_tenant_users(excluded, request):
+    """Oculta o campo organization em formulários do Admin quando o usuário pertence a um tenant."""
+    result = list(excluded or [])
+    if not _is_platform_superuser(getattr(request, 'user', None)):
+        if 'organization' not in result:
+            result.append('organization')
+    return result
+
+
+def _scope_admin_fk_choices(db_field, request, kwargs):
+    """Restringe escolhas de FKs em formulários Admin para a Organization do usuário."""
+    user = getattr(request, 'user', None)
+    if _is_platform_superuser(user):
+        return
+    org_id = get_user_organization_id(user)
+    if db_field.name == 'organization':
+        kwargs['queryset'] = (
+            Organization.objects.filter(pk=org_id)
+            if org_id is not None
+            else Organization.objects.none()
+        )
+    elif db_field.name in ('assigned_agent', 'captured_by', 'agent', 'assigned_to', 'created_by', 'user', 'owner') and getattr(db_field.remote_field, 'model', None) is User:
+        kwargs['queryset'] = get_organization_users_qs(user)
+    elif db_field.name in ('owner', 'client') and getattr(db_field.remote_field, 'model', None) is Person:
+        kwargs['queryset'] = filter_queryset_by_organization(Person.objects.all(), user)
+    elif db_field.name == 'team':
+        kwargs['queryset'] = filter_queryset_by_organization(Team.objects.all(), user)
+    elif db_field.name == 'lead':
+        kwargs['queryset'] = filter_queryset_by_organization(PropertyLead.objects.all(), user)
+    elif db_field.name in ('visit_property', 'related_property'):
+        kwargs['queryset'] = filter_queryset_by_organization(Property.objects.all(), user)
 
 
 class ManagerOnlyAdminMixin:
@@ -67,18 +115,132 @@ class ManagerOnlyAdminMixin:
         return super().has_delete_permission(request, obj) and is_user_manager(request.user)
 
 
+@admin.register(Organization)
+class OrganizationAdmin(ManagerOnlyAdminMixin, admin.ModelAdmin):
+    list_display = [
+        'name', 'account_type', 'cnpj', 'owner',
+        'max_active_users', 'active_members_display', 'is_active', 'created_at',
+    ]
+    list_filter = ['account_type', 'is_active']
+    search_fields = ['name', 'cnpj', 'owner__username']
+
+    def active_members_display(self, obj):
+        return f"{obj.active_members_count()} / {obj.get_seat_limit()}"
+    active_members_display.short_description = 'Membros Ativos / Limite'
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        if _is_platform_superuser(request.user):
+            return qs
+        org_id = get_user_organization_id(request.user)
+        if org_id is not None:
+            return qs.filter(pk=org_id)
+        return qs.none()
+
+    def has_view_permission(self, request, obj=None):
+        if not super().has_view_permission(request, obj):
+            return False
+        if obj is not None and not is_same_organization(request.user, obj):
+            return False
+        return True
+
+    def has_change_permission(self, request, obj=None):
+        if not super().has_change_permission(request, obj):
+            return False
+        if obj is not None and not is_same_organization(request.user, obj):
+            return False
+        return True
+
+    def has_delete_permission(self, request, obj=None):
+        if not super().has_delete_permission(request, obj):
+            return False
+        return _is_platform_superuser(request.user)
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'owner' and not _is_platform_superuser(request.user):
+            kwargs['queryset'] = get_organization_users_qs(request.user)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+
 @admin.register(Team)
 class TeamAdmin(ManagerOnlyAdminMixin, admin.ModelAdmin):
-    list_display = ['name', 'is_active', 'created_at']
-    list_filter = ['is_active']
+    list_display = ['name', 'organization', 'is_active', 'created_at']
+    list_filter = ['is_active', 'organization']
     search_fields = ['name']
+
+    def get_exclude(self, request, obj=None):
+        return _exclude_org_for_tenant_users(super().get_exclude(request, obj), request)
+
+    def get_queryset(self, request):
+        return filter_queryset_by_organization(super().get_queryset(request), request.user)
+
+    def has_view_permission(self, request, obj=None):
+        if not super().has_view_permission(request, obj):
+            return False
+        return obj is None or is_same_organization(request.user, obj)
+
+    def has_change_permission(self, request, obj=None):
+        if not super().has_change_permission(request, obj):
+            return False
+        return obj is None or is_same_organization(request.user, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        if not super().has_delete_permission(request, obj):
+            return False
+        return obj is None or is_same_organization(request.user, obj)
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        _scope_admin_fk_choices(db_field, request, kwargs)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def save_model(self, request, obj, form, change):
+        if obj.organization_id is None:
+            org_id = get_user_organization_id(request.user)
+            if org_id is not None:
+                obj.organization_id = org_id
+        super().save_model(request, obj, form, change)
 
 
 @admin.register(UserProfile)
 class UserProfileAdmin(ManagerOnlyAdminMixin, admin.ModelAdmin):
-    list_display = ['user', 'role', 'team', 'is_approved', 'share_ranking_metrics', 'google_sub', 'creci', 'phone', 'created_at']
-    list_filter = ['role', 'team', 'is_approved', 'share_ranking_metrics']
+    list_display = [
+        'user', 'organization', 'role', 'team', 'is_approved',
+        'share_ranking_metrics', 'google_sub', 'creci', 'phone', 'created_at',
+    ]
+    list_filter = ['organization', 'role', 'team', 'is_approved', 'must_change_password', 'share_ranking_metrics']
     search_fields = ['user__username', 'user__first_name', 'user__last_name', 'creci', 'phone']
+
+    def get_exclude(self, request, obj=None):
+        return _exclude_org_for_tenant_users(super().get_exclude(request, obj), request)
+
+    def get_queryset(self, request):
+        return filter_queryset_by_organization(super().get_queryset(request), request.user)
+
+    def has_view_permission(self, request, obj=None):
+        if not super().has_view_permission(request, obj):
+            return False
+        return obj is None or is_same_organization(request.user, obj)
+
+    def has_change_permission(self, request, obj=None):
+        if not super().has_change_permission(request, obj):
+            return False
+        return obj is None or is_same_organization(request.user, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        if not super().has_delete_permission(request, obj):
+            return False
+        return obj is None or is_same_organization(request.user, obj)
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        _scope_admin_fk_choices(db_field, request, kwargs)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def save_model(self, request, obj, form, change):
+        if not _is_platform_superuser(request.user):
+            org_id = get_user_organization_id(request.user)
+            if org_id is not None:
+                obj.organization_id = org_id
+        super().save_model(request, obj, form, change)
 
 
 class ClientPreferenceInline(admin.StackedInline):
@@ -123,6 +285,8 @@ def admin_anonymize_persons(modeladmin, request, queryset):
     pending_persons = 0
     pending_events = 0
     for person in queryset:
+        if not can_access_person(request.user, person):
+            raise PermissionDenied('Você não tem permissão para anonimizar titulares de outra organização.')
         anonymize_person_lgpd(person, actor=request.user, request=request)
         count += 1
         pending_count = _get_pending_calendar_events_count(person)
@@ -168,7 +332,7 @@ class PersonAdmin(admin.ModelAdmin):
         )
 
     def get_exclude(self, request, obj=None):
-        excluded = list(super().get_exclude(request, obj) or [])
+        excluded = _exclude_org_for_tenant_users(super().get_exclude(request, obj), request)
         if obj is not None and not self._can_reveal_sensitive_doc(request):
             for field_name in ('document', 'cpf'):
                 if field_name not in excluded:
@@ -195,7 +359,7 @@ class PersonAdmin(admin.ModelAdmin):
 
     def get_queryset(self, request):
         if is_user_manager(request.user):
-            return super().get_queryset(request)
+            return filter_queryset_by_organization(super().get_queryset(request), request.user)
         return get_accessible_persons_qs(request.user)
 
     def has_view_permission(self, request, obj=None):
@@ -228,6 +392,7 @@ class PersonAdmin(admin.ModelAdmin):
         return actions
 
     def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        _scope_admin_fk_choices(db_field, request, kwargs)
         if not is_user_manager(request.user) and db_field.name == 'assigned_agent':
             kwargs['queryset'] = User.objects.filter(pk=request.user.pk)
         return super().formfield_for_foreignkey(db_field, request, **kwargs)
@@ -243,6 +408,10 @@ class PersonAdmin(admin.ModelAdmin):
                     .first()
                 )
                 obj.assigned_agent_id = original_agent_id
+        if not _is_platform_superuser(request.user) and obj.organization_id is None:
+            org_id = get_user_organization_id(request.user)
+            if org_id is not None:
+                obj.organization_id = org_id
         super().save_model(request, obj, form, change)
 
     def delete_model(self, request, obj):
@@ -296,6 +465,7 @@ class PropertyAdmin(admin.ModelAdmin):
     ]
     list_filter = ['property_type', 'transaction_type', 'status', 'is_exclusive', 'share_with_team', 'neighborhood', 'city']
     search_fields = ['code', 'title', 'neighborhood', 'street', 'building_name', 'description']
+    readonly_fields = ['code']
     inlines = [PropertyImageInline]
     fieldsets = (
         ('Identificação e Tipo', {
@@ -328,8 +498,8 @@ class PropertyAdmin(admin.ModelAdmin):
     def get_queryset(self, request):
         qs = super().get_queryset(request)
         if is_user_manager(request.user):
-            return qs
-        return qs.filter(captured_by=request.user)
+            return filter_queryset_by_organization(qs, request.user)
+        return filter_queryset_by_organization(qs, request.user).filter(captured_by=request.user)
 
     def has_view_permission(self, request, obj=None):
         if not super().has_view_permission(request, obj):
@@ -359,6 +529,7 @@ class PropertyAdmin(admin.ModelAdmin):
         return actions
 
     def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        _scope_admin_fk_choices(db_field, request, kwargs)
         if not is_user_manager(request.user):
             if db_field.name == 'owner':
                 kwargs['queryset'] = get_permitted_owners_qs(request.user)
@@ -369,6 +540,10 @@ class PropertyAdmin(admin.ModelAdmin):
     def save_model(self, request, obj, form, change):
         if not is_user_manager(request.user):
             obj.captured_by = request.user
+        if obj.organization_id is None:
+            org_id = get_user_organization_id(request.user)
+            if org_id is not None:
+                obj.organization_id = org_id
         super().save_model(request, obj, form, change)
 
     def save_related(self, request, form, formsets, change):
@@ -513,6 +688,8 @@ def admin_anonymize_lead_clients(modeladmin, request, queryset):
     pending_persons = 0
     pending_events = 0
     for lead in queryset.select_related('client'):
+        if not can_access_lead(request.user, lead):
+            raise PermissionDenied('Você não tem permissão para anonimizar leads de outra organização.')
         if lead.client_id and lead.client_id not in seen_ids:
             anonymize_person_lgpd(lead.client, actor=request.user, request=request)
             seen_ids.add(lead.client_id)
@@ -532,11 +709,14 @@ class PropertyLeadAdmin(admin.ModelAdmin):
     inlines = [InteractionLogInline]
     actions = [admin_anonymize_lead_clients]
 
+    def get_exclude(self, request, obj=None):
+        return _exclude_org_for_tenant_users(super().get_exclude(request, obj), request)
+
     def get_queryset(self, request):
         qs = super().get_queryset(request)
         if is_user_manager(request.user):
-            return qs
-        return qs.filter(agent=request.user)
+            return filter_queryset_by_organization(qs, request.user)
+        return filter_queryset_by_organization(qs, request.user).filter(agent=request.user)
 
     def has_view_permission(self, request, obj=None):
         if not super().has_view_permission(request, obj):
@@ -567,6 +747,7 @@ class PropertyLeadAdmin(admin.ModelAdmin):
         return actions
 
     def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        _scope_admin_fk_choices(db_field, request, kwargs)
         if not is_user_manager(request.user):
             if db_field.name == 'client':
                 kwargs['queryset'] = get_accessible_persons_qs(request.user)
@@ -575,8 +756,11 @@ class PropertyLeadAdmin(admin.ModelAdmin):
         return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
     def formfield_for_manytomany(self, db_field, request, **kwargs):
-        if db_field.name == 'interested_properties' and not is_user_manager(request.user):
-            kwargs['queryset'] = get_visible_properties_for_user(request.user)
+        if db_field.name == 'interested_properties':
+            if not is_user_manager(request.user):
+                kwargs['queryset'] = get_visible_properties_for_user(request.user)
+            elif not _is_platform_superuser(request.user):
+                kwargs['queryset'] = filter_queryset_by_organization(Property.objects.all(), request.user)
         return super().formfield_for_manytomany(db_field, request, **kwargs)
 
     def get_form(self, request, obj=None, change=False, **kwargs):
@@ -673,6 +857,10 @@ class PropertyLeadAdmin(admin.ModelAdmin):
 
     def save_model(self, request, obj, form, change):
         is_manager = is_user_manager(request.user)
+        if not _is_platform_superuser(request.user) and obj.organization_id is None:
+            org_id = get_user_organization_id(request.user)
+            if org_id is not None:
+                obj.organization_id = org_id
         if not is_manager:
             if obj.client_id and not can_access_person(request.user, obj.client):
                 raise PermissionDenied('Você não tem permissão para vincular este contato.')
@@ -763,11 +951,16 @@ class ActivityAdmin(admin.ModelAdmin):
     list_filter = ['activity_type', 'priority', 'is_completed', 'assigned_to', 'due_date']
     search_fields = ['title', 'description', 'lead__title', 'lead__client__name']
 
+    def get_exclude(self, request, obj=None):
+        return _exclude_org_for_tenant_users(super().get_exclude(request, obj), request)
+
     def get_queryset(self, request):
         qs = super().get_queryset(request)
         if is_user_manager(request.user):
-            return qs
-        return qs.filter(Q(assigned_to=request.user) | Q(lead__agent=request.user)).distinct()
+            return filter_queryset_by_organization(qs, request.user)
+        return filter_queryset_by_organization(qs, request.user).filter(
+            Q(assigned_to=request.user) | Q(lead__agent=request.user)
+        ).distinct()
 
     def has_view_permission(self, request, obj=None):
         if not super().has_view_permission(request, obj):
@@ -797,12 +990,20 @@ class ActivityAdmin(admin.ModelAdmin):
         return actions
 
     def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        _scope_admin_fk_choices(db_field, request, kwargs)
         if not is_user_manager(request.user):
             if db_field.name == 'lead':
                 kwargs['queryset'] = PropertyLead.objects.filter(agent=request.user)
             elif db_field.name == 'assigned_to':
                 kwargs['queryset'] = User.objects.filter(pk=request.user.pk)
         return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def save_model(self, request, obj, form, change):
+        if not _is_platform_superuser(request.user) and obj.organization_id is None:
+            org_id = get_user_organization_id(request.user)
+            if org_id is not None:
+                obj.organization_id = org_id
+        super().save_model(request, obj, form, change)
 
 
 @admin.register(PropertyVisit)
@@ -820,11 +1021,16 @@ class PropertyVisitAdmin(admin.ModelAdmin):
         return format_html('<span style="color: #10b981; font-weight: bold;">✓ OK</span>')
     key_overdue_badge.short_description = 'Status Chave'
 
+    def get_exclude(self, request, obj=None):
+        return _exclude_org_for_tenant_users(super().get_exclude(request, obj), request)
+
     def get_queryset(self, request):
         qs = super().get_queryset(request)
         if is_user_manager(request.user):
-            return qs
-        return qs.filter(Q(agent=request.user) | Q(lead__agent=request.user)).distinct()
+            return filter_queryset_by_organization(qs, request.user)
+        return filter_queryset_by_organization(qs, request.user).filter(
+            Q(agent=request.user) | Q(lead__agent=request.user)
+        ).distinct()
 
     def get_readonly_fields(self, request, obj=None):
         readonly = list(super().get_readonly_fields(request, obj) or [])
@@ -863,6 +1069,7 @@ class PropertyVisitAdmin(admin.ModelAdmin):
         return actions
 
     def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        _scope_admin_fk_choices(db_field, request, kwargs)
         if not is_user_manager(request.user):
             if db_field.name == 'lead':
                 kwargs['queryset'] = PropertyLead.objects.filter(agent=request.user)
@@ -957,17 +1164,24 @@ class PropertyVisitAdmin(admin.ModelAdmin):
                 ):
                     raise ValidationError(custody_msg)
 
+        if not _is_platform_superuser(request.user) and obj.organization_id is None:
+            org_id = get_user_organization_id(request.user)
+            if org_id is not None:
+                obj.organization_id = org_id
         super().save_model(request, obj, form, change)
 
 
 @admin.register(WhatsAppTemplate)
 class WhatsAppTemplateAdmin(admin.ModelAdmin):
-    list_display = ['title', 'category', 'created_by', 'is_global', 'is_active', 'created_at']
-    list_filter = ['category', 'is_global', 'is_active']
+    list_display = ['title', 'organization', 'category', 'created_by', 'is_global', 'is_active', 'created_at']
+    list_filter = ['organization', 'category', 'is_global', 'is_active']
     search_fields = ['title', 'content']
 
+    def get_exclude(self, request, obj=None):
+        return _exclude_org_for_tenant_users(super().get_exclude(request, obj), request)
+
     def get_queryset(self, request):
-        qs = super().get_queryset(request)
+        qs = filter_queryset_by_organization(super().get_queryset(request), request.user)
         if is_user_manager(request.user):
             return qs
         return qs.filter(created_by=request.user, is_global=False)
@@ -1008,6 +1222,7 @@ class WhatsAppTemplateAdmin(admin.ModelAdmin):
         return actions
 
     def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        _scope_admin_fk_choices(db_field, request, kwargs)
         if not is_user_manager(request.user) and db_field.name == 'created_by':
             kwargs['queryset'] = User.objects.filter(pk=request.user.pk)
         return super().formfield_for_foreignkey(db_field, request, **kwargs)
@@ -1055,6 +1270,10 @@ class WhatsAppTemplateAdmin(admin.ModelAdmin):
                         raise PermissionDenied('Apenas gestores podem editar modelos globais da imobiliária.')
                     if orig_creator_id is not None:
                         obj.created_by_id = orig_creator_id
+        if not _is_platform_superuser(request.user) and obj.organization_id is None:
+            org_id = get_user_organization_id(request.user)
+            if org_id is not None:
+                obj.organization_id = org_id
         super().save_model(request, obj, form, change)
 
 
@@ -1062,6 +1281,8 @@ class WhatsAppTemplateAdmin(admin.ModelAdmin):
 def admin_rotate_ical_tokens(modeladmin, request, queryset):
     items = list(queryset)
     for obj in items:
+        if not is_same_organization(request.user, obj.user):
+            raise PermissionDenied('Você não tem permissão para rotacionar o token iCal de outra organização.')
         if not (is_user_manager(request.user) or obj.user_id == request.user.id):
             raise PermissionDenied('Você não tem permissão para rotacionar o token iCal de outro usuário.')
     for obj in items:
@@ -1080,7 +1301,12 @@ class CalendarIntegrationAdmin(admin.ModelAdmin):
     def get_queryset(self, request):
         qs = super().get_queryset(request)
         if is_user_manager(request.user):
-            return qs
+            if _is_platform_superuser(request.user):
+                return qs
+            org_id = get_user_organization_id(request.user)
+            if org_id is not None:
+                return qs.filter(user__profile__organization_id=org_id).distinct()
+            return qs.none()
         return qs.filter(user=request.user)
 
     def get_readonly_fields(self, request, obj=None):
@@ -1114,21 +1340,21 @@ class CalendarIntegrationAdmin(admin.ModelAdmin):
             return False
         if obj is None:
             return True
-        return is_user_manager(request.user) or obj.user_id == request.user.id
+        return (is_user_manager(request.user) and is_same_organization(request.user, obj.user)) or obj.user_id == request.user.id
 
     def has_change_permission(self, request, obj=None):
         if not super().has_change_permission(request, obj):
             return False
         if obj is None:
             return True
-        return is_user_manager(request.user) or obj.user_id == request.user.id
+        return (is_user_manager(request.user) and is_same_organization(request.user, obj.user)) or obj.user_id == request.user.id
 
     def has_delete_permission(self, request, obj=None):
         if not super().has_delete_permission(request, obj):
             return False
         if obj is None:
             return True
-        return is_user_manager(request.user) or obj.user_id == request.user.id
+        return (is_user_manager(request.user) and is_same_organization(request.user, obj.user)) or obj.user_id == request.user.id
 
     def get_actions(self, request):
         actions = super().get_actions(request)
@@ -1143,6 +1369,15 @@ class PendingCalendarDeletionAdmin(ManagerOnlyAdminMixin, admin.ModelAdmin):
     list_filter = ['resolved', 'reason']
     search_fields = ['google_event_id', 'last_error', 'user__username']
 
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        if _is_platform_superuser(request.user):
+            return qs
+        org_id = get_user_organization_id(request.user)
+        if org_id is not None:
+            return qs.filter(user__profile__organization_id=org_id).distinct()
+        return qs.none()
+
 
 @admin.register(SecurityAuditLog)
 class SecurityAuditLogAdmin(ManagerOnlyAdminMixin, admin.ModelAdmin):
@@ -1150,6 +1385,15 @@ class SecurityAuditLogAdmin(ManagerOnlyAdminMixin, admin.ModelAdmin):
     list_filter = ['action', 'created_at']
     search_fields = ['target', 'details', 'user__username', 'ip_address']
     readonly_fields = ['user', 'action', 'target', 'ip_address', 'details', 'created_at']
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        if _is_platform_superuser(request.user):
+            return qs
+        org_id = get_user_organization_id(request.user)
+        if org_id is not None:
+            return qs.filter(user__profile__organization_id=org_id).distinct()
+        return qs.none()
 
     def has_add_permission(self, request):
         return False

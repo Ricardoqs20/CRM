@@ -2,7 +2,7 @@ import urllib.parse
 from decimal import Decimal
 from django.db.models import Q
 from core.models import ClientPreference, Property, PropertyLead
-from core.security import is_user_manager
+from core.security import get_accessible_leads_qs, get_visible_properties_for_user, is_user_manager
 
 
 def _get_client_preferences(lead):
@@ -183,11 +183,19 @@ def generate_match_whatsapp_url(lead, property_obj, score):
 
 def get_matching_properties_for_lead(lead, limit=6, min_score=40, user=None):
     """Retorna os melhores imóveis para um lead específico, ordenados por pontuação de match decrescente."""
-    from core.security import get_visible_properties_for_user
-
     effective_user = user if user is not None else lead.agent
+    if effective_user is not None:
+        available_properties = get_visible_properties_for_user(effective_user)
+    elif getattr(lead, 'organization_id', None):
+        available_properties = Property.objects.filter(organization_id=lead.organization_id)
+    else:
+        available_properties = Property.objects.none()
+
+    if getattr(lead, 'organization_id', None):
+        available_properties = available_properties.filter(organization_id=lead.organization_id)
+
     available_properties = (
-        get_visible_properties_for_user(effective_user)
+        available_properties
         .exclude(status__in=['sold', 'rented', 'inactive'])
         .prefetch_related('images')
     )
@@ -249,9 +257,18 @@ def get_matching_leads_for_property(property_obj, limit=6, min_score=40, user=No
     if property_obj.status in ['sold', 'rented', 'inactive']:
         return []
 
-    open_leads = PropertyLead.objects.filter(status='open').select_related('client', 'client__preferences', 'agent')
-    if user is not None and not is_user_manager(user):
-        open_leads = open_leads.filter(agent=user)
+    if user is not None:
+        open_leads = get_accessible_leads_qs(user).filter(status='open')
+        if getattr(property_obj, 'organization_id', None):
+            open_leads = open_leads.filter(organization_id=property_obj.organization_id)
+    elif getattr(property_obj, 'organization_id', None):
+        open_leads = PropertyLead.objects.filter(
+            status='open',
+            organization_id=property_obj.organization_id,
+        )
+    else:
+        open_leads = PropertyLead.objects.filter(status='open')
+    open_leads = open_leads.select_related('client', 'client__preferences', 'agent')
 
     if property_obj.transaction_type == 'sale':
         open_leads = open_leads.filter(transaction_type__in=['buy', 'invest'])

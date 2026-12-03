@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+
+{% block title %}Assinatura Pendente - ImobiCRM{% endblock %}
+{% block header_title %}Assinatura da Imobiliária{% endblock %}
+
+{% block content %}
+<div class="max-w-xl mx-auto px-4 py-10">
+    <div class="bg-white border border-slate-200 rounded-2xl p-8 shadow-xs text-center space-y-4">
+        <div class="w-14 h-14 mx-auto rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center border border-amber-200">
+            <i data-lucide="clock" class="w-7 h-7"></i>
+        </div>
+
+        {% if is_org_active %}
+        <h2 class="text-xl font-extrabold text-slate-900">Gestão restrita ao titular da imobiliária</h2>
+        <p class="text-sm text-slate-600 leading-relaxed">
+            A assinatura da organização <strong>{{ organization.name }}</strong> é administrada exclusivamente pelo responsável da conta.
+        </p>
+        {% else %}
+        <h2 class="text-xl font-extrabold text-slate-900">Assinatura temporariamente suspensa</h2>
+        <p class="text-sm text-slate-700 leading-relaxed font-medium">
+            A assinatura da sua imobiliária está pendente. Entre em contato com o responsável pela conta.
+        </p>
+        <p class="text-xs text-slate-500">
+            Organização vinculada: <strong>{{ organization.name }}</strong>. Assim que o titular regularizar o pagamento recorrente, seu acesso será restaurado automaticamente.
+        </p>
+        {% endif %}
+
+        <div class="pt-3 flex flex-wrap items-center justify-center gap-3">
+            {% if is_org_active %}
+            <a href="{% url 'dashboard' %}"
+               class="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#01125B] hover:bg-[#0A2580] text-white text-xs font-bold transition">
+                Voltar ao Painel
+            </a>
+            {% endif %}
+
+            {% if can_contact_whatsapp %}
+            <a href="{{ support_whatsapp_url }}" target="_blank" rel="noopener noreferrer"
+               class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition">
+                <i data-lucide="message-circle" class="w-4 h-4"></i>
+                <span>Suporte no WhatsApp</span>
+            </a>
+            {% endif %}
+
+            <a href="{% url 'crm_logout' %}" data-logout-link="true"
+               class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-semibold transition">
+                Sair da Conta
+            </a>
+        </div>
+    </div>
+</div>
+{% endblock %}

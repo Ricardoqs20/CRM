@@ -8,6 +8,7 @@ from django.utils import timezone
 from core.utils import format_whatsapp_phone
 from .clients import Person
 from .properties import Property
+from .users import Organization, _resolve_user_org_id, get_or_create_default_organization
 
 class Pipeline(models.Model):
     """Funil de Vendas / Locação / Captação"""
@@ -86,6 +87,14 @@ class PropertyLead(models.Model):
     ]
 
     title = models.CharField(max_length=255, verbose_name='Título do Negócio')
+    organization = models.ForeignKey(
+        Organization,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='leads',
+        verbose_name='Organização',
+    )
     client = models.ForeignKey(Person, related_name='leads', on_delete=models.PROTECT, verbose_name='Cliente')
     pipeline = models.ForeignKey(Pipeline, related_name='leads', on_delete=models.CASCADE, verbose_name='Funil')
     stage = models.ForeignKey(Stage, related_name='leads', on_delete=models.PROTECT, verbose_name='Etapa Atual')
@@ -99,6 +108,20 @@ class PropertyLead(models.Model):
     budget = models.DecimalField(max_digits=12, decimal_places=2, default=0.00, verbose_name='Orçamento / Valor Previsto (R$)')
     closed_value = models.DecimalField(max_digits=12, decimal_places=2, blank=True, null=True, verbose_name='Valor Fechado Real (R$)')
     commission_rate = models.DecimalField(max_digits=5, decimal_places=2, blank=True, null=True, verbose_name='Taxa de Comissão Efetiva (%)')
+    closed_property = models.ForeignKey(
+        Property,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='closed_leads',
+        verbose_name='Imóvel Fechado (Vendido/Alugado)',
+    )
+    closing_notes = models.TextField(
+        blank=True,
+        default='',
+        db_default='',
+        verbose_name='Observação de Fechamento',
+    )
     preferred_location = models.CharField(max_length=255, blank=True, null=True, verbose_name='Bairro / Região de Busca')
     
     # Imóveis do catálogo que o lead demonstrou interesse
@@ -124,6 +147,26 @@ class PropertyLead(models.Model):
             models.Index(fields=['agent', 'status', 'created_at'], name='lead_agent_status_idx'),
             models.Index(fields=['status', 'closed_at'], name='lead_status_closed_idx'),
         ]
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        if self.organization_id is None and (
+            update_fields is None
+            or 'organization' in update_fields
+            or 'organization_id' in update_fields
+        ):
+            org_id = _resolve_user_org_id(self.agent_id)
+            if org_id is None and self.client_id:
+                org_id = (
+                    Person.objects.filter(pk=self.client_id, organization_id__isnull=False)
+                    .values_list('organization_id', flat=True)
+                    .first()
+                )
+            if org_id is not None:
+                self.organization_id = org_id
+            else:
+                self.organization = get_or_create_default_organization()
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.title} - {self.client.name} (R$ {self.budget})"

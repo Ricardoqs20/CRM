@@ -5,6 +5,7 @@ from django.utils import timezone
 from core.utils import format_whatsapp_phone
 from .leads import PropertyLead
 from .properties import Property
+from .users import Organization, _resolve_user_org_id, get_or_create_default_organization
 
 class PropertyVisit(models.Model):
     """Gestão de Visitas a Imóveis, Controle de Chaves e Feedback"""
@@ -36,6 +37,14 @@ class PropertyVisit(models.Model):
         ('failed', 'Falha transitória (aguardando retentativa)'),
     ]
 
+    organization = models.ForeignKey(
+        Organization,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='visits',
+        verbose_name='Organização',
+    )
     lead = models.ForeignKey(PropertyLead, on_delete=models.CASCADE, related_name='visits', verbose_name='Lead / Cliente')
     visit_property = models.ForeignKey(Property, on_delete=models.PROTECT, related_name='visits', verbose_name='Imóvel a Visitar')
     agent = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='visits_conducted', verbose_name='Corretor Acompanhante')
@@ -148,6 +157,30 @@ class PropertyVisit(models.Model):
                     'google_sync_next_retry_at',
                 })
                 kwargs['update_fields'] = list(uf)
+        if self.organization_id is None and (
+            update_fields is None
+            or 'organization' in update_fields
+            or 'organization_id' in update_fields
+        ):
+            org_id = None
+            if self.lead_id:
+                org_id = (
+                    PropertyLead.objects.filter(pk=self.lead_id, organization_id__isnull=False)
+                    .values_list('organization_id', flat=True)
+                    .first()
+                )
+            if org_id is None and self.visit_property_id:
+                org_id = (
+                    Property.objects.filter(pk=self.visit_property_id, organization_id__isnull=False)
+                    .values_list('organization_id', flat=True)
+                    .first()
+                )
+            if org_id is None:
+                org_id = _resolve_user_org_id(self.agent_id)
+            if org_id is not None:
+                self.organization_id = org_id
+            else:
+                self.organization = get_or_create_default_organization()
         super().save(*args, **kwargs)
 
     def __str__(self):

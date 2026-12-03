@@ -59,6 +59,7 @@ from .models import (
     Person,
     Pipeline,
     Property,
+    PropertyCodeSequence,
     PropertyDeletionBlockedError,
     PropertyImage,
     PropertyKeyCustody,
@@ -85,16 +86,26 @@ from .security import (
     can_edit_whatsapp_template,
     can_view_property,
     can_view_property_commission,
+    can_view_whatsapp_template,
     can_withdraw_property_key,
+    filter_queryset_by_organization,
     find_person_by_phone,
+    get_accessible_leads_qs,
     get_accessible_persons_qs,
     get_accessible_properties_qs,
+    get_accessible_tasks_qs,
+    get_accessible_visits_qs,
+    get_accessible_whatsapp_templates_qs,
+    get_organization_users_qs,
     get_permitted_owners_qs,
     get_ranking_visible_users_qs,
     get_safe_redirect_url,
+    get_user_organization,
+    get_user_organization_id,
     get_user_team_id,
     get_visible_properties_for_user,
     IsApprovedUser,
+    is_same_organization,
     is_user_approved,
     is_user_manager,
     log_security_event,
@@ -112,7 +123,10 @@ from .serializers import (
 from .services.lead_router import assign_lead_smart
 from .services.lead_transitions import (
     LeadTransitionError,
+    _resolve_property_default_price,
     advance_lead_to_visit_stage_if_open,
+    confirm_lead_sale,
+    reopen_closed_lead,
     sync_lead_initial_stage_state,
     transition_lead_stage,
 )
@@ -150,6 +164,9 @@ class PersonViewSet(viewsets.ModelViewSet):
         extra = {
             'lgpd_revoked_at': None,
         }
+        user_org_id = get_user_organization_id(self.request.user)
+        if user_org_id is not None:
+            extra['organization_id'] = user_org_id
         if not is_user_manager(self.request.user):
             extra['assigned_agent'] = self.request.user
         lgpd_consent = bool(serializer.validated_data.get('lgpd_consent', False))
@@ -281,9 +298,11 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = PropertyLead.objects.all()
-        if not is_user_manager(user):
-            qs = qs.filter(agent=user)
+        qs = get_accessible_leads_qs(user)
+        if self.action == 'list':
+            raw_show_closed = (self.request.GET.get('show_closed') or '').strip().lower()
+            if raw_show_closed not in ('1', 'true', 'yes', 'on'):
+                qs = qs.exclude(status='won')
 
         visible_props_qs = (
             get_visible_properties_for_user(user)
@@ -291,17 +310,23 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
             .prefetch_related('images')
         )
         return (
-            qs.select_related('client', 'pipeline', 'stage', 'agent')
+            qs.select_related('client', 'pipeline', 'stage', 'agent', 'closed_property')
             .prefetch_related(Prefetch('interested_properties', queryset=visible_props_qs))
             .order_by('-created_at', '-id')
         )
 
     def perform_create(self, serializer):
         save_kwargs = {}
+        user_org_id = get_user_organization_id(self.request.user)
+        if user_org_id is not None:
+            save_kwargs['organization_id'] = user_org_id
+        client = serializer.validated_data.get('client')
+        if client is not None and not can_access_person(self.request.user, client):
+            raise PermissionDenied('Você não tem permissão para vincular este contato.')
+        requested_agent = serializer.validated_data.get('agent')
+        if requested_agent is not None and not is_same_organization(self.request.user, requested_agent):
+            raise PermissionDenied('Não é permitido atribuir lead para corretor de outra organização.')
         if not is_user_manager(self.request.user):
-            client = serializer.validated_data.get('client')
-            if client is not None and not can_access_person(self.request.user, client):
-                raise PermissionDenied('Você não tem permissão para vincular este contato.')
             save_kwargs['agent'] = self.request.user
         with transaction.atomic():
             lead = serializer.save(**save_kwargs)
@@ -320,15 +345,21 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
                 )
             except PropertyLead.DoesNotExist as exc:
                 raise NotFound('Lead não encontrado.') from exc
+            if not can_access_lead(self.request.user, locked_lead):
+                raise PermissionDenied('Este lead não pertence mais à sua organização/carteira.')
             old_stage_id = locked_lead.stage_id
             validated = dict(serializer.validated_data)
+
+            client = validated.get('client')
+            if client is not None and not can_access_person(self.request.user, client):
+                raise PermissionDenied('Você não tem permissão para vincular este contato.')
+            if 'agent' in validated and validated['agent'] is not None:
+                if not is_same_organization(self.request.user, validated['agent']):
+                    raise PermissionDenied('Não é permitido transferir lead para corretor de outra organização.')
 
             if not is_user_manager(self.request.user):
                 if locked_lead.agent_id != self.request.user.id:
                     raise PermissionDenied('Este lead não pertence mais à sua carteira.')
-                client = validated.get('client')
-                if client is not None and not can_access_person(self.request.user, client):
-                    raise PermissionDenied('Você não tem permissão para vincular este contato.')
                 if 'agent' in validated:
                     requested_agent = validated['agent']
                     if requested_agent is None or requested_agent.id != self.request.user.id:
@@ -432,7 +463,7 @@ class PropertyLeadViewSet(viewsets.ModelViewSet):
                 locked_lead = PropertyLead.objects.select_for_update(of=('self',)).get(pk=instance.pk)
             except PropertyLead.DoesNotExist as exc:
                 raise NotFound('Lead não encontrado.') from exc
-            if not is_user_manager(self.request.user) and locked_lead.agent_id != self.request.user.id:
+            if not can_access_lead(self.request.user, locked_lead):
                 raise PermissionDenied('Este lead não pertence mais à sua carteira.')
             locked_lead.delete()
 
@@ -529,36 +560,29 @@ class PropertyViewSet(viewsets.ModelViewSet):
         )
 
     def perform_create(self, serializer):
-        raw_code = (serializer.validated_data.get('code') or '').strip()
         save_kwargs = {}
+        user_org_id = get_user_organization_id(self.request.user)
+        if user_org_id is not None:
+            save_kwargs['organization_id'] = user_org_id
         if not is_user_manager(self.request.user):
             save_kwargs['captured_by'] = self.request.user
 
-        if not raw_code:
-            prop_type = serializer.validated_data.get('property_type', 'apartment')
-            prefix = Property.get_prefix_for_type(prop_type)
-            max_attempts = 12
-            for attempt in range(max_attempts):
-                candidate = (
-                    Property.get_next_code_for_prefix(prefix)
-                    if attempt < max_attempts - 2
-                    else _generate_unique_property_code(prefix)
-                )
-                try:
-                    with transaction.atomic():
-                        serializer.save(code=candidate, **save_kwargs)
-                    return
-                except IntegrityError:
-                    continue
-            raise ConflictAPIException({'code': 'Conflito concorrente ao gerar código automático de imóvel.'})
-
-        try:
-            with transaction.atomic():
-                serializer.save(code=raw_code, **save_kwargs)
-        except IntegrityError as exc:
-            raise ConflictAPIException(
-                {'code': f'Já existe outro imóvel cadastrado com o código "{raw_code}".'}
-            ) from exc
+        prop_type = serializer.validated_data.get('property_type', 'apartment')
+        prefix = Property.get_prefix_for_type(prop_type)
+        max_attempts = 12
+        for attempt in range(max_attempts):
+            candidate = (
+                PropertyCodeSequence.allocate_next_code(user_org_id, prefix)
+                if attempt < max_attempts - 2
+                else _generate_unique_property_code(prefix, organization_id=user_org_id)
+            )
+            try:
+                with transaction.atomic():
+                    serializer.save(code=candidate, **save_kwargs)
+                return
+            except IntegrityError:
+                continue
+        raise ConflictAPIException({'code': 'Conflito concorrente ao gerar código automático de imóvel.'})
 
     def perform_update(self, serializer):
         with transaction.atomic():
@@ -659,12 +683,15 @@ def _parse_optional_positive_int(raw_value, field_label: str = 'ID') -> int | No
     return int(s)
 
 
-def _generate_unique_property_code(prefix: str) -> str:
-    """Gera código de fallback único sem poluir a sequência numérica do prefixo."""
-    clean_prefix = re.sub(r'[^A-Z]', '', str(prefix or '').strip().upper())[:4] or 'AP'
+def _generate_unique_property_code(prefix: str, organization_id: int | None = None) -> str:
+    """Gera código de fallback único escopado à Organização sem poluir a sequência numérica do prefixo."""
+    clean_prefix = PropertyCodeSequence.normalize_prefix(prefix)
     for _ in range(10):
         candidate = f"{clean_prefix}-R{secrets.token_hex(3).upper()}"
-        if not Property.objects.filter(code__iexact=candidate).exists():
+        qs = Property.objects.filter(code__iexact=candidate)
+        if organization_id is not None:
+            qs = qs.filter(organization_id=organization_id)
+        if not qs.exists():
             return candidate
     return f"{clean_prefix}-R{uuid.uuid4().hex[:8].upper()}"
 
@@ -680,7 +707,6 @@ def _parse_property_form(request, owners_qs, valid_statuses, *, current_prop=Non
         if tab not in error_tabs:
             error_tabs.append(tab)
 
-    raw_code = (post.get('code') or '').strip()
     title = (post.get('title') or '').strip()
     neighborhood = (post.get('neighborhood') or '').strip()
 
@@ -699,27 +725,6 @@ def _parse_property_form(request, owners_qs, valid_statuses, *, current_prop=Non
     if not raw_prefix:
         raw_prefix = Property.get_prefix_for_type(property_type)
     code_prefix = ''.join(ch for ch in raw_prefix if ch.isascii() and ch.isalpha())[:4] or 'AP'
-
-    is_auto_code = (current_prop is None) and (
-        (post.get('code_mode') or '').strip().lower() == 'auto'
-        or post.get('auto_code') == '1'
-        or not raw_code
-    )
-    if is_auto_code:
-        if not raw_code or Property.objects.filter(code__iexact=raw_code).exists():
-            code = Property.get_next_code_for_prefix(code_prefix)
-        else:
-            code = raw_code
-    elif raw_code:
-        code = raw_code
-        dup_qs = Property.objects.filter(code__iexact=code)
-        if current_prop is not None:
-            dup_qs = dup_qs.exclude(pk=current_prop.pk)
-        if dup_qs.exists():
-            _add_error(f'Já existe outro imóvel cadastrado com o código "{code}".', 'basic')
-    else:
-        code = ''
-        _add_error('O código de referência do imóvel é obrigatório.', 'basic')
 
     if not title:
         _add_error('O título do anúncio é obrigatório.', 'basic')
@@ -873,7 +878,6 @@ def _parse_property_form(request, owners_qs, valid_statuses, *, current_prop=Non
     active_tab = error_tabs[0] if error_tabs else ((post.get('active_tab') or 'basic').strip() or 'basic')
 
     cleaned = {
-        'code': code,
         'title': title,
         'description': post.get('description', ''),
         'observations': observations_val,
@@ -919,10 +923,7 @@ def _parse_property_form(request, owners_qs, valid_statuses, *, current_prop=Non
     }
 
     form_values = {
-        'code': post.get('code', ''),
         'code_prefix': code_prefix,
-        'code_mode': 'auto' if is_auto_code else 'manual',
-        'auto_code': '1' if is_auto_code else '0',
         'title': post.get('title', ''),
         'description': post.get('description', ''),
         'observations': observations_val,
@@ -980,6 +981,7 @@ def _build_property_form_context(
     form_values=None,
     active_tab=None,
     error_tabs=None,
+    organization_id=None,
 ):
     """Monta o contexto completo para o formulário de criação/edição de imóveis."""
     if form_values is not None:
@@ -1039,7 +1041,11 @@ def _build_property_form_context(
 
     selected_extra_features = list(dict.fromkeys(str(item).strip() for item in extra_src if str(item or '').strip()))
     selected_external_features = list(dict.fromkeys(str(item).strip() for item in ext_src if str(item or '').strip()))
-    suggested_code = Property.get_next_code_for_prefix(selected_prefix) if prop is None else ''
+    suggested_code = (
+        Property.get_next_code_for_prefix(selected_prefix, organization=organization_id)
+        if prop is None
+        else ''
+    )
 
     resolved_error_tabs = (
         list(error_tabs)
@@ -1167,16 +1173,17 @@ def kanban_view(request):
     offset = (page - 1) * per_stage
     agent_id = str(agent_pk) if agent_pk is not None else ''
     transaction_type = request.GET.get('transaction_type', '').strip()
+    show_closed = (request.GET.get('show_closed') or '').strip().lower() in ('1', 'true', 'yes', 'on')
 
+    leads_scope_qs = get_accessible_leads_qs(request.user)
+    active_leads_qs = leads_scope_qs.exclude(status='won')
     lead_filter = Q()
     if q:
         lead_filter &= (Q(title__icontains=q) | Q(client__name__icontains=q) | Q(client__phone__icontains=q))
     if transaction_type:
         lead_filter &= Q(transaction_type=transaction_type)
 
-    if not user_is_mgr:
-        lead_filter &= Q(agent=request.user)
-    elif agent_pk is not None:
+    if user_is_mgr and agent_pk is not None:
         lead_filter &= Q(agent_id=agent_pk)
 
     if target_stage_id is not None and request.headers.get('HX-Request'):
@@ -1184,7 +1191,7 @@ def kanban_view(request):
         if target_stage is None:
             return HttpResponseBadRequest('Etapa inválida para este funil.')
 
-        agg = PropertyLead.objects.filter(lead_filter, stage_id=target_stage.id).aggregate(
+        agg = active_leads_qs.filter(lead_filter, stage_id=target_stage.id).aggregate(
             total_count=Count('id'),
             total_budget=Sum('budget'),
         )
@@ -1192,7 +1199,7 @@ def kanban_view(request):
         total_budget = agg.get('total_budget') or Decimal('0.00')
         if total_count > 0 and offset < total_count:
             page_leads = list(
-                PropertyLead.objects.filter(lead_filter, stage_id=target_stage.id)
+                active_leads_qs.filter(lead_filter, stage_id=target_stage.id)
                 .select_related('client', 'agent')
                 .order_by('-created_at', '-id')[offset:offset + per_stage]
             )
@@ -1206,11 +1213,18 @@ def kanban_view(request):
         target_stage.next_page = (page + 1) if target_stage.has_more_leads else None
         target_stage.remaining_count = max(0, total_count - (offset + len(page_leads)))
 
+        won_stage_id_ctx = (
+            Stage.objects.filter(pipeline=pipeline, stage_type='won')
+            .order_by('order', 'id')
+            .values_list('id', flat=True)
+            .first()
+        )
         return render(
             request,
             'kanban/partials/stage_cards.html',
             {
                 'stage': target_stage,
+                'won_stage_id': won_stage_id_ctx,
                 'q': q,
                 'current_agent': agent_id,
                 'current_trans': transaction_type,
@@ -1220,45 +1234,61 @@ def kanban_view(request):
         )
 
     stages = list(Stage.objects.filter(pipeline=pipeline).order_by('order', 'id')) if pipeline else []
-    stage_totals_map = {}
-    if stages:
-        stage_ids = [stg.id for stg in stages]
-        totals_rows = (
-            PropertyLead.objects.filter(lead_filter, stage_id__in=stage_ids)
-            .values('stage_id')
-            .annotate(total_count=Count('id'), total_budget=Sum('budget'))
+    won_stage_obj = next((stg for stg in stages if stg.stage_type == 'won'), None)
+    won_stage_id = won_stage_obj.id if won_stage_obj is not None else None
+    closed_sales_count = leads_scope_qs.filter(status='won').count()
+    closed_leads = []
+
+    if show_closed:
+        closed_leads = list(
+            leads_scope_qs.filter(lead_filter, status='won')
+            .select_related('client', 'agent', 'closed_property', 'stage')
+            .order_by('-closed_at', '-id')[:100]
         )
-        stage_totals_map = {
-            row['stage_id']: (
-                int(row['total_count'] or 0),
-                row['total_budget'] or Decimal('0.00'),
+    else:
+        stage_totals_map = {}
+        if stages:
+            stage_ids = [stg.id for stg in stages]
+            totals_rows = (
+                active_leads_qs.filter(lead_filter, stage_id__in=stage_ids)
+                .values('stage_id')
+                .annotate(total_count=Count('id'), total_budget=Sum('budget'))
             )
-            for row in totals_rows
-        }
+            stage_totals_map = {
+                row['stage_id']: (
+                    int(row['total_count'] or 0),
+                    row['total_budget'] or Decimal('0.00'),
+                )
+                for row in totals_rows
+            }
 
-    for stg in stages:
-        total_count, total_budget = stage_totals_map.get(stg.id, (0, Decimal('0.00')))
-        if total_count > 0 and offset < total_count:
-            page_leads = list(
-                PropertyLead.objects.filter(lead_filter, stage_id=stg.id)
-                .select_related('client', 'agent')
-                .order_by('-created_at', '-id')[offset:offset + per_stage]
-            )
-        else:
-            page_leads = []
+        for stg in stages:
+            total_count, total_budget = stage_totals_map.get(stg.id, (0, Decimal('0.00')))
+            if total_count > 0 and offset < total_count:
+                page_leads = list(
+                    active_leads_qs.filter(lead_filter, stage_id=stg.id)
+                    .select_related('client', 'agent')
+                    .order_by('-created_at', '-id')[offset:offset + per_stage]
+                )
+            else:
+                page_leads = []
 
-        stg.filtered_leads = page_leads
-        stg.filtered_count = total_count
-        stg.filtered_total_budget = total_budget
-        stg.has_more_leads = (offset + len(page_leads)) < total_count
-        stg.next_page = (page + 1) if stg.has_more_leads else None
-        stg.remaining_count = max(0, total_count - (offset + len(page_leads)))
+            stg.filtered_leads = page_leads
+            stg.filtered_count = total_count
+            stg.filtered_total_budget = total_budget
+            stg.has_more_leads = (offset + len(page_leads)) < total_count
+            stg.next_page = (page + 1) if stg.has_more_leads else None
+            stg.remaining_count = max(0, total_count - (offset + len(page_leads)))
 
-    agents = User.objects.filter(is_active=True).order_by('first_name', 'username')
+    agents = get_organization_users_qs(request.user).order_by('first_name', 'username')
 
     context = {
         'pipeline': pipeline,
         'stages': stages,
+        'won_stage_id': won_stage_id,
+        'show_closed': show_closed,
+        'closed_leads': closed_leads,
+        'closed_sales_count': closed_sales_count,
         'agents': agents,
         'q': q,
         'current_agent': agent_id,
@@ -1280,7 +1310,7 @@ def kanban_view(request):
 def lead_detail_drawer_view(request, pk):
     """Carrega o conteúdo da gaveta lateral da Visão 360° do Lead com Match de Imóveis, Visitas e Tarefas"""
     lead = get_object_or_404(
-        PropertyLead.objects.select_related('client', 'client__preferences', 'stage', 'agent', 'pipeline')
+        PropertyLead.objects.select_related('client', 'client__preferences', 'stage', 'agent', 'pipeline', 'closed_property')
                             .prefetch_related(
                                 'interested_properties',
                                 'interactions__user',
@@ -1308,14 +1338,14 @@ def lead_detail_drawer_view(request, pk):
     all_properties = visible_properties_qs.filter(status__in=['available', 'draft', 'reserved']).order_by('code')
     linked_properties = list(lead.interested_properties.filter(pk__in=visible_properties_qs.values('pk')))
 
-    tpl_qs = WhatsAppTemplate.objects.filter(is_active=True)
-    if not user_is_mgr:
-        tpl_qs = tpl_qs.filter(Q(is_global=True) | Q(created_by=request.user))
+    tpl_qs = get_accessible_whatsapp_templates_qs(request.user).filter(is_active=True)
     active_templates = tpl_qs.order_by('category', 'title')
+    won_stage_obj = next((stg for stg in stages if stg.stage_type == 'won'), None)
 
     return render(request, 'kanban/partials/lead_drawer.html', {
         'lead': lead,
         'stages': stages,
+        'won_stage_id': won_stage_obj.id if won_stage_obj else None,
         'matching_properties': matching_properties,
         'all_properties': all_properties,
         'linked_properties': linked_properties,
@@ -1472,9 +1502,7 @@ def lead_move_stage_view(request, pk):
         return JsonResponse({'success': False, 'error': str(exc)}, status=exc.status_code)
 
     pipeline_ref = new_stage.pipeline or lead.pipeline
-    scope_qs = PropertyLead.objects.filter(pipeline=pipeline_ref)
-    if not is_user_manager(request.user):
-        scope_qs = scope_qs.filter(agent=request.user)
+    scope_qs = get_accessible_leads_qs(request.user).exclude(status='won').filter(pipeline=pipeline_ref)
 
     stage_aggs = {
         row['stage_id']: row
@@ -1502,6 +1530,234 @@ def lead_move_stage_view(request, pk):
         'columns': columns,
         'close_drawer': True,
     })
+
+
+@login_required(login_url='crm_login')
+def lead_close_data_view(request, pk):
+    """Retorna dados iniciais (imóveis disponíveis na Organização, valor sugerido, comissão e data) para o modal Confirmar Venda."""
+    lead = get_object_or_404(
+        PropertyLead.objects.select_related('client', 'pipeline', 'stage'),
+        pk=pk,
+    )
+    if not can_access_lead(request.user, lead):
+        log_security_event(
+            action='unauthorized_access',
+            target=f'PropertyLead #{pk}',
+            details='Tentativa bloqueada de leitura dos dados de fechamento de lead fora da carteira.',
+            request=request,
+        )
+        raise Http404('Lead não encontrado na sua carteira.')
+
+    visible_props_qs = (
+        get_visible_properties_for_user(request.user)
+        .filter(status__in=['available', 'draft', 'reserved'])
+        .order_by('code')
+    )
+    linked_ids = set(
+        lead.interested_properties.filter(pk__in=visible_props_qs.values('pk')).values_list('id', flat=True)
+    )
+    all_available = list(visible_props_qs)
+    ordered_props = [p for p in all_available if p.id in linked_ids] + [
+        p for p in all_available if p.id not in linked_ids
+    ]
+
+    properties_payload = []
+    for p in ordered_props:
+        price_dec = _resolve_property_default_price(p, lead.transaction_type)
+        comm_str = (
+            str(p.agreed_commission_rate)
+            if (p.agreed_commission_rate is not None and can_view_property_commission(request.user, p))
+            else ''
+        )
+        properties_payload.append({
+            'id': p.id,
+            'code': p.code,
+            'title': p.title,
+            'neighborhood': p.neighborhood,
+            'price': float(price_dec),
+            'price_brl': format_brl(price_dec) if price_dec > 0 else '',
+            'commission_rate': comm_str,
+            'is_linked': p.id in linked_ids,
+        })
+
+    default_prop = next((item for item in properties_payload if item['is_linked']), None)
+    if default_prop and default_prop['price'] > 0:
+        default_value_dec = Decimal(str(default_prop['price']))
+    else:
+        default_value_dec = lead.budget or Decimal('0.00')
+
+    default_comm = ''
+    if lead.commission_rate is not None:
+        default_comm = str(lead.commission_rate)
+    elif default_prop and default_prop['commission_rate']:
+        default_comm = default_prop['commission_rate']
+
+    won_stage_id = (
+        Stage.objects.filter(pipeline_id=lead.pipeline_id, stage_type='won')
+        .order_by('order', 'id')
+        .values_list('id', flat=True)
+        .first()
+    )
+
+    return JsonResponse({
+        'lead_id': lead.id,
+        'lead_title': lead.title,
+        'client_name': lead.client.name if lead.client_id else '',
+        'transaction_type': lead.transaction_type,
+        'status': lead.status,
+        'won_stage_id': won_stage_id,
+        'default_property_id': default_prop['id'] if default_prop else '',
+        'default_closed_value': float(default_value_dec),
+        'default_closed_value_brl': format_brl(default_value_dec) if default_value_dec > 0 else '',
+        'default_commission_rate': default_comm,
+        'default_closed_date': timezone.localdate().isoformat(),
+        'properties': properties_payload,
+    })
+
+
+@login_required(login_url='crm_login')
+@require_POST
+def lead_confirm_sale_view(request, pk):
+    """Confirma venda fechada de forma atômica, atualiza imóvel/Dashboard e remove comprador do funil ativo."""
+    lead = get_object_or_404(
+        PropertyLead.objects.select_related('pipeline', 'stage', 'client'),
+        pk=pk,
+    )
+
+    content_type = (request.content_type or '').lower()
+    raw_body = request.body.decode('utf-8', errors='ignore').strip() if request.body else ''
+    if 'application/json' in content_type or raw_body.startswith('{'):
+        try:
+            data = json.loads(raw_body) if raw_body else {}
+        except json.JSONDecodeError:
+            return JsonResponse({'success': False, 'error': 'Payload JSON inválido.'}, status=400)
+    else:
+        data = request.POST
+
+    raw_prop_id = data.get('property_id')
+    raw_closed_value = data.get('closed_value')
+    raw_comm = data.get('commission_rate')
+    raw_closed_date = data.get('closed_date') or data.get('closed_at')
+    closing_notes = str(data.get('closing_notes') or '').strip()
+    raw_stage_id = data.get('stage_id')
+
+    try:
+        closed_value = (
+            parse_brl_decimal(raw_closed_value, strict=True)
+            if raw_closed_value not in (None, '')
+            else None
+        )
+        commission_rate = (
+            parse_brl_decimal(raw_comm, strict=True)
+            if raw_comm not in (None, '')
+            else None
+        )
+    except ValueError:
+        return JsonResponse(
+            {'success': False, 'error': 'Valor final da venda ou taxa de comissão inválidos.'},
+            status=400,
+        )
+
+    target_stage = None
+    if raw_stage_id not in (None, ''):
+        try:
+            target_stage = Stage.objects.get(pk=int(raw_stage_id))
+        except (TypeError, ValueError, Stage.DoesNotExist):
+            return JsonResponse({'success': False, 'error': 'Etapa de destino inválida.'}, status=400)
+
+    try:
+        updated_lead = confirm_lead_sale(
+            lead,
+            user=request.user,
+            property_id=raw_prop_id,
+            closed_value=closed_value,
+            closed_at=raw_closed_date,
+            commission_rate=commission_rate,
+            closing_notes=closing_notes,
+            target_stage=target_stage,
+            request=request,
+        )
+    except LeadTransitionError as exc:
+        return JsonResponse({'success': False, 'error': str(exc)}, status=exc.status_code)
+
+    pipeline_ref = updated_lead.pipeline
+    scope_qs = get_accessible_leads_qs(request.user)
+    active_qs = scope_qs.exclude(status='won').filter(pipeline=pipeline_ref)
+    stage_aggs = {
+        row['stage_id']: row
+        for row in active_qs.values('stage_id').annotate(count=Count('id'), total_budget=Sum('budget'))
+    }
+    columns = {}
+    for stg_id in Stage.objects.filter(pipeline=pipeline_ref).values_list('id', flat=True):
+        agg = stage_aggs.get(stg_id, {})
+        total_val = agg.get('total_budget') or Decimal('0.00')
+        columns[str(stg_id)] = {
+            'count': agg.get('count', 0) or 0,
+            'total_budget': float(total_val),
+            'total_budget_brl': format_brl(total_val),
+        }
+
+    closed_sales_count = scope_qs.filter(status='won').count()
+    return JsonResponse({
+        'success': True,
+        'lead_id': updated_lead.id,
+        'status': updated_lead.status,
+        'stage_id': updated_lead.stage_id,
+        'closed_value': str(updated_lead.closed_value),
+        'closed_property_id': updated_lead.closed_property_id,
+        'closed_sales_count': closed_sales_count,
+        'columns': columns,
+        'close_drawer': True,
+    })
+
+
+@login_required(login_url='crm_login')
+@require_POST
+def lead_reopen_sale_view(request, pk):
+    """Estorna/reabre uma venda fechada (restrito a owner/manager da mesma Organization)."""
+    lead = get_object_or_404(
+        PropertyLead.objects.select_related('pipeline', 'stage', 'closed_property'),
+        pk=pk,
+    )
+
+    content_type = (request.content_type or '').lower()
+    raw_body = request.body.decode('utf-8', errors='ignore').strip() if request.body else ''
+    if 'application/json' in content_type or raw_body.startswith('{'):
+        try:
+            data = json.loads(raw_body) if raw_body else {}
+        except json.JSONDecodeError:
+            return JsonResponse({'success': False, 'error': 'Payload JSON inválido.'}, status=400)
+    else:
+        data = request.POST
+
+    reason = str(data.get('reason') or '').strip()
+    wants_json = (
+        'application/json' in (request.headers.get('Accept') or '').lower()
+        or 'application/json' in content_type
+        or request.headers.get('X-Requested-With') == 'XMLHttpRequest'
+    )
+
+    try:
+        reopened = reopen_closed_lead(lead, user=request.user, reason=reason, request=request)
+    except LeadTransitionError as exc:
+        if wants_json:
+            return JsonResponse({'success': False, 'error': str(exc)}, status=exc.status_code)
+        if exc.status_code == 403:
+            return HttpResponseForbidden(str(exc))
+        messages.error(request, str(exc))
+        return redirect(f"{reverse('kanban')}?show_closed=1")
+
+    if wants_json:
+        return JsonResponse({
+            'success': True,
+            'lead_id': reopened.id,
+            'status': reopened.status,
+            'stage_id': reopened.stage_id,
+            'stage_name': reopened.stage.name,
+        })
+
+    messages.success(request, f'Venda de "{reopened.client.name}" estornada e reaberta para {reopened.stage.name}.')
+    return redirect(f"{reverse('kanban')}?show_closed=1")
 
 
 @login_required(login_url='crm_login')
@@ -1590,12 +1846,14 @@ def lead_quick_create_view(request):
                 messages.error(request, 'Pipeline ou etapa inicial não configurados.')
                 return redirect('kanban')
 
+            user_org_id = get_user_organization_id(request.user)
             client = find_person_by_phone(client_phone, queryset=get_accessible_persons_qs(request.user))
             if client is None:
                 client = Person.objects.create(
                     phone=normalized_phone or f"sem-fone-{uuid.uuid4().hex[:8]}",
                     name=client_name,
                     client_type='buyer' if transaction_type == 'buy' else 'renter',
+                    organization_id=user_org_id,
                     assigned_agent=request.user,
                     lgpd_consent=False,
                     lgpd_consent_at=None,
@@ -1604,6 +1862,7 @@ def lead_quick_create_view(request):
 
             lead = PropertyLead.objects.create(
                 title=title,
+                organization_id=user_org_id,
                 client=client,
                 pipeline=pipeline,
                 stage=first_stage,
@@ -1644,6 +1903,8 @@ def lead_anonymize_lgpd_view(request, pk):
         return HttpResponseForbidden('Acesso restrito a administradores/gestores.')
 
     lead = get_object_or_404(PropertyLead.objects.select_related('client'), pk=pk)
+    if not can_access_lead(request.user, lead):
+        raise Http404("Lead não encontrado na sua organização/carteira.")
     anonymize_person_lgpd(lead.client, actor=request.user, request=request)
     ext_status = getattr(lead.client, '_lgpd_external_status', None)
     if ext_status and (ext_status.get('status') == 'pending_external_cleanup' or ext_status.get('pending')):
@@ -1663,14 +1924,15 @@ def lead_anonymize_lgpd_view(request, pk):
 
 @login_required(login_url='crm_login')
 def property_next_code_view(request):
-    """Retorna o próximo código sequencial disponível para o prefixo ou tipo informado."""
+    """Retorna a prévia do próximo código sequencial da Organização para o prefixo ou tipo informado."""
     raw_prefix = (request.GET.get('prefix') or '').strip().upper()
     if not raw_prefix:
         raw_prefix = Property.get_prefix_for_type(request.GET.get('property_type', 'apartment'))
-    clean_prefix = ''.join(ch for ch in raw_prefix if ch.isascii() and ch.isalpha())[:4] or 'AP'
+    clean_prefix = PropertyCodeSequence.normalize_prefix(raw_prefix)
+    user_org_id = get_user_organization_id(request.user)
     return JsonResponse({
         'prefix': clean_prefix,
-        'code': Property.get_next_code_for_prefix(clean_prefix),
+        'code': Property.get_next_code_for_prefix(clean_prefix, organization=user_org_id),
     })
 
 
@@ -1794,9 +2056,10 @@ def _get_permitted_owners_qs(user, current_owner_id=None):
 
 @login_required(login_url='crm_login')
 def property_create_view(request):
-    """Cadastro Completo de Imóvel"""
+    """Cadastro Completo de Imóvel (código gerado 100% automaticamente por Organização)"""
     owners_qs = _get_permitted_owners_qs(request.user)
     valid_statuses = dict(Property.STATUS_CHOICES)
+    user_org_id = get_user_organization_id(request.user)
 
     if request.method == 'POST':
         cleaned, form_values, errors = _parse_property_form(
@@ -1813,39 +2076,42 @@ def property_create_view(request):
                     prop=None,
                     form_errors=errors,
                     form_values=form_values,
+                    organization_id=user_org_id,
                 ),
                 status=400,
             )
 
-        is_auto_code = (
-            (request.POST.get('code_mode') or '').strip().lower() == 'auto'
-            or request.POST.get('auto_code') == '1'
-            or not (request.POST.get('code') or '').strip()
+        raw_prefix = (request.POST.get('code_prefix') or '').strip().upper()
+        code_prefix = (
+            PropertyCodeSequence.normalize_prefix(raw_prefix)
+            if raw_prefix
+            else Property.get_prefix_for_type(cleaned['property_type'])
         )
-        code_prefix = (request.POST.get('code_prefix') or Property.get_prefix_for_type(cleaned['property_type'])).strip().upper()
         images = request.FILES.getlist('images')
         saved_files_in_tx: list[tuple[object, str]] = []
 
         try:
             with transaction.atomic():
                 prop = None
-                max_attempts = 12 if is_auto_code else 1
+                max_attempts = 12
                 for attempt in range(max_attempts):
+                    candidate_code = (
+                        PropertyCodeSequence.allocate_next_code(user_org_id, code_prefix)
+                        if attempt < max_attempts - 2
+                        else _generate_unique_property_code(code_prefix, organization_id=user_org_id)
+                    )
                     try:
                         with transaction.atomic():
                             prop = Property.objects.create(
                                 **cleaned,
+                                code=candidate_code,
+                                organization_id=user_org_id,
                                 captured_by=request.user,
                             )
                         break
                     except IntegrityError:
-                        if not is_auto_code or attempt == max_attempts - 1:
+                        if attempt == max_attempts - 1:
                             raise
-                        if attempt + 1 < max_attempts - 2:
-                            cleaned['code'] = Property.get_next_code_for_prefix(code_prefix)
-                        else:
-                            cleaned['code'] = _generate_unique_property_code(code_prefix)
-                        form_values['code'] = cleaned['code']
 
                 for idx, img_file in enumerate(images):
                     pimg = PropertyImage.objects.create(
@@ -1871,6 +2137,7 @@ def property_create_view(request):
                     form_values=form_values,
                     active_tab='media' if is_img_error else 'basic',
                     error_tabs=['media'] if is_img_error else ['basic'],
+                    organization_id=user_org_id,
                 ),
                 status=400,
             )
@@ -1885,7 +2152,7 @@ def property_create_view(request):
     return render(
         request,
         'properties/form.html',
-        _build_property_form_context(owners_qs, prop=None),
+        _build_property_form_context(owners_qs, prop=None, organization_id=user_org_id),
     )
 
 
@@ -1997,7 +2264,7 @@ def property_edit_view(request, pk):
 
                 update_fields = []
                 for field_name, field_val in cleaned.items():
-                    if field_name == 'captured_by':
+                    if field_name in ('captured_by', 'code'):
                         continue
                     setattr(locked_prop, field_name, field_val)
                     update_fields.append(field_name)
@@ -2097,6 +2364,7 @@ def property_quick_create_view(request):
             messages.error(request, str(exc))
             return redirect('property_list')
 
+        user_org_id = get_user_organization_id(request.user)
         with transaction.atomic():
             owner = None
             if owner_name or owner_phone:
@@ -2107,6 +2375,7 @@ def property_quick_create_view(request):
                         phone=normalized_owner_phone or f"sem-fone-{uuid.uuid4().hex[:8]}",
                         name=owner_name or 'Proprietário a Identificar',
                         client_type='owner',
+                        organization_id=user_org_id,
                         assigned_agent=request.user,
                         lgpd_consent=False,
                         lgpd_consent_at=None,
@@ -2119,7 +2388,7 @@ def property_quick_create_view(request):
 
             prop = None
             for _ in range(10):
-                auto_code = Property.get_next_code_for_prefix(prefix)
+                auto_code = PropertyCodeSequence.allocate_next_code(user_org_id, prefix)
                 try:
                     with transaction.atomic():
                         prop = Property.objects.create(
@@ -2134,6 +2403,7 @@ def property_quick_create_view(request):
                             parking_spaces=parking_spaces,
                             owner=owner,
                             status='draft',
+                            organization_id=user_org_id,
                             captured_by=request.user,
                         )
                     break
@@ -2177,14 +2447,12 @@ def visit_schedule_view(request):
 
     week_start_dt = timezone.make_aware(datetime.combine(week_start, datetime.min.time()))
     week_end_dt = timezone.make_aware(datetime.combine(week_end, datetime.max.time()))
-    visits_qs = PropertyVisit.objects.filter(
+    visits_qs = get_accessible_visits_qs(request.user).filter(
         scheduled_date__gte=week_start_dt,
         scheduled_date__lte=week_end_dt,
     ).select_related('lead', 'lead__client', 'visit_property', 'agent').order_by('scheduled_date')
 
-    if not user_is_mgr:
-        visits_qs = visits_qs.filter(Q(agent=request.user) | Q(lead__agent=request.user))
-    elif selected_agent_pk is not None:
+    if user_is_mgr and selected_agent_pk is not None:
         visits_qs = visits_qs.filter(agent_id=selected_agent_pk)
 
     weekday_names = ['Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado', 'Domingo']
@@ -2224,7 +2492,7 @@ def visit_schedule_view(request):
     total_birthdays_week = sum(len(d['birthdays']) for d in days_data)
     confirmed_visits_count = visits_qs.filter(status='confirmed').count()
 
-    keys_qs = PropertyVisit.objects.filter(key_status='with_agent').select_related('visit_property', 'agent', 'lead__client')
+    keys_qs = get_accessible_visits_qs(request.user).filter(key_status='with_agent').select_related('visit_property', 'agent', 'lead__client')
     if not user_is_mgr:
         keys_qs = keys_qs.filter(agent=request.user)
 
@@ -2232,10 +2500,8 @@ def visit_schedule_view(request):
     overdue_keys = [v for v in keys_qs if v.is_key_overdue]
     overdue_keys_count = len(overdue_keys)
 
-    agents = User.objects.filter(is_active=True).order_by('first_name', 'username')
-    leads_qs = PropertyLead.objects.filter(status='open').select_related('client')
-    if not user_is_mgr:
-        leads_qs = leads_qs.filter(agent=request.user)
+    agents = get_organization_users_qs(request.user).order_by('first_name', 'username')
+    leads_qs = get_accessible_leads_qs(request.user).filter(status='open').select_related('client')
     active_leads = leads_qs.order_by('-created_at')
     available_properties = get_visible_properties_for_user(request.user).filter(
         status__in=['available', 'reserved']
@@ -2302,7 +2568,7 @@ def visit_schedule_create_view(request):
             return HttpResponseForbidden('Você não tem permissão para agendar visita neste imóvel.')
 
         if is_user_manager(request.user) and agent_id:
-            agent = User.objects.filter(pk=agent_id).first() or request.user
+            agent = get_organization_users_qs(request.user).filter(pk=agent_id).first() or request.user
         else:
             agent = request.user
 
@@ -2666,7 +2932,7 @@ def _build_tasks_board_context(request, selected_category='', selected_agent='')
     end_of_today = now.replace(hour=23, minute=59, second=59, microsecond=999999)
     seven_days_later = end_of_today + timedelta(days=7)
 
-    base_qs = Activity.objects.select_related('lead', 'lead__client', 'related_property', 'assigned_to')
+    base_qs = get_accessible_tasks_qs(request.user).select_related('lead', 'lead__client', 'related_property', 'assigned_to')
 
     if not user_is_mgr:
         base_qs = base_qs.filter(assigned_to=request.user)
@@ -2718,10 +2984,8 @@ def task_list_view(request):
         selected_agent=selected_agent,
     )
 
-    agents = User.objects.filter(is_active=True).order_by('first_name', 'username')
-    leads_qs = PropertyLead.objects.filter(status='open').select_related('client')
-    if not user_is_mgr:
-        leads_qs = leads_qs.filter(agent=request.user)
+    agents = get_organization_users_qs(request.user).order_by('first_name', 'username')
+    leads_qs = get_accessible_leads_qs(request.user).filter(status='open').select_related('client')
     active_leads = leads_qs.order_by('-created_at')
     available_properties = get_visible_properties_for_user(request.user).filter(
         status__in=['available', 'reserved']
@@ -2790,7 +3054,7 @@ def task_create_view(request):
             return _invalid_task_input(str(exc))
 
         if is_user_manager(request.user) and assigned_to_id:
-            assigned_to = User.objects.filter(pk=assigned_to_id).first() or request.user
+            assigned_to = get_organization_users_qs(request.user).filter(pk=assigned_to_id).first() or request.user
         else:
             assigned_to = request.user
 
@@ -2915,15 +3179,16 @@ def dashboard_view(request):
     selected_agent_id = str(selected_agent_pk) if selected_agent_pk is not None else ''
     trans_type_filter = request.GET.get('trans_type', 'all').strip()
 
+    leads_scope_qs = get_accessible_leads_qs(user)
     if is_manager:
         if selected_agent_pk is not None:
-            leads_base_qs = PropertyLead.objects.filter(agent_id=selected_agent_pk)
-            target_agent = User.objects.filter(id=selected_agent_pk).first()
+            leads_base_qs = leads_scope_qs.filter(agent_id=selected_agent_pk)
+            target_agent = get_organization_users_qs(user).filter(id=selected_agent_pk).first()
         else:
-            leads_base_qs = PropertyLead.objects.all()
+            leads_base_qs = leads_scope_qs
             target_agent = None
     else:
-        leads_base_qs = PropertyLead.objects.filter(agent=user)
+        leads_base_qs = leads_scope_qs
         target_agent = user
 
     if trans_type_filter in ['buy', 'rent']:
@@ -3004,7 +3269,9 @@ def dashboard_view(request):
     if target_agent and hasattr(target_agent, 'profile') and target_agent.profile.monthly_goal is not None:
         meta_mensal = target_agent.profile.monthly_goal
     elif is_manager and not selected_agent_id:
-        total_meta_agents = UserProfile.objects.filter(user__is_active=True).aggregate(Sum('monthly_goal'))['monthly_goal__sum']
+        total_meta_agents = UserProfile.objects.filter(
+            user__in=get_organization_users_qs(user)
+        ).aggregate(Sum('monthly_goal'))['monthly_goal__sum']
         meta_mensal = total_meta_agents or Decimal('0.00')
     else:
         meta_mensal = Decimal('0.00')
@@ -3083,14 +3350,17 @@ def dashboard_view(request):
         lost_reasons_labels.append(lr['lost_reason'])
         lost_reasons_data.append(lr['total'])
 
-    all_agents = list(User.objects.filter(is_active=True).select_related('profile').order_by('first_name', 'username'))
+    all_agents = list(get_organization_users_qs(user).select_related('profile').order_by('first_name', 'username'))
     agents_ranking = []
     if is_manager:
         ranking_users = list(get_ranking_visible_users_qs(user))
         ranking_user_ids = [ag.id for ag in ranking_users]
         lead_stats_by_agent = {
             row['agent_id']: row
-            for row in PropertyLead.objects.filter(agent_id__in=ranking_user_ids).values('agent_id').annotate(
+            for row in filter_queryset_by_organization(PropertyLead.objects.all(), user)
+            .filter(agent_id__in=ranking_user_ids)
+            .values('agent_id')
+            .annotate(
                 active=Count('id', filter=Q(status='open')),
                 vgv_won=Sum('closed_value', filter=won_realized_month_q),
                 won_count=Count('id', filter=Q(status='won')),
@@ -3099,11 +3369,14 @@ def dashboard_view(request):
         }
         visit_stats_by_agent = {
             row['agent_id']: row['cnt']
-            for row in PropertyVisit.objects.filter(
+            for row in filter_queryset_by_organization(PropertyVisit.objects.all(), user)
+            .filter(
                 agent_id__in=ranking_user_ids,
                 status='completed',
                 scheduled_date__gte=start_of_month,
-            ).values('agent_id').annotate(cnt=Count('id'))
+            )
+            .values('agent_id')
+            .annotate(cnt=Count('id'))
         }
 
         for ag in ranking_users:
@@ -3208,7 +3481,7 @@ def update_monthly_goal_view(request):
     target_user = request.user
     target_user_id = request.POST.get('user_id')
     if target_user_id and is_user_manager(request.user):
-        target_user = get_object_or_404(User, pk=target_user_id)
+        target_user = get_object_or_404(get_organization_users_qs(request.user), pk=target_user_id)
 
     profile, _ = UserProfile.objects.get_or_create(user=target_user, defaults={'role': 'agent'})
     profile.monthly_goal = goal_value
@@ -3416,6 +3689,10 @@ def lead_webhook_ingest_view(request):
                 delivery = existing_race
 
         assigned_agent = assign_lead_smart(property_obj=matched_property)
+        lead_org_id = (
+            getattr(matched_property, 'organization_id', None)
+            or get_user_organization_id(assigned_agent)
+        )
 
         normalized_phone = normalize_phone(phone)
         client = None
@@ -3426,9 +3703,12 @@ def lead_webhook_ingest_view(request):
                     queryset=Person.objects.filter(assigned_agent=assigned_agent),
                 )
             else:
+                unassigned_qs = Person.objects.filter(assigned_agent__isnull=True)
+                if lead_org_id is not None:
+                    unassigned_qs = unassigned_qs.filter(organization_id=lead_org_id)
                 client = find_person_by_phone(
                     phone,
-                    queryset=Person.objects.filter(assigned_agent__isnull=True),
+                    queryset=unassigned_qs,
                 )
 
         if client is None:
@@ -3439,6 +3719,7 @@ def lead_webhook_ingest_view(request):
                 name=name,
                 email=email or None,
                 client_type='buyer' if transaction_type == 'buy' else 'renter',
+                organization_id=lead_org_id,
                 assigned_agent=assigned_agent,
                 lgpd_consent=has_consent,
                 lgpd_consent_at=timezone.now() if has_consent else None,
@@ -3467,6 +3748,7 @@ def lead_webhook_ingest_view(request):
         lead_title = f"Interesse em {matched_property.code if matched_property else 'Imóvel'} - {name}"
         lead = PropertyLead.objects.create(
             title=lead_title,
+            organization_id=lead_org_id,
             client=client,
             pipeline=pipeline,
             stage=first_stage,
@@ -3722,10 +4004,7 @@ def portal_xml_feed_view(request):
 @login_required(login_url='crm_login')
 def whatsapp_template_list_view(request):
     """Tela de Gestão de Modelos de Mensagens do WhatsApp"""
-    user_is_mgr = is_user_manager(request.user)
-    templates_qs = WhatsAppTemplate.objects.all()
-    if not user_is_mgr:
-        templates_qs = templates_qs.filter(Q(is_global=True) | Q(created_by=request.user))
+    templates_qs = get_accessible_whatsapp_templates_qs(request.user)
 
     contacts_qs = get_accessible_persons_qs(request.user).exclude(phone='')
     templates_list = list(templates_qs.order_by('category', 'title'))
@@ -3797,6 +4076,7 @@ def whatsapp_template_save_view(request):
                 title=title,
                 category=category,
                 content=content,
+                organization=get_user_organization(request.user),
                 created_by=request.user,
                 is_global=requested_global,
                 is_active=is_active,
@@ -3835,7 +4115,7 @@ def lead_template_message_view(request, lead_id, template_id):
         raise Http404("Lead não encontrado na sua carteira.")
 
     template = get_object_or_404(WhatsAppTemplate, pk=template_id)
-    if not is_user_manager(request.user) and not template.is_global and template.created_by_id != request.user.id:
+    if not can_view_whatsapp_template(request.user, template):
         raise Http404("Modelo não encontrado.")
 
     wa_url = template.render_url(lead, agent=request.user, user=request.user)
@@ -3900,7 +4180,7 @@ def contact_list_view(request):
         'current_type': client_type,
         'current_agent': agent_id,
         'client_types': order_choices_other_last(Person.CLIENT_TYPES),
-        'agents': User.objects.filter(is_active=True).order_by('first_name', 'username'),
+        'agents': get_organization_users_qs(request.user).order_by('first_name', 'username'),
         'total': qs.count(),
         'is_manager': user_is_mgr,
     }
@@ -3949,7 +4229,7 @@ def contact_create_view(request):
                 if raw_agent_id == '':
                     agent = None
                 elif raw_agent_id.isdigit():
-                    agent = User.objects.filter(pk=int(raw_agent_id), is_active=True).first()
+                    agent = get_organization_users_qs(request.user).filter(pk=int(raw_agent_id)).first()
                     if agent is None:
                         messages.error(request, 'Corretor selecionado é inválido ou inativo.')
                         return redirect('contact_create')
@@ -3972,6 +4252,7 @@ def contact_create_view(request):
             birth_date=birth_date,
             client_type=client_type,
             notes=notes,
+            organization_id=get_user_organization_id(request.user),
             assigned_agent=agent,
             lgpd_consent=lgpd_consent,
             lgpd_consent_at=timezone.now() if lgpd_consent else None,
@@ -3984,7 +4265,7 @@ def contact_create_view(request):
     return render(request, 'contacts/form.html', {
         'contact': None,
         'client_types': order_choices_other_last(Person.CLIENT_TYPES),
-        'agents': User.objects.filter(is_active=True).order_by('first_name', 'username'),
+        'agents': get_organization_users_qs(request.user).order_by('first_name', 'username'),
         'form_title': 'Novo Contato',
         'form_action': 'contact_create',
         'is_manager': user_is_mgr,
@@ -4072,7 +4353,7 @@ def contact_edit_view(request, pk):
             if raw_agent_id == '':
                 updates['assigned_agent'] = None
             elif raw_agent_id.isdigit():
-                selected_agent = User.objects.filter(pk=int(raw_agent_id), is_active=True).first()
+                selected_agent = get_organization_users_qs(request.user).filter(pk=int(raw_agent_id)).first()
                 if selected_agent is None:
                     messages.error(request, 'Corretor selecionado é inválido ou inativo.')
                     return redirect('contact_edit', pk=person.pk)
@@ -4145,7 +4426,7 @@ def contact_edit_view(request, pk):
     return render(request, 'contacts/form.html', {
         'contact': person,
         'client_types': order_choices_other_last(Person.CLIENT_TYPES),
-        'agents': User.objects.filter(is_active=True).order_by('first_name', 'username'),
+        'agents': get_organization_users_qs(request.user).order_by('first_name', 'username'),
         'form_title': f'Editar — {person.name}',
         'form_action': 'contact_edit',
         'is_manager': user_is_mgr,
@@ -4298,6 +4579,8 @@ def contact_anonymize_lgpd_view(request, pk):
         return HttpResponseForbidden('Apenas administradores/gestores podem anonimizar titulares (LGPD).')
 
     person = get_object_or_404(Person, pk=pk)
+    if not can_access_person(request.user, person):
+        raise Http404('Titular não encontrado na sua organização.')
     anonymize_person_lgpd(person, actor=request.user, request=request)
     ext_status = getattr(person, '_lgpd_external_status', None)
     if ext_status and (ext_status.get('status') == 'pending_external_cleanup' or ext_status.get('pending')):
@@ -4337,6 +4620,8 @@ def contact_export_lgpd_view(request, pk):
         ),
         pk=pk,
     )
+    if not can_access_person(request.user, person):
+        raise Http404('Titular não encontrado na sua organização.')
     log_security_event(
         action='data_export',
         target=f'Person #{person.id}',
@@ -4871,10 +5156,9 @@ def visit_ical_feed_view(request, token):
     )
 
     is_mgr = is_user_manager(user)
-    if is_mgr:
-        visits = PropertyVisit.objects.all()
-    else:
-        visits = PropertyVisit.objects.filter(agent=user)
+    visits = get_accessible_visits_qs(user)
+    if not is_mgr:
+        visits = visits.filter(agent=user)
 
     visits = visits.exclude(status='canceled').select_related('visit_property', 'lead', 'lead__client', 'agent')
 
@@ -4968,9 +5252,7 @@ def selector_leads_search_view(request):
         page_num = 1
     page_size = 50
 
-    qs = PropertyLead.objects.filter(status='open').select_related('client').order_by('-created_at')
-    if not is_user_manager(request.user):
-        qs = qs.filter(agent=request.user)
+    qs = get_accessible_leads_qs(request.user).filter(status='open').select_related('client').order_by('-created_at')
     if q:
         qs = qs.filter(
             Q(title__icontains=q)

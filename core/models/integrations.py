@@ -4,6 +4,7 @@ from django.db import models
 from django.contrib.auth.models import User
 from core.crypto import EncryptedTextField
 from core.utils import format_brl, format_whatsapp_phone
+from .users import Organization, _resolve_user_org_id, get_or_create_default_organization
 
 
 class CalendarIntegration(models.Model):
@@ -52,6 +53,14 @@ class WhatsAppTemplate(models.Model):
         verbose_name='Conteúdo da Mensagem',
         help_text='Tags disponíveis: {nome_cliente}, {primeiro_nome}, {codigo_imovel}, {titulo_imovel}, {bairro}, {valor}, {nome_corretor}, {telefone_corretor}'
     )
+    organization = models.ForeignKey(
+        Organization,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='whatsapp_templates',
+        verbose_name='Organização',
+    )
     created_by = models.ForeignKey(
         User, on_delete=models.SET_NULL, null=True, blank=True,
         related_name='whatsapp_templates', verbose_name='Criado por'
@@ -65,6 +74,18 @@ class WhatsAppTemplate(models.Model):
         verbose_name = 'Modelo de Mensagem WhatsApp'
         verbose_name_plural = 'Modelos de Mensagens WhatsApp'
         ordering = ['category', 'title']
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        if self.organization_id is None and (
+            update_fields is None or 'organization' in update_fields or 'organization_id' in update_fields
+        ):
+            org_id = _resolve_user_org_id(self.created_by_id)
+            if org_id is not None:
+                self.organization_id = org_id
+            else:
+                self.organization = get_or_create_default_organization()
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"[{self.get_category_display()}] {self.title}"

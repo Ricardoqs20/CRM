@@ -22,9 +22,16 @@
          submittingLost: false,
          selectedWonLeadId: null,
          targetWonStageId: null,
+         wonLeadTitle: '',
+         wonClientName: '',
+         wonProperties: [],
+         wonPropertyId: '',
          wonClosedValue: '',
+         wonClosedDate: '',
          wonCommissionRate: '',
+         wonClosingNotes: '',
          wonModalError: '',
+         loadingWonData: false,
          submittingWon: false,
          quickLeadModal: false,
          openLeadDrawer(leadId) {
@@ -40,13 +47,50 @@
              if (otherInput) otherInput.value = '';
              this.lostModalOpen = true;
          },
-         openWonModal(leadId, stageId) {
+         async openWonModal(leadId, stageId) {
              this.selectedWonLeadId = leadId;
-             this.targetWonStageId = stageId;
+             this.targetWonStageId = stageId || null;
+             this.wonLeadTitle = '';
+             this.wonClientName = '';
+             this.wonProperties = [];
+             this.wonPropertyId = '';
              this.wonClosedValue = '';
+             this.wonClosedDate = new Date().toISOString().slice(0, 10);
              this.wonCommissionRate = '';
+             this.wonClosingNotes = '';
              this.wonModalError = '';
+             this.loadingWonData = true;
              this.wonModalOpen = true;
+             try {
+                 const res = await fetch(`/leads/${leadId}/close_data/`, { credentials: 'same-origin' });
+                 if (res.ok) {
+                     const data = await res.json();
+                     this.wonLeadTitle = data.lead_title || '';
+                     this.wonClientName = data.client_name || '';
+                     if (!this.targetWonStageId && data.won_stage_id) {
+                         this.targetWonStageId = data.won_stage_id;
+                     }
+                     this.wonProperties = Array.isArray(data.properties) ? data.properties : [];
+                     this.wonPropertyId = data.default_property_id ? String(data.default_property_id) : '';
+                     this.wonClosedValue = data.default_closed_value_brl || '';
+                     this.wonClosedDate = data.default_closed_date || this.wonClosedDate;
+                     this.wonCommissionRate = data.default_commission_rate || '';
+                 }
+             } catch (err) {
+                 // Mantém modal editável caso falhe a pré-carga
+             } finally {
+                 this.loadingWonData = false;
+             }
+         },
+         onWonPropertyChange(propId) {
+             const selected = this.wonProperties.find((p) => String(p.id) === String(propId));
+             if (!selected) return;
+             if (selected.price_brl) {
+                 this.wonClosedValue = selected.price_brl;
+             }
+             if (selected.commission_rate) {
+                 this.wonCommissionRate = selected.commission_rate;
+             }
          }
      }">
 
@@ -67,6 +111,20 @@
 
             <!-- Filtros Dropdown -->
             <div class="flex flex-wrap items-center gap-2 w-full md:w-auto justify-end text-xs">
+                {% if show_closed %}
+                <input type="hidden" name="show_closed" value="1">
+                <a href="{% url 'kanban' %}"
+                   class="px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold transition flex items-center gap-1.5">
+                    <i data-lucide="kanban" class="w-3.5 h-3.5"></i>
+                    <span>Funil Ativo</span>
+                </a>
+                {% else %}
+                <a href="{% url 'kanban' %}?show_closed=1"
+                   class="px-3 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold transition flex items-center gap-1.5">
+                    <i data-lucide="trophy" class="w-3.5 h-3.5"></i>
+                    <span>Histórico de Vendas ({{ closed_sales_count|default:0 }})</span>
+                </a>
+                {% endif %}
                 
                 <!-- Filtro por Corretor -->
                 {% if is_manager %}
@@ -180,25 +238,54 @@
                     <i data-lucide="trophy" class="w-4 h-4"></i>
                 </span>
                 <div>
-                    <h3 id="won-modal-title" class="text-base font-bold text-slate-800">Registrar Fechamento (Ganho)</h3>
-                    <p class="text-xs text-slate-500">Informe o valor fechado e a taxa de comissão efetiva</p>
+                    <h3 id="won-modal-title" class="text-base font-bold text-slate-800">Confirmar Venda Fechada</h3>
+                    <p class="text-xs text-slate-500" x-text="wonClientName ? (wonClientName + ' • ' + wonLeadTitle) : 'Informe o imóvel, valor final, data e comissão efetiva'"></p>
                 </div>
             </div>
 
             <form id="won-deal-form" @submit.prevent="submitWonDeal()">
                 <div class="space-y-3 my-4">
                     <div>
-                        <label for="won-closed-value" class="block text-xs font-semibold text-slate-700 mb-1">Valor Fechado Real (R$)</label>
-                        <input id="won-closed-value" type="text" inputmode="decimal" data-money-input placeholder="Ex: 750.000,00"
-                               x-model="wonClosedValue"
-                               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B] tabular-nums">
+                        <label for="won-property-id" class="block text-xs font-semibold text-slate-700 mb-1">Imóvel Vendido / Locado</label>
+                        <select id="won-property-id" name="property_id"
+                                x-model="wonPropertyId"
+                                @change="onWonPropertyChange($event.target.value)"
+                                class="w-full px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]">
+                            <option value="">Sem imóvel específico / Negócio avulso</option>
+                            <template x-for="prop in wonProperties" :key="prop.id">
+                                <option :value="String(prop.id)" x-text="'[' + prop.code + '] ' + prop.title + (prop.price_brl ? ' — R$ ' + prop.price_brl : '')"></option>
+                            </template>
+                        </select>
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                            <label for="won-closed-value" class="block text-xs font-semibold text-slate-700 mb-1">Valor Final da Venda (R$) *</label>
+                            <input id="won-closed-value" name="closed_value" type="text" inputmode="decimal" data-money-input required placeholder="Ex: 750.000,00"
+                                   x-model="wonClosedValue"
+                                   class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B] tabular-nums">
+                        </div>
+
+                        <div>
+                            <label for="won-closed-date" class="block text-xs font-semibold text-slate-700 mb-1">Data do Fechamento *</label>
+                            <input id="won-closed-date" name="closed_date" type="date" required
+                                   x-model="wonClosedDate"
+                                   class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B] tabular-nums">
+                        </div>
                     </div>
 
                     <div>
                         <label for="won-commission-rate" class="block text-xs font-semibold text-slate-700 mb-1">Taxa de Comissão Efetiva (%)</label>
-                        <input id="won-commission-rate" type="text" inputmode="decimal" placeholder="Ex: 5,00"
+                        <input id="won-commission-rate" name="commission_rate" type="text" inputmode="decimal" placeholder="Ex: 5,00"
                                x-model="wonCommissionRate"
                                class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B] tabular-nums">
+                    </div>
+
+                    <div>
+                        <label for="won-closing-notes" class="block text-xs font-semibold text-slate-700 mb-1">Observação de Fechamento (Opcional)</label>
+                        <textarea id="won-closing-notes" name="closing_notes" rows="2" placeholder="Condições de pagamento, cartório, financiamento..."
+                                  x-model="wonClosingNotes"
+                                  class="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-[#01125B]"></textarea>
                     </div>
 
                     <p x-show="wonModalError" x-text="wonModalError" x-cloak
@@ -207,8 +294,8 @@
 
                 <div class="flex justify-end gap-2 pt-3 border-t border-slate-100">
                     <button type="button" @click="wonModalOpen = false; wonModalError = ''" :disabled="submittingWon" class="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-lg">Cancelar</button>
-                    <button type="submit" :disabled="submittingWon" class="px-4 py-2 text-xs font-bold text-white bg-[#01125B] hover:bg-[#021a80] disabled:opacity-60 rounded-lg shadow">
-                        <span x-text="submittingWon ? 'Salvando...' : 'Confirmar Fechamento'"></span>
+                    <button type="submit" :disabled="submittingWon" class="px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg shadow">
+                        <span x-text="submittingWon ? 'Confirmando...' : 'Confirmar Venda Fechada'"></span>
                     </button>
                 </div>
             </form>
@@ -472,38 +559,99 @@
         const alpineData = getKanbanAlpine();
         if (!alpineData) return;
 
-        if (!alpineData.selectedWonLeadId || !alpineData.targetWonStageId) {
-            alpineData.wonModalError = 'Lead ou estágio de destino inválido.';
+        if (!alpineData.selectedWonLeadId) {
+            alpineData.wonModalError = 'Lead inválido para confirmação.';
             return;
         }
 
         const closedValueEl = document.getElementById('won-closed-value');
         const commissionRateEl = document.getElementById('won-commission-rate');
+        const propertyIdEl = document.getElementById('won-property-id');
+        const closedDateEl = document.getElementById('won-closed-date');
+        const closingNotesEl = document.getElementById('won-closing-notes');
+
+        const propertyId = String(alpineData.wonPropertyId || (propertyIdEl ? propertyIdEl.value : '') || '').trim();
         const closedValue = String(alpineData.wonClosedValue || (closedValueEl ? closedValueEl.value : '') || '').trim();
+        const closedDate = String(alpineData.wonClosedDate || (closedDateEl ? closedDateEl.value : '') || '').trim();
         const commissionRate = String(alpineData.wonCommissionRate || (commissionRateEl ? commissionRateEl.value : '') || '').trim();
+        const closingNotes = String(alpineData.wonClosingNotes || (closingNotesEl ? closingNotesEl.value : '') || '').trim();
 
         alpineData.wonModalError = '';
         alpineData.submittingWon = true;
 
-        executeMoveStage(
-            alpineData.selectedWonLeadId,
-            alpineData.targetWonStageId,
-            null,
-            {
+        fetch(`/leads/${alpineData.selectedWonLeadId}/confirm_sale/`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-CSRFToken': getCsrfToken(),
+                'X-Requested-With': 'XMLHttpRequest'
+            },
+            body: JSON.stringify({
+                stage_id: alpineData.targetWonStageId || null,
+                property_id: propertyId || null,
                 closed_value: closedValue,
-                commission_rate: commissionRate
-            }
-        )
-            .then(() => {
+                closed_date: closedDate,
+                commission_rate: commissionRate,
+                closing_notes: closingNotes
+            })
+        })
+            .then(async (res) => {
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || !data.success) {
+                    throw new Error(data.error || 'Não foi possível confirmar a venda fechada.');
+                }
+                return data;
+            })
+            .then((data) => {
+                const cardEl = document.getElementById('lead-card-' + alpineData.selectedWonLeadId);
+                if (cardEl && cardEl.parentNode) {
+                    cardEl.parentNode.removeChild(cardEl);
+                }
+                updateColumnSummaries(data.columns);
+                if (alpineData.leadDrawerOpen && String(alpineData.selectedLeadId) === String(alpineData.selectedWonLeadId)) {
+                    alpineData.leadDrawerOpen = false;
+                    alpineData.selectedLeadId = null;
+                }
                 alpineData.wonModalOpen = false;
                 alpineData.wonClosedValue = '';
                 alpineData.wonCommissionRate = '';
+                alpineData.wonClosingNotes = '';
+                if (window.htmx) {
+                    htmx.trigger(document.body, 'refreshKanban');
+                }
             })
             .catch((err) => {
                 alpineData.wonModalError = err && err.message ? err.message : 'Não foi possível registrar o fechamento.';
             })
             .finally(() => {
                 alpineData.submittingWon = false;
+            });
+    }
+
+    function reopenClosedSale(leadId) {
+        if (!confirm('Confirmar estorno desta venda e reabrir o lead para negociação?')) {
+            return;
+        }
+        fetch(`/leads/${leadId}/reopen_sale/`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-CSRFToken': getCsrfToken(),
+                'X-Requested-With': 'XMLHttpRequest'
+            },
+            body: JSON.stringify({})
+        })
+            .then(async (res) => {
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || !data.success) {
+                    throw new Error(data.error || 'Não foi possível estornar a venda.');
+                }
+                window.location.reload();
+            })
+            .catch((err) => {
+                alert((err && err.message) || 'Erro ao estornar venda fechada.');
             });
     }
 

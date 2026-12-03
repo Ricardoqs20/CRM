@@ -3,6 +3,7 @@ from django.contrib.auth.models import User
 from django.utils import timezone
 from .leads import PropertyLead
 from .properties import Property
+from .users import Organization, _resolve_user_org_id, get_or_create_default_organization
 
 class Activity(models.Model):
     """Tarefas, Lembretes e Ações de Follow-up"""
@@ -34,6 +35,14 @@ class Activity(models.Model):
     priority = models.CharField(max_length=10, choices=PRIORITY_CHOICES, default='medium', verbose_name='Prioridade')
     description = models.TextField(blank=True, null=True, verbose_name='Detalhes / Instruções')
     
+    organization = models.ForeignKey(
+        Organization,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='activities',
+        verbose_name='Organização',
+    )
     lead = models.ForeignKey(PropertyLead, on_delete=models.CASCADE, related_name='activities', null=True, blank=True, verbose_name='Lead Relacionado')
     related_property = models.ForeignKey(Property, on_delete=models.SET_NULL, null=True, blank=True, related_name='activities', verbose_name='Imóvel Relacionado')
     assigned_to = models.ForeignKey(User, on_delete=models.CASCADE, related_name='activities', verbose_name='Responsável')
@@ -50,6 +59,32 @@ class Activity(models.Model):
         indexes = [
             models.Index(fields=['assigned_to', 'is_completed', 'due_date'], name='act_user_done_due_idx'),
         ]
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        if self.organization_id is None and (
+            update_fields is None
+            or 'organization' in update_fields
+            or 'organization_id' in update_fields
+        ):
+            org_id = _resolve_user_org_id(self.assigned_to_id)
+            if org_id is None and self.lead_id:
+                org_id = (
+                    PropertyLead.objects.filter(pk=self.lead_id, organization_id__isnull=False)
+                    .values_list('organization_id', flat=True)
+                    .first()
+                )
+            if org_id is None and self.related_property_id:
+                org_id = (
+                    Property.objects.filter(pk=self.related_property_id, organization_id__isnull=False)
+                    .values_list('organization_id', flat=True)
+                    .first()
+                )
+            if org_id is not None:
+                self.organization_id = org_id
+            else:
+                self.organization = get_or_create_default_organization()
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"[{self.get_task_type_display()}] {self.title} - {self.assigned_to.username}"

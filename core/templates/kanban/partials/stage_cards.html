@@ -1,5 +1,5 @@
 {% for lead in stage.filtered_leads %}
-    {% include 'kanban/partials/lead_card.html' with lead=lead %}
+    {% include 'kanban/partials/lead_card.html' with lead=lead won_stage_id=won_stage_id %}
 {% endfor %}
 {% if stage.has_more_leads %}
 <div id="stage-load-more-{{ stage.id }}" class="pt-1">

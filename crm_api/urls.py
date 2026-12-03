@@ -7,6 +7,7 @@ from core.views import (
     PersonViewSet, StageViewSet, PropertyLeadViewSet, PropertyViewSet,
     kanban_view, lead_detail_drawer_view, lead_add_note_view,
     lead_move_stage_view, lead_update_origin_view, lead_quick_create_view, lead_toggle_property_link,
+    lead_close_data_view, lead_confirm_sale_view, lead_reopen_sale_view,
     lead_anonymize_lgpd_view,
     property_list_view, property_detail_view,
     property_create_view, property_edit_view, property_quick_create_view,
@@ -32,6 +33,15 @@ from core.views_reports import (
     reports_index_view,
     reports_export_excel_view,
     reports_export_pdf_view,
+)
+from core.views_agency import (
+    account_change_password_view,
+    agency_member_add_view,
+    agency_member_toggle_status_view,
+    agency_member_update_view,
+    agency_team_create_view,
+    agency_team_panel_view,
+    agency_transfer_portfolio_view,
 )
 
 router = DefaultRouter()
@@ -62,6 +72,9 @@ urlpatterns = [
     path('leads/<int:pk>/drawer/', lead_detail_drawer_view, name='lead_detail_drawer'),
     path('leads/<int:pk>/add_note/', lead_add_note_view, name='lead_add_note'),
     path('leads/<int:pk>/move_stage/', lead_move_stage_view, name='lead_move_stage'),
+    path('leads/<int:pk>/close_data/', lead_close_data_view, name='lead_close_data'),
+    path('leads/<int:pk>/confirm_sale/', lead_confirm_sale_view, name='lead_confirm_sale'),
+    path('leads/<int:pk>/reopen_sale/', lead_reopen_sale_view, name='lead_reopen_sale'),
     path('leads/<int:pk>/update_origin/', lead_update_origin_view, name='lead_update_origin'),
     path('leads/<int:pk>/anonimizar/', lead_anonymize_lgpd_view, name='lead_anonymize_lgpd'),
     path('leads/<int:lead_id>/toggle_property/<int:property_id>/', lead_toggle_property_link, name='lead_toggle_property_link'),
@@ -113,6 +126,15 @@ urlpatterns = [
     path('templates/', whatsapp_template_list_view, name='whatsapp_template_list'),
     path('templates/save/', whatsapp_template_save_view, name='whatsapp_template_save'),
     path('templates/<int:template_id>/delete/', whatsapp_template_delete_view, name='whatsapp_template_delete'),
+
+    # Gestão da Imobiliária (Owner / Equipe) & Conta
+    path('imobiliaria/equipe/', agency_team_panel_view, name='agency_team_panel'),
+    path('imobiliaria/equipe/membros/adicionar/', agency_member_add_view, name='agency_member_add'),
+    path('imobiliaria/equipe/membros/<int:user_id>/atualizar/', agency_member_update_view, name='agency_member_update'),
+    path('imobiliaria/equipe/membros/<int:user_id>/status/', agency_member_toggle_status_view, name='agency_member_toggle_status'),
+    path('imobiliaria/equipe/membros/<int:user_id>/transferir-carteira/', agency_transfer_portfolio_view, name='agency_transfer_portfolio'),
+    path('imobiliaria/equipe/equipes/criar/', agency_team_create_view, name='agency_team_create'),
+    path('conta/alterar-senha/', account_change_password_view, name='account_change_password'),
 
     # Integrações Externas: Webhooks & Feed XML
     path('api/webhooks/leads/', lead_webhook_ingest_view, name='webhook_lead_ingest'),

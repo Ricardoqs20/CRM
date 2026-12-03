@@ -195,13 +195,31 @@
                 <span>Relatórios</span>
             </a>
 
+            {% if request.user.is_authenticated and user_organization and user_organization.account_type == 'agency' and is_user_manager %}
+            <a href="{% url 'agency_team_panel' %}" @click="closeMobile()"
+               class="flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold tracking-wide transition
+                      {% if 'imobiliaria/equipe' in request.path %}bg-white/15 text-white shadow-xs{% else %}text-white/75 hover:bg-white/10 hover:text-white{% endif %}">
+                <i data-lucide="building" class="w-4 h-4 shrink-0"></i>
+                <span>Equipe da Imobiliária</span>
+            </a>
+            {% endif %}
+
+            {% if request.user.is_authenticated and can_manage_subscription %}
+            <a href="{% url 'payments:subscription_detail' %}" @click="closeMobile()"
+               class="flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold tracking-wide transition
+                      {% if 'payments/' in request.path %}bg-white/15 text-white shadow-xs{% else %}text-white/75 hover:bg-white/10 hover:text-white{% endif %}">
+                <i data-lucide="credit-card" class="w-4 h-4 shrink-0"></i>
+                <span>Assinatura</span>
+            </a>
+            {% endif %}
+
             <div class="pt-4 mt-3 border-t border-white/10 space-y-1">
                 <a href="{% url 'portal_xml_feed' %}" @click="closeMobile()"
                    class="flex items-center gap-3 px-3 py-2 rounded-xl text-[11px] font-medium text-white/60 hover:bg-white/10 hover:text-white transition">
                     <i data-lucide="rss" class="w-3.5 h-3.5 shrink-0"></i>
                     <span>Feed XML Portais</span>
                 </a>
-                {% if request.user.is_authenticated and is_user_manager %}
+                {% if request.user.is_authenticated and is_user_manager and not is_user_org_owner %}
                 <a href="/admin/" @click="closeMobile()"
                    class="flex items-center gap-3 px-3 py-2 rounded-xl text-[11px] font-medium text-white/60 hover:bg-white/10 hover:text-white transition">
                     <i data-lucide="shield" class="w-3.5 h-3.5 shrink-0"></i>
@@ -225,7 +243,7 @@
                             {{ request.user.get_full_name|default:request.user.username }}
                         </p>
                         <p class="text-[10px] text-white/60 truncate">
-                            {% if request.user.is_superuser %}Administrador{% elif is_user_manager %}Gestor / Admin{% else %}Corretor{% endif %}
+                            {% if request.user.is_superuser %}Administrador{% elif is_user_org_owner %}Dono da Imobiliária{% elif is_user_manager %}Gestor / Admin{% else %}Corretor{% endif %}
                         </p>
                     </div>
                     <i data-lucide="chevron-up" class="w-3.5 h-3.5 text-white/60 shrink-0"></i>
@@ -236,12 +254,35 @@
                        class="flex items-center gap-2 px-3 py-2 text-slate-700 hover:bg-slate-50 transition">
                         <i data-lucide="users" class="w-4 h-4 text-slate-400"></i> Meus Contatos
                     </a>
+                    {% if can_manage_subscription %}
+                    <a href="{% url 'payments:subscription_detail' %}" @click="menuOpen=false; closeMobile()"
+                       class="flex items-center gap-2 px-3 py-2 text-slate-700 hover:bg-slate-50 transition">
+                        <i data-lucide="credit-card" class="w-4 h-4 text-slate-400"></i> Minha Assinatura
+                    </a>
+                    {% endif %}
+                    <a href="{% url 'account_change_password' %}" @click="menuOpen=false; closeMobile()"
+                       class="flex items-center gap-2 px-3 py-2 text-slate-700 hover:bg-slate-50 transition">
+                        <i data-lucide="key-round" class="w-4 h-4 text-slate-400"></i> Alterar Senha
+                    </a>
                     <div class="border-t border-slate-100 my-1"></div>
                     <a href="{% url 'crm_logout' %}" data-logout-link="true"
                        class="flex items-center gap-2 px-3 py-2 text-red-600 hover:bg-red-50 transition">
                         <i data-lucide="log-out" class="w-4 h-4"></i> Sair do Sistema
                     </a>
                 </div>
+            </div>
+            <div class="mt-2.5 pt-2.5 border-t border-white/10">
+                {% if is_agency_agent_only %}
+                <p class="text-[11px] leading-snug text-white/75 bg-white/5 border border-white/10 rounded-xl px-2.5 py-2">
+                    Dúvidas ou suporte? Fale primeiro com o gestor ou responsável da sua imobiliária.
+                </p>
+                {% else %}
+                <a href="{{ support_whatsapp_url }}" target="_blank" rel="noopener noreferrer"
+                   class="flex items-center justify-center gap-2 w-full bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/30 text-emerald-100 text-xs font-bold py-2 px-3 rounded-xl transition">
+                    <i data-lucide="message-circle" class="w-4 h-4 shrink-0"></i>
+                    <span>Suporte no WhatsApp</span>
+                </a>
+                {% endif %}
             </div>
             {% else %}
             <div>

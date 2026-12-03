@@ -1,4 +1,92 @@
 {% load crm_filters %}
+{% if show_closed %}
+<!-- Histórico de Vendas Fechadas (Conferência e Estorno Gerencial) -->
+<div class="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+    <div class="px-5 py-4 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+        <div>
+            <h3 class="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <i data-lucide="trophy" class="w-4 h-4 text-emerald-600"></i>
+                <span>Histórico de Vendas Fechadas</span>
+            </h3>
+            <p class="text-xs text-slate-500 mt-0.5">
+                Compradores concluídos permanecem salvos para Dashboard, Metas, Relatórios e Contatos, fora do funil ativo.
+            </p>
+        </div>
+        <a href="{% url 'kanban' %}"
+           class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#01125B] hover:bg-[#021a80] text-white text-xs font-bold transition">
+            <i data-lucide="arrow-left" class="w-3.5 h-3.5"></i>
+            <span>Voltar ao Funil Ativo</span>
+        </a>
+    </div>
+
+    {% if closed_leads %}
+    <div class="overflow-x-auto">
+        <table class="w-full text-left text-xs">
+            <thead class="bg-slate-50 text-slate-500 uppercase text-[11px] border-b border-slate-200">
+                <tr>
+                    <th class="px-4 py-3">Comprador / Lead</th>
+                    <th class="px-4 py-3">Imóvel Fechado</th>
+                    <th class="px-4 py-3">Valor Final</th>
+                    <th class="px-4 py-3">Data</th>
+                    <th class="px-4 py-3">Corretor</th>
+                    <th class="px-4 py-3 text-right">Ações</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 text-slate-700">
+                {% for item in closed_leads %}
+                <tr class="hover:bg-slate-50/70">
+                    <td class="px-4 py-3">
+                        <p class="font-bold text-slate-900">{{ item.client.name }}</p>
+                        <p class="text-[11px] text-slate-500">{{ item.title }}</p>
+                    </td>
+                    <td class="px-4 py-3">
+                        {% if item.closed_property %}
+                        <span class="font-mono font-bold text-[#01125B]">[{{ item.closed_property.code }}]</span>
+                        <span class="text-slate-600">{{ item.closed_property.title|truncatechars:32 }}</span>
+                        {% else %}
+                        <span class="text-slate-400">Não vinculado</span>
+                        {% endif %}
+                    </td>
+                    <td class="px-4 py-3 font-bold text-emerald-700 tabular-nums">
+                        R$ {{ item.closed_value|default:item.budget|brl }}
+                    </td>
+                    <td class="px-4 py-3 tabular-nums">
+                        {{ item.closed_at|default:item.updated_at|date:"d/m/Y" }}
+                    </td>
+                    <td class="px-4 py-3">
+                        {{ item.agent_display_name }}
+                    </td>
+                    <td class="px-4 py-3 text-right">
+                        <div class="inline-flex items-center gap-1.5">
+                            <button type="button"
+                                    @click="openLeadDrawer({{ item.id }})"
+                                    class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-semibold transition">
+                                Detalhes
+                            </button>
+                            {% if is_manager %}
+                            <form method="POST" action="{% url 'lead_reopen_sale' item.id %}" class="inline"
+                                  onsubmit="return confirm('Confirmar estorno e reabertura desta venda para negociação?');">
+                                {% csrf_token %}
+                                <button type="submit"
+                                        class="px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold transition">
+                                    Estornar
+                                </button>
+                            </form>
+                            {% endif %}
+                        </div>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <div class="py-12 text-center text-slate-500 text-xs">
+        Nenhuma venda fechada registrada no histórico para os filtros atuais.
+    </div>
+    {% endif %}
+</div>
+{% else %}
 <!-- Quadro Kanban Compacto e Responsivo -->
 <div class="flex gap-3 overflow-x-auto pb-4 items-start select-none snap-x snap-mandatory lg:grid lg:grid-flow-col lg:auto-cols-fr lg:gap-2 lg:overflow-x-visible lg:pb-2 lg:snap-none">
     {% for stage in stages %}
@@ -10,7 +98,7 @@
         <!-- Topo da Coluna: Nome do Estágio, Contagem e VGV Compacto -->
         <div class="pb-2 border-b border-slate-200 mb-2 flex flex-col gap-1">
             <div class="flex items-center justify-between gap-1.5">
-                <div class="flex items-center gap-1.5 min-w-0" title="{% if stage.name == 'Novo Lead' %}Acabou de chegar. Qualifique o contato e o orçamento.{% elif stage.name == 'Em Atendimento' %}Contato estabelecido. Apresente imóveis e tire dúvidas.{% elif stage.name == 'Visita Agendada' %}Interesse real. Agende visita e controle chaves.{% elif stage.name == 'Proposta / Negociação' %}Quer fechar. Proposta, valores e documentação.{% elif stage.name == 'Fechado (Ganho)' %}Negócio concluído. Contrato e comissão.{% elif stage.name == 'Perdido (Arquivado)' %}Não compra agora. Guarde para reabordagem.{% endif %}">
+                <div class="flex items-center gap-1.5 min-w-0" title="{% if stage.name == 'Novo Lead' %}Acabou de chegar. Qualifique o contato e o orçamento.{% elif stage.name == 'Em Atendimento' %}Contato estabelecido. Apresente imóveis e tire dúvidas.{% elif stage.name == 'Visita Agendada' %}Interesse real. Agende visita e controle chaves.{% elif stage.name == 'Proposta / Negociação' %}Quer fechar. Proposta, valores e documentação.{% elif stage.name == 'Fechado (Ganho)' %}Área de fechamento. Solte aqui para confirmar venda.{% elif stage.name == 'Perdido (Arquivado)' %}Não compra agora. Guarde para reabordagem.{% endif %}">
                     <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {{ stage.color }};"></span>
                     <h3 class="font-bold text-slate-800 text-[11px] truncate">{{ stage.name }}</h3>
                 </div>
@@ -29,11 +117,17 @@
         <!-- Lista de Cards da Etapa -->
         <div class="space-y-1.5 overflow-y-auto flex-1 pr-0.5" id="stage-cards-{{ stage.id }}">
             {% for lead in stage.filtered_leads %}
-                {% include 'kanban/partials/lead_card.html' with lead=lead %}
+                {% include 'kanban/partials/lead_card.html' with lead=lead won_stage_id=won_stage_id %}
             {% empty %}
-            <div class="py-6 text-center text-slate-400 text-[11px] flex flex-col items-center justify-center border border-dashed border-slate-300 rounded-xl bg-white/60">
+            <div class="py-6 px-2 text-center text-slate-400 text-[11px] flex flex-col items-center justify-center border border-dashed border-slate-300 rounded-xl bg-white/60">
+                {% if stage.stage_type == 'won' %}
+                <i data-lucide="trophy" class="w-4 h-4 stroke-1.5 mb-1 text-emerald-600"></i>
+                <span class="font-semibold text-slate-600">Solte aqui para confirmar venda</span>
+                <span class="text-[10px] text-slate-400 mt-0.5">Vendas concluídas vão para Histórico e Dashboard.</span>
+                {% else %}
                 <i data-lucide="inbox" class="w-4 h-4 stroke-1 mb-1 text-slate-400"></i>
                 <span>Sem leads</span>
+                {% endif %}
             </div>
             {% endfor %}
             {% if stage.has_more_leads %}
@@ -56,3 +150,4 @@
     </div>
     {% endfor %}
 </div>
+{% endif %}

@@ -180,6 +180,7 @@ MIDDLEWARE = [
     'core.middleware.AuthRateLimitMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'core.middleware.ApprovedUserMiddleware',
+    'core.middleware.OrganizationSubscriptionMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 
@@ -455,5 +456,13 @@ def _parse_positive_int_env(name: str, default: int) -> int:
     return value if value > 0 else default
 
 
-MP_MONTHLY_PLAN_PRICE = _parse_decimal_env('MP_MONTHLY_PLAN_PRICE', '99.90')
-MP_PLAN_DURATION_DAYS = _parse_positive_int_env('MP_PLAN_DURATION_DAYS', 30)
+MP_INDIVIDUAL_MONTHLY_PRICE = _parse_decimal_env('MP_INDIVIDUAL_MONTHLY_PRICE', '249.99')
+MP_INDIVIDUAL_ANNUAL_PRICE = _parse_decimal_env('MP_INDIVIDUAL_ANNUAL_PRICE', '2499.90')
+MP_AGENCY_MONTHLY_PRICE = _parse_decimal_env('MP_AGENCY_MONTHLY_PRICE', '2499.99')
+MP_AGENCY_ANNUAL_PRICE = _parse_decimal_env('MP_AGENCY_ANNUAL_PRICE', '24999.90')
+
+# Controle de acesso por assinatura da Organização e Suporte WhatsApp
+REQUIRE_ORGANIZATION_SUBSCRIPTION = (
+    os.environ.get('REQUIRE_ORGANIZATION_SUBSCRIPTION', 'False').strip().lower() in ('1', 'true', 'yes', 'on')
+)
+SUPPORT_WHATSAPP_NUMBER = os.environ.get('SUPPORT_WHATSAPP_NUMBER', '5598992216778').strip() or '5598992216778'

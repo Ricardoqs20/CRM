@@ -5,7 +5,12 @@ from django.shortcuts import render
 from django.utils import timezone
 
 from core.models import Pipeline, Property, Stage
-from core.security import is_user_manager, log_security_event
+from core.security import (
+    get_organization_users_qs,
+    get_visible_properties_for_user,
+    is_user_manager,
+    log_security_event,
+)
 from core.services.report_exporter import (
     DATASET_CHOICES,
     DATASET_STATUS_GROUPS,
@@ -97,7 +102,8 @@ def reports_index_view(request):
 
     if 'neighborhood' in supported:
         neighborhoods = (
-            Property.objects.exclude(neighborhood='')
+            get_visible_properties_for_user(request.user)
+            .exclude(neighborhood='')
             .values_list('neighborhood', flat=True)
             .distinct()
             .order_by('neighborhood')
@@ -106,7 +112,7 @@ def reports_index_view(request):
         neighborhoods = []
 
     agents = (
-        User.objects.filter(is_active=True).order_by('first_name', 'username')
+        get_organization_users_qs(request.user).order_by('first_name', 'username')
         if (is_manager and 'agent' in supported)
         else User.objects.none()
     )

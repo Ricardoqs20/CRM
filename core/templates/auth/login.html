@@ -21,9 +21,20 @@
 
       <div class="p-6 sm:p-7 space-y-4">
         {% if error %}
-        <div class="px-3.5 py-2.5 rounded-xl text-xs font-semibold bg-red-50 text-red-700 border border-red-200 flex items-center gap-2">
-          <i data-lucide="alert-circle" class="w-4 h-4 shrink-0 text-red-600"></i>
-          <span>{{ error }}</span>
+        <div class="px-3.5 py-2.5 rounded-xl text-xs font-semibold bg-red-50 text-red-700 border border-red-200 space-y-2">
+          <div class="flex items-center gap-2">
+            <i data-lucide="alert-circle" class="w-4 h-4 shrink-0 text-red-600"></i>
+            <span>{{ error }}</span>
+          </div>
+          {% if 'aprovação' in error or 'inativa' in error %}
+          <div>
+            <a href="{{ support_whatsapp_url }}" target="_blank" rel="noopener noreferrer"
+               class="inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-700 hover:text-emerald-800 underline">
+              <i data-lucide="message-circle" class="w-3.5 h-3.5"></i>
+              <span>Falar com o Suporte no WhatsApp</span>
+            </a>
+          </div>
+          {% endif %}
         </div>
         {% endif %}
 
@@ -65,7 +76,12 @@
         </a>
         {% endif %}
 
-        <div class="pt-3 border-t border-slate-100 text-center">
+        <div class="pt-3 border-t border-slate-100 flex flex-col items-center gap-2.5 text-center">
+          <a href="{{ support_whatsapp_url }}" target="_blank" rel="noopener noreferrer"
+             class="inline-flex items-center justify-center gap-2 w-full py-2 px-3 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-xs font-bold transition">
+            <i data-lucide="message-circle" class="w-4 h-4 shrink-0"></i>
+            <span>Suporte no WhatsApp</span>
+          </a>
           <a href="{% url 'privacy_policy' %}" class="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 hover:text-[#01125B] transition">
             <i data-lucide="shield-check" class="w-3.5 h-3.5"></i>
             <span>Política de Privacidade e Conformidade LGPD</span>

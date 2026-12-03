@@ -21,6 +21,7 @@ from core.models import (
     Activity,
     CalendarIntegration,
     ClientPreference,
+    Organization,
     PendingCalendarDeletion,
     Person,
     Pipeline,
@@ -35,6 +36,7 @@ from core.models import (
     Team,
     UserProfile,
     WhatsAppTemplate,
+    get_or_create_default_organization,
 )
 from core.security import anonymize_ip
 
@@ -2295,7 +2297,6 @@ class Phase2BIntegrationsConcurrencyHTTPTests(TestCase):
         })
         self.assertEqual(res_bad_prop.status_code, 400)
         self.assertContains(res_bad_prop, 'Apartamento Digitado Preservado', status_code=400)
-        self.assertContains(res_bad_prop, 'M5ERR1', status_code=400)
         self.assertFalse(Property.objects.filter(code='M5ERR1').exists())
 
         # Property quick create gera códigos únicos mesmo sob colisão simulada
@@ -2342,7 +2343,7 @@ class Phase3ABackendPerformanceTests(TestCase):
         self.assertFalse(loader.detect_conflicts())
         leaves = loader.graph.leaf_nodes('core')
         self.assertEqual(len(leaves), 1)
-        self.assertEqual(leaves[0][1], '0030_propertyvisit_google_sync_fields')
+        self.assertEqual(leaves[0][1], '0036_propertylead_closed_property_and_more')
 
         # Nenhuma migração posterior à 0003 deve usar default=1 em Pipeline/Stage ou DeleteModel em entidades core
         protected_models = {'person', 'pipeline', 'stage', 'property', 'propertylead', 'propertyvisit'}
@@ -4137,7 +4138,7 @@ class Phase4BIntegrityAndConcurrencyTests(TestCase):
         )
 
         # [M5] property_quick_create_view: falha de geração de código faz rollback do Person proprietário
-        with patch('core.views.Property.get_next_code_for_prefix', return_value='INT4B01'):
+        with patch('core.models.properties.PropertyCodeSequence.allocate_next_code', return_value='INT4B01'):
             res_quick = self.client.post(
                 reverse('property_quick_create'),
                 {
@@ -5857,7 +5858,7 @@ class Phase8ReleaseHardeningTests(TestCase):
         prop_second = Property.objects.get(title='Segundo Imóvel Auto Colisão')
         self.assertEqual(prop_second.code, 'AP0002')
 
-        # 3. API POST /api/properties/ gera código quando omitido e retorna 409 em colisão manual
+        # 3. API POST /api/properties/ gera código sequencial ignorando entrada manual
         res_api_auto = self.client.post(
             '/api/properties/',
             data=json.dumps({
@@ -5871,18 +5872,19 @@ class Phase8ReleaseHardeningTests(TestCase):
         self.assertEqual(res_api_auto.status_code, 201)
         self.assertEqual(res_api_auto.json()['code'], 'AP0003')
 
-        res_api_dup = self.client.post(
+        res_api_manual_ignored = self.client.post(
             '/api/properties/',
             data=json.dumps({
                 'code': 'AP0001',
-                'title': 'API Colisão Manual P8',
+                'title': 'API Manual Ignorado P8',
                 'property_type': 'apartment',
                 'transaction_type': 'sale',
                 'neighborhood': 'Calhau',
             }),
             content_type='application/json',
         )
-        self.assertIn(res_api_dup.status_code, (400, 409))
+        self.assertEqual(res_api_manual_ignored.status_code, 201)
+        self.assertEqual(res_api_manual_ignored.json()['code'], 'AP0004')
 
         # 4. Verificação dos guards do cropper JS (tamanho/MIME antes de objectURL e fallback sem DataTransfer)
         cropper_js = (Path(active_settings.BASE_DIR) / 'static' / 'js' / 'property_image_cropper.js').read_text(encoding='utf-8')
@@ -6426,24 +6428,25 @@ class Phase9ReleaseHardeningTests(TestCase):
         self.assertIsNone(visit.google_event_id)
         self.assertEqual(visit.google_calendar_id, '')
 
-    def test_6_patch_empty_code_400_and_fallback_code_preserves_numeric_sequence(self):
+    def test_6_patch_code_ignored_immutable_and_fallback_code_preserves_numeric_sequence(self):
         prop1 = Property.objects.create(code='AP0001', title='AP 1', neighborhood='Calhau', captured_by=self.agent_a)
         Property.objects.create(code='AP0002', title='AP 2', neighborhood='Calhau', captured_by=self.agent_a)
 
         self.client.force_login(self.agent_a)
 
-        # PATCH com {"code": ""} retorna HTTP 400
+        # PATCH tentando limpar/forjar code ignora o campo mantendo AP0001 imutável
         res_empty_patch = self.client.patch(
             f'/api/properties/{prop1.id}/',
-            data=json.dumps({'code': '   '}),
+            data=json.dumps({'code': '   ', 'title': 'AP 1 Atualizado'}),
             content_type='application/json',
         )
-        self.assertEqual(res_empty_patch.status_code, 400)
+        self.assertEqual(res_empty_patch.status_code, 200)
         prop1.refresh_from_db()
         self.assertEqual(prop1.code, 'AP0001')
+        self.assertEqual(prop1.title, 'AP 1 Atualizado')
 
         # Colisão extrema repetida aciona _generate_unique_property_code sem poluir sequência (próximo continua AP0003)
-        with patch.object(Property, 'get_next_code_for_prefix', return_value='AP0001'):
+        with patch('core.models.properties.PropertyCodeSequence.allocate_next_code', return_value='AP0001'):
             res_fallback = self.client.post(
                 '/api/properties/',
                 data=json.dumps({
@@ -6459,7 +6462,7 @@ class Phase9ReleaseHardeningTests(TestCase):
         self.assertRegex(fallback_code, r'^AP-R[0-9A-F]{6,}$')
 
         # Próxima sugestão sequencial real não salta para AP123457: continua AP0003!
-        self.assertEqual(Property.get_next_code_for_prefix('AP'), 'AP0003')
+        self.assertEqual(Property.get_next_code_for_prefix('AP', organization=prop1.organization_id), 'AP0003')
 
     def test_7_middleware_rejects_unicode_digits_database_cache_no_undercount_and_cropper_guards(self):
         import uuid
@@ -9343,7 +9346,9 @@ class SecurityAuditM6M11Tests(TestCase):
                     importlib.reload(project_settings)
                     s3_opts = dict(project_settings.STORAGES['default']['OPTIONS'])
         finally:
-            with patch.dict(os.environ, saved_env, clear=True):
+            restore_env = dict(saved_env)
+            restore_env.setdefault('DEBUG', 'True')
+            with patch.dict(os.environ, restore_env, clear=True):
                 with patch('dotenv.load_dotenv', return_value=False):
                     importlib.reload(project_settings)
 
@@ -9401,6 +9406,1937 @@ class SecurityAuditM6M11Tests(TestCase):
         self.assertIn("navigator.serviceWorker.register('/sw.js', { scope: '/' })", html)
         self.assertNotIn("navigator.serviceWorker.register('/static/js/sw.js')", html)
         self.assertIn("type: 'CLEAR_AUTH_CACHES'", html)
+
+
+class MultiTenantOrganizationSecurityTests(TestCase):
+    """Testes multi-tenant de fronteira estrita entre organizações, papel owner e limites de assentos."""
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+
+        self.org_a = Organization.objects.create(
+            name='Imobiliária Alpha',
+            account_type='agency',
+            cnpj='12.345.678/0001-90',
+        )
+        self.org_b = Organization.objects.create(
+            name='Imobiliária Beta',
+            account_type='agency',
+            cnpj='98.765.432/0001-10',
+        )
+
+        self.owner_a = User.objects.create_user(
+            username='mt_owner_a',
+            password='StrongPassword!123',
+            first_name='Titular Alpha',
+        )
+        self.owner_a_profile = UserProfile.objects.create(
+            user=self.owner_a,
+            organization=self.org_a,
+            role='owner',
+            is_approved=True,
+        )
+        self.org_a.owner = self.owner_a
+        self.org_a.save(update_fields=['owner', 'updated_at'])
+
+        self.manager_a = User.objects.create_user(
+            username='mt_manager_a',
+            password='StrongPassword!123',
+            first_name='Gestor Alpha',
+        )
+        UserProfile.objects.create(
+            user=self.manager_a,
+            organization=self.org_a,
+            role='manager',
+            is_approved=True,
+        )
+
+        self.agent_a = User.objects.create_user(
+            username='mt_agent_a',
+            password='StrongPassword!123',
+            first_name='Corretor Alpha',
+        )
+        UserProfile.objects.create(
+            user=self.agent_a,
+            organization=self.org_a,
+            role='agent',
+            is_approved=True,
+        )
+
+        self.owner_b = User.objects.create_user(
+            username='mt_owner_b',
+            password='StrongPassword!123',
+            first_name='Titular Beta',
+        )
+        UserProfile.objects.create(
+            user=self.owner_b,
+            organization=self.org_b,
+            role='owner',
+            is_approved=True,
+        )
+        self.org_b.owner = self.owner_b
+        self.org_b.save(update_fields=['owner', 'updated_at'])
+
+        self.agent_b = User.objects.create_user(
+            username='mt_agent_b',
+            password='StrongPassword!123',
+            first_name='Corretor Beta',
+        )
+        UserProfile.objects.create(
+            user=self.agent_b,
+            organization=self.org_b,
+            role='agent',
+            is_approved=True,
+        )
+
+        self.team_a = Team.objects.create(organization=self.org_a, name='Equipe Centro', is_active=True)
+        self.team_b = Team.objects.create(organization=self.org_b, name='Equipe Centro', is_active=True)
+
+        self.pipeline = Pipeline.objects.create(name='Funil Multi-Tenant', is_default=True)
+        self.stage_open = Stage.objects.create(
+            pipeline=self.pipeline, name='1. Novo Lead', order=1, stage_type='open'
+        )
+        self.stage_won = Stage.objects.create(
+            pipeline=self.pipeline, name='2. Ganho', order=2, stage_type='won'
+        )
+
+        # Dados Organização A (criados sob agent_a)
+        self.person_a = Person.objects.create(
+            name='Cliente Alpha Exclusivo',
+            phone='98981110001',
+            email='alpha@org-a.local',
+            assigned_agent=self.agent_a,
+        )
+        self.prop_a = Property.objects.create(
+            code='ORGA001',
+            title='Cobertura Exclusiva Alpha',
+            neighborhood='BairroAlpha',
+            sale_price=Decimal('900000.00'),
+            owner=self.person_a,
+            captured_by=self.agent_a,
+            status='available',
+        )
+        self.lead_a = PropertyLead.objects.create(
+            title='Negócio Alpha 01',
+            client=self.person_a,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+            budget=Decimal('900000.00'),
+        )
+        self.visit_a = PropertyVisit.objects.create(
+            lead=self.lead_a,
+            visit_property=self.prop_a,
+            agent=self.agent_a,
+            scheduled_date=timezone.now() + timedelta(days=1),
+        )
+        self.task_a = Activity.objects.create(
+            title='Tarefa Secreta Alpha',
+            assigned_to=self.agent_a,
+            lead=self.lead_a,
+            related_property=self.prop_a,
+            due_date=timezone.now() + timedelta(days=1),
+        )
+        self.tpl_a_global = WhatsAppTemplate.objects.create(
+            title='Template Global Alpha',
+            category='welcome',
+            content='Olá Alpha {nome_cliente}',
+            created_by=self.owner_a,
+            is_global=True,
+            is_active=True,
+        )
+
+        # Dados Organização B (criados sob agent_b / owner_b)
+        self.person_b = Person.objects.create(
+            name='Cliente Beta Sigiloso',
+            phone='98982220002',
+            email='beta@org-b.local',
+            assigned_agent=self.agent_b,
+        )
+        self.prop_b = Property.objects.create(
+            code='ORGB999',
+            title='Mansão Secreta Beta',
+            neighborhood='BairroBetaRestrito',
+            sale_price=Decimal('2500000.00'),
+            owner=self.person_b,
+            captured_by=self.agent_b,
+            status='available',
+            share_with_team=True,
+            share_owner_contact=True,
+        )
+        self.lead_b = PropertyLead.objects.create(
+            title='Negócio Beta Sigiloso 99',
+            client=self.person_b,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_b,
+            budget=Decimal('2500000.00'),
+        )
+        self.visit_b = PropertyVisit.objects.create(
+            lead=self.lead_b,
+            visit_property=self.prop_b,
+            agent=self.agent_b,
+            scheduled_date=timezone.now() + timedelta(days=1),
+        )
+        self.task_b = Activity.objects.create(
+            title='Tarefa Sigilosa Beta',
+            assigned_to=self.agent_b,
+            lead=self.lead_b,
+            related_property=self.prop_b,
+            due_date=timezone.now() + timedelta(days=1),
+        )
+        self.tpl_b_global = WhatsAppTemplate.objects.create(
+            title='Template Global Beta Exclusivo',
+            category='welcome',
+            content='Olá Beta {nome_cliente}',
+            created_by=self.owner_b,
+            is_global=True,
+            is_active=True,
+        )
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_organization_seat_limits_and_legacy_team_uniqueness(self):
+        # 1. Conta individual: sempre limite 1 e distingue membros ativos vs inativos
+        org_solo = Organization.objects.create(name='Corretor Autônomo João', account_type='individual')
+        self.assertEqual(org_solo.max_active_users, 1)
+        self.assertEqual(org_solo.get_seat_limit(), 1)
+        self.assertEqual(org_solo.active_members_count(), 0)
+        self.assertTrue(org_solo.has_available_seat())
+
+        solo_user = User.objects.create_user(username='solo_joao', password='StrongPassword!123', is_active=True)
+        UserProfile.objects.create(user=solo_user, organization=org_solo, role='owner')
+        self.assertEqual(org_solo.active_members_count(), 1)
+        self.assertFalse(org_solo.has_available_seat())
+
+        # Usuário inativo não consome assento
+        solo_user.is_active = False
+        solo_user.save(update_fields=['is_active'])
+        self.assertEqual(org_solo.active_members_count(), 0)
+        self.assertTrue(org_solo.has_available_seat())
+
+        # 2. Conta agency padrão inicia com 30 assentos e Enterprise custom respeita valor explícito
+        self.assertEqual(self.org_a.max_active_users, 30)
+        self.assertEqual(self.org_a.get_seat_limit(), 30)
+        self.assertEqual(self.org_a.active_members_count(), 3)
+        self.assertTrue(self.org_a.has_available_seat())
+
+        org_enterprise = Organization.objects.create(
+            name='Enterprise Imóveis',
+            account_type='agency',
+            max_active_users=50,
+        )
+        self.assertEqual(org_enterprise.get_seat_limit(), 50)
+        self.assertTrue(org_enterprise.has_available_seat())
+
+        org_small = Organization.objects.create(
+            name='Boutique 2 Assentos',
+            account_type='agency',
+            max_active_users=2,
+        )
+        self.assertEqual(org_small.get_seat_limit(), 2)
+        u1 = User.objects.create_user(username='small_u1', password='StrongPassword!123')
+        u2 = User.objects.create_user(username='small_u2', password='StrongPassword!123')
+        UserProfile.objects.create(user=u1, organization=org_small, role='owner')
+        self.assertTrue(org_small.has_available_seat())
+        UserProfile.objects.create(user=u2, organization=org_small, role='agent')
+        self.assertFalse(org_small.has_available_seat())
+
+        # 3. Compatibilidade legada: UserProfile sem organization vincula automaticamente à padrão
+        legacy_user = User.objects.create_user(username='legacy_no_org', password='StrongPassword!123')
+        legacy_profile = UserProfile.objects.create(user=legacy_user, role='agent')
+        default_org = get_or_create_default_organization()
+        self.assertEqual(legacy_profile.organization_id, default_org.id)
+        self.assertEqual(default_org.account_type, 'agency')
+        self.assertEqual(default_org.max_active_users, 30)
+
+        # 4. Equipes aceitam o mesmo nome em organizações diferentes, mas nunca na mesma organização
+        self.assertEqual(self.team_a.name, self.team_b.name)
+        with self.assertRaises(IntegrityError):
+            Team.objects.create(organization=self.org_a, name='Equipe Centro')
+
+    def test_owner_role_never_grants_django_superuser_or_staff(self):
+        from core.security import is_user_manager, is_user_org_owner
+
+        self.owner_a.refresh_from_db()
+        self.owner_b.refresh_from_db()
+        self.assertFalse(self.owner_a.is_superuser)
+        self.assertFalse(self.owner_a.is_staff)
+        self.assertFalse(self.owner_b.is_superuser)
+        self.assertFalse(self.owner_b.is_staff)
+
+        self.assertTrue(is_user_org_owner(self.owner_a))
+        self.assertTrue(is_user_manager(self.owner_a))
+        self.assertTrue(self.owner_a.profile.is_org_owner)
+        self.assertTrue(self.owner_a.profile.is_manager)
+
+        # Owner da Org A não tem acesso ao Django Admin global (/admin/)
+        self.client.force_login(self.owner_a)
+        res_admin = self.client.get('/admin/')
+        self.assertEqual(res_admin.status_code, 302)
+        self.assertIn('/admin/login/', res_admin['Location'])
+
+    def test_owner_and_manager_tenant_boundary_blocks_cross_org_in_views_api_kanban_whatsapp_and_reports(self):
+        from rest_framework.test import APIClient
+        from core.security import (
+            can_access_lead,
+            can_access_person,
+            can_access_task,
+            can_access_visit,
+            can_delete_person,
+            can_edit_person,
+            can_edit_property,
+            can_edit_whatsapp_template,
+            can_view_property,
+            can_view_property_commission,
+            can_view_whatsapp_template,
+            get_accessible_leads_qs,
+            get_accessible_persons_qs,
+            get_accessible_tasks_qs,
+            get_accessible_visits_qs,
+            get_accessible_whatsapp_templates_qs,
+            get_organization_users_qs,
+            get_visible_properties_for_user,
+        )
+        from core.services.report_exporter import build_report_data
+
+        # 1. Helpers de segurança: owner_a enxerga toda Org A (inclusive dados de agent_a) e NADA da Org B
+        for actor in (self.owner_a, self.manager_a):
+            self.assertIn(self.prop_a.id, set(get_visible_properties_for_user(actor).values_list('id', flat=True)))
+            self.assertNotIn(self.prop_b.id, set(get_visible_properties_for_user(actor).values_list('id', flat=True)))
+
+            self.assertIn(self.lead_a.id, set(get_accessible_leads_qs(actor).values_list('id', flat=True)))
+            self.assertNotIn(self.lead_b.id, set(get_accessible_leads_qs(actor).values_list('id', flat=True)))
+
+            self.assertIn(self.person_a.id, set(get_accessible_persons_qs(actor).values_list('id', flat=True)))
+            self.assertNotIn(self.person_b.id, set(get_accessible_persons_qs(actor).values_list('id', flat=True)))
+
+            self.assertIn(self.visit_a.id, set(get_accessible_visits_qs(actor).values_list('id', flat=True)))
+            self.assertNotIn(self.visit_b.id, set(get_accessible_visits_qs(actor).values_list('id', flat=True)))
+
+            self.assertIn(self.task_a.id, set(get_accessible_tasks_qs(actor).values_list('id', flat=True)))
+            self.assertNotIn(self.task_b.id, set(get_accessible_tasks_qs(actor).values_list('id', flat=True)))
+
+            tpl_ids = set(get_accessible_whatsapp_templates_qs(actor).values_list('id', flat=True))
+            self.assertIn(self.tpl_a_global.id, tpl_ids)
+            self.assertNotIn(self.tpl_b_global.id, tpl_ids)
+
+            org_user_ids = set(get_organization_users_qs(actor).values_list('id', flat=True))
+            self.assertEqual(org_user_ids, {self.owner_a.id, self.manager_a.id, self.agent_a.id})
+
+            self.assertTrue(can_view_property(actor, self.prop_a))
+            self.assertTrue(can_edit_property(actor, self.prop_a))
+            self.assertTrue(can_view_property_commission(actor, self.prop_a))
+            self.assertTrue(self.prop_a.can_view_owner(actor))
+            self.assertTrue(can_access_lead(actor, self.lead_a))
+            self.assertTrue(can_access_person(actor, self.person_a))
+            self.assertTrue(can_edit_person(actor, self.person_a))
+            self.assertTrue(can_access_visit(actor, self.visit_a))
+            self.assertTrue(can_access_task(actor, self.task_a))
+            self.assertTrue(can_view_whatsapp_template(actor, self.tpl_a_global))
+            self.assertTrue(can_edit_whatsapp_template(actor, self.tpl_a_global))
+
+            self.assertFalse(can_view_property(actor, self.prop_b))
+            self.assertFalse(can_edit_property(actor, self.prop_b))
+            self.assertFalse(can_view_property_commission(actor, self.prop_b))
+            self.assertFalse(self.prop_b.can_view_owner(actor))
+            self.assertFalse(can_access_lead(actor, self.lead_b))
+            self.assertFalse(can_access_person(actor, self.person_b))
+            self.assertFalse(can_edit_person(actor, self.person_b))
+            self.assertFalse(can_delete_person(actor, self.person_b))
+            self.assertFalse(can_access_visit(actor, self.visit_b))
+            self.assertFalse(can_access_task(actor, self.task_b))
+            self.assertFalse(can_view_whatsapp_template(actor, self.tpl_b_global))
+            self.assertFalse(can_edit_whatsapp_template(actor, self.tpl_b_global))
+
+        # 2. Views HTML (owner_a acessa Org A, mas recebe 404/403 para qualquer ID de Org B)
+        for actor in (self.owner_a, self.manager_a):
+            self.client.force_login(actor)
+
+            res_props = self.client.get(reverse('property_list'), {'scope': 'all'})
+            self.assertEqual(res_props.status_code, 200)
+            self.assertContains(res_props, 'ORGA001')
+            self.assertNotContains(res_props, 'ORGB999')
+
+            self.assertEqual(self.client.get(reverse('property_detail', kwargs={'pk': self.prop_a.id})).status_code, 200)
+            self.assertEqual(self.client.get(reverse('property_detail', kwargs={'pk': self.prop_b.id})).status_code, 404)
+            self.assertEqual(self.client.get(reverse('property_edit', kwargs={'pk': self.prop_b.id})).status_code, 403)
+
+            res_contacts = self.client.get(reverse('contact_list'))
+            self.assertEqual(res_contacts.status_code, 200)
+            self.assertContains(res_contacts, 'Cliente Alpha Exclusivo')
+            self.assertNotContains(res_contacts, 'Cliente Beta Sigiloso')
+            self.assertNotContains(res_contacts, 'Corretor Beta')
+
+            self.assertEqual(self.client.get(reverse('contact_detail', kwargs={'pk': self.person_a.id})).status_code, 200)
+            self.assertEqual(self.client.get(reverse('contact_detail', kwargs={'pk': self.person_b.id})).status_code, 404)
+            self.assertEqual(self.client.get(reverse('contact_edit', kwargs={'pk': self.person_b.id})).status_code, 404)
+            self.assertEqual(self.client.post(reverse('contact_anonymize_lgpd', kwargs={'pk': self.person_b.id})).status_code, 404)
+            self.assertEqual(self.client.get(reverse('contact_export_lgpd', kwargs={'pk': self.person_b.id})).status_code, 404)
+
+            # Kanban & Leads
+            res_kanban = self.client.get(reverse('kanban'))
+            self.assertEqual(res_kanban.status_code, 200)
+            self.assertContains(res_kanban, 'Negócio Alpha 01')
+            self.assertNotContains(res_kanban, 'Negócio Beta Sigiloso 99')
+            self.assertEqual(self.client.get(reverse('lead_detail_drawer', kwargs={'pk': self.lead_a.id})).status_code, 200)
+            self.assertEqual(self.client.get(reverse('lead_detail_drawer', kwargs={'pk': self.lead_b.id})).status_code, 404)
+            self.assertEqual(
+                self.client.post(
+                    reverse('lead_move_stage', kwargs={'pk': self.lead_b.id}),
+                    {'stage_id': self.stage_won.id},
+                ).status_code,
+                404,
+            )
+            self.assertEqual(self.client.post(reverse('lead_anonymize_lgpd', kwargs={'pk': self.lead_b.id})).status_code, 404)
+
+            # Visitas & Tarefas
+            res_visits = self.client.get(reverse('visit_schedule'))
+            self.assertEqual(res_visits.status_code, 200)
+            self.assertContains(res_visits, 'ORGA001')
+            self.assertNotContains(res_visits, 'ORGB999')
+
+            res_tasks = self.client.get(reverse('task_list'))
+            self.assertEqual(res_tasks.status_code, 200)
+            self.assertContains(res_tasks, 'Tarefa Secreta Alpha')
+            self.assertNotContains(res_tasks, 'Tarefa Sigilosa Beta')
+            self.assertEqual(
+                self.client.post(reverse('task_toggle_complete', kwargs={'task_id': self.task_b.id})).status_code,
+                404,
+            )
+
+            # WhatsApp (inclusive template is_global=True da Org B)
+            res_wa = self.client.get(reverse('whatsapp_template_list'))
+            self.assertEqual(res_wa.status_code, 200)
+            self.assertContains(res_wa, 'Template Global Alpha')
+            self.assertNotContains(res_wa, 'Template Global Beta Exclusivo')
+            self.assertEqual(
+                self.client.post(
+                    reverse('whatsapp_template_save'),
+                    {
+                        'template_id': self.tpl_b_global.id,
+                        'title': 'Sequestro Beta',
+                        'category': 'welcome',
+                        'content': 'X',
+                    },
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.post(
+                    reverse('whatsapp_template_delete', kwargs={'template_id': self.tpl_b_global.id})
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.post(
+                    reverse('lead_template_message', kwargs={'lead_id': self.lead_a.id, 'template_id': self.tpl_b_global.id})
+                ).status_code,
+                404,
+            )
+            self.assertEqual(
+                self.client.post(
+                    reverse('lead_template_message', kwargs={'lead_id': self.lead_b.id, 'template_id': self.tpl_a_global.id})
+                ).status_code,
+                404,
+            )
+
+            # Dashboard & Meta mensal de membro de outra organização
+            res_dash = self.client.get(reverse('dashboard'))
+            self.assertEqual(res_dash.status_code, 200)
+            self.assertNotContains(res_dash, 'Corretor Beta')
+            self.assertEqual(
+                self.client.post(
+                    reverse('update_monthly_goal'),
+                    {'user_id': self.agent_b.id, 'monthly_goal': '500000'},
+                ).status_code,
+                404,
+            )
+
+            # Relatórios HTML + Exportações + build_report_data
+            for ds, expected_in, forbidden_out in (
+                ('leads', 'Negócio Alpha 01', 'Negócio Beta Sigiloso 99'),
+                ('properties', 'ORGA001', 'ORGB999'),
+                ('contacts', 'Cliente Alpha Exclusivo', 'Cliente Beta Sigiloso'),
+                ('visits', 'ORGA001', 'ORGB999'),
+                ('tasks', 'Tarefa Secreta Alpha', 'Tarefa Sigilosa Beta'),
+            ):
+                res_rep = self.client.get(reverse('reports_index'), {'dataset': ds})
+                self.assertEqual(res_rep.status_code, 200)
+                self.assertContains(res_rep, expected_in)
+                self.assertNotContains(res_rep, forbidden_out)
+
+            rep_cross_agent = build_report_data(
+                actor,
+                {'dataset': 'leads', 'agent_id': str(self.agent_b.id)},
+            )
+            self.assertEqual(rep_cross_agent['total_count'], 0)
+            self.assertNotIn('Corretor Beta', ' '.join(rep_cross_agent['filter_summary']))
+
+            res_xlsx = self.client.get(reverse('reports_export_excel'), {'dataset': 'leads'})
+            self.assertEqual(res_xlsx.status_code, 200)
+            res_pdf = self.client.get(reverse('reports_export_pdf'), {'dataset': 'leads'})
+            self.assertEqual(res_pdf.status_code, 200)
+
+        # 3. API REST DRF (owner_a enxerga Org A e recebe 404/400/403 tentando acessar/vincular Org B)
+        api_client = APIClient()
+        api_client.force_authenticate(user=self.owner_a)
+
+        res_persons_api = api_client.get('/api/persons/')
+        self.assertEqual(res_persons_api.status_code, 200)
+        person_ids = {item['id'] for item in res_persons_api.data}
+        self.assertIn(self.person_a.id, person_ids)
+        self.assertNotIn(self.person_b.id, person_ids)
+        self.assertEqual(api_client.get(f'/api/persons/{self.person_b.id}/').status_code, 404)
+        self.assertEqual(api_client.patch(f'/api/persons/{self.person_b.id}/', {'name': 'Hacked'}).status_code, 404)
+        self.assertEqual(api_client.delete(f'/api/persons/{self.person_b.id}/').status_code, 404)
+
+        res_leads_api = api_client.get('/api/leads/')
+        self.assertEqual(res_leads_api.status_code, 200)
+        lead_items = res_leads_api.data.get('results', res_leads_api.data)
+        lead_ids = {item['id'] for item in lead_items}
+        self.assertIn(self.lead_a.id, lead_ids)
+        self.assertNotIn(self.lead_b.id, lead_ids)
+        self.assertEqual(api_client.get(f'/api/leads/{self.lead_b.id}/').status_code, 404)
+        self.assertEqual(api_client.patch(f'/api/leads/{self.lead_b.id}/', {'title': 'Hacked'}).status_code, 404)
+        self.assertEqual(api_client.delete(f'/api/leads/{self.lead_b.id}/').status_code, 404)
+
+        res_cross_lead_create = api_client.post(
+            '/api/leads/',
+            {
+                'title': 'Cross Org Lead',
+                'client': self.person_b.id,
+                'pipeline': self.pipeline.id,
+                'stage': self.stage_open.id,
+                'agent': self.agent_b.id,
+                'budget': '100000.00',
+            },
+            format='json',
+        )
+        self.assertIn(res_cross_lead_create.status_code, (400, 403))
+
+        res_props_api = api_client.get('/api/properties/?scope=all')
+        self.assertEqual(res_props_api.status_code, 200)
+        prop_items = res_props_api.data.get('results', res_props_api.data)
+        prop_ids = {item['id'] for item in prop_items}
+        self.assertIn(self.prop_a.id, prop_ids)
+        self.assertNotIn(self.prop_b.id, prop_ids)
+        self.assertEqual(api_client.get(f'/api/properties/{self.prop_b.id}/').status_code, 404)
+        self.assertEqual(api_client.patch(f'/api/properties/{self.prop_b.id}/', {'title': 'Hacked'}).status_code, 404)
+        self.assertEqual(api_client.delete(f'/api/properties/{self.prop_b.id}/').status_code, 404)
+
+        res_stages_api = api_client.get('/api/stages/')
+        self.assertEqual(res_stages_api.status_code, 200)
+        open_stage_data = next(s for s in res_stages_api.data if s['id'] == self.stage_open.id)
+        self.assertEqual(open_stage_data['leads_count'], 1)
+
+
+class AgencyTeamPanelSecurityTests(TestCase):
+    """Testes do painel /imobiliaria/equipe/, trava de assentos (30/30), troca inicial de senha e transferência."""
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+
+        self.org_a = Organization.objects.create(
+            name='Imobiliária Alpha Painel',
+            account_type='agency',
+            cnpj='11.222.333/0001-44',
+        )
+        self.org_b = Organization.objects.create(
+            name='Imobiliária Beta Painel',
+            account_type='agency',
+            cnpj='55.666.777/0001-88',
+        )
+        self.org_ind = Organization.objects.create(
+            name='Autônomo Individual',
+            account_type='individual',
+        )
+
+        self.owner_a = User.objects.create_user(
+            username='agp_owner_a',
+            password='StrongPassword!123',
+            first_name='Titular Alpha',
+        )
+        UserProfile.objects.create(
+            user=self.owner_a,
+            organization=self.org_a,
+            role='owner',
+            is_approved=True,
+        )
+        self.org_a.owner = self.owner_a
+        self.org_a.save(update_fields=['owner', 'updated_at'])
+
+        self.manager_a = User.objects.create_user(
+            username='agp_manager_a',
+            password='StrongPassword!123',
+            first_name='Gestor Alpha',
+        )
+        UserProfile.objects.create(
+            user=self.manager_a,
+            organization=self.org_a,
+            role='manager',
+            is_approved=True,
+        )
+
+        self.agent_a = User.objects.create_user(
+            username='agp_agent_a',
+            password='StrongPassword!123',
+            first_name='Corretor Alpha',
+        )
+        UserProfile.objects.create(
+            user=self.agent_a,
+            organization=self.org_a,
+            role='agent',
+            is_approved=True,
+        )
+
+        self.owner_b = User.objects.create_user(
+            username='agp_owner_b',
+            password='StrongPassword!123',
+            first_name='Titular Beta',
+        )
+        UserProfile.objects.create(
+            user=self.owner_b,
+            organization=self.org_b,
+            role='owner',
+            is_approved=True,
+        )
+        self.org_b.owner = self.owner_b
+        self.org_b.save(update_fields=['owner', 'updated_at'])
+
+        self.agent_b = User.objects.create_user(
+            username='agp_agent_b',
+            password='StrongPassword!123',
+            first_name='Corretor Beta',
+        )
+        UserProfile.objects.create(
+            user=self.agent_b,
+            organization=self.org_b,
+            role='agent',
+            is_approved=True,
+        )
+
+        self.owner_ind = User.objects.create_user(
+            username='agp_owner_ind',
+            password='StrongPassword!123',
+            first_name='Autônomo',
+        )
+        UserProfile.objects.create(
+            user=self.owner_ind,
+            organization=self.org_ind,
+            role='owner',
+            is_approved=True,
+        )
+        self.org_ind.owner = self.owner_ind
+        self.org_ind.save(update_fields=['owner', 'updated_at'])
+
+        self.team_a = Team.objects.create(organization=self.org_a, name='Equipe Lançamentos A', is_active=True)
+        self.team_b = Team.objects.create(organization=self.org_b, name='Equipe Secreta B', is_active=True)
+
+        self.pipeline = Pipeline.objects.create(name='Funil Painel', is_default=True)
+        self.stage_open = Stage.objects.create(pipeline=self.pipeline, name='1. Novo', order=1, stage_type='open')
+        self.stage_won = Stage.objects.create(pipeline=self.pipeline, name='2. Ganho', order=2, stage_type='won')
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_owner_creates_updates_suspends_reactivates_and_enforces_roles(self):
+        panel_url = reverse('agency_team_panel')
+        add_url = reverse('agency_member_add')
+
+        # 1. Corretor comum e conta individual são bloqueados (403)
+        self.client.force_login(self.agent_a)
+        self.assertEqual(self.client.get(panel_url).status_code, 403)
+        self.assertEqual(
+            self.client.post(add_url, {'username': 'denied_u', 'role': 'agent'}).status_code,
+            403,
+        )
+
+        self.client.force_login(self.owner_ind)
+        res_ind = self.client.get(panel_url)
+        self.assertEqual(res_ind.status_code, 403)
+        self.assertContains(res_ind, 'Plano Imobiliária', status_code=403)
+
+        # 2. Manager enxerga em leitura, mas não pode mutar equipe/membros (403)
+        self.client.force_login(self.manager_a)
+        res_mgr = self.client.get(panel_url)
+        self.assertEqual(res_mgr.status_code, 200)
+        self.assertNotContains(res_mgr, 'Adicionar Corretor')
+        self.assertEqual(
+            self.client.post(add_url, {'username': 'mgr_denied', 'role': 'agent'}).status_code,
+            403,
+        )
+
+        # 3. Owner acessa painel (sidebar tem link da imobiliária e oculta /admin/)
+        self.client.force_login(self.owner_a)
+        res_owner = self.client.get(panel_url)
+        self.assertEqual(res_owner.status_code, 200)
+        self.assertContains(res_owner, '3 / 30 corretores ativos')
+        self.assertContains(res_owner, panel_url)
+        self.assertNotContains(res_owner, 'href="/admin/"')
+
+        # 4. Senha fraca rejeitada pela política do Django (400)
+        res_weak = self.client.post(
+            add_url,
+            {
+                'username': 'agp_new_weak',
+                'first_name': 'Novo',
+                'email': 'weak@alpha.local',
+                'password': '123',
+                'role': 'agent',
+            },
+        )
+        self.assertEqual(res_weak.status_code, 400)
+        self.assertFalse(User.objects.filter(username='agp_new_weak').exists())
+
+        # 5. Criação válida cria corretor aprovado sem staff/superuser e com troca obrigatória no 1º acesso
+        res_create = self.client.post(
+            add_url,
+            {
+                'username': 'agp_new_agent',
+                'first_name': 'Carlos',
+                'last_name': 'Corretor',
+                'email': 'carlos@alpha.local',
+                'password': '',
+                'role': 'agent',
+                'team_id': str(self.team_a.id),
+                'creci': '12345-MA',
+                'must_change_password': 'true',
+            },
+        )
+        self.assertEqual(res_create.status_code, 302)
+        new_user = User.objects.get(username='agp_new_agent')
+        self.assertTrue(new_user.is_active)
+        self.assertFalse(new_user.is_staff)
+        self.assertFalse(new_user.is_superuser)
+        self.assertEqual(new_user.profile.organization_id, self.org_a.id)
+        self.assertEqual(new_user.profile.role, 'agent')
+        self.assertEqual(new_user.profile.team_id, self.team_a.id)
+        self.assertTrue(new_user.profile.is_approved)
+        self.assertTrue(new_user.profile.must_change_password)
+
+        # Credencial temporária exibida uma única vez na sessão e não gravada em auditoria
+        res_flash = self.client.get(panel_url)
+        self.assertContains(res_flash, 'Credenciais temporárias geradas')
+        res_after = self.client.get(panel_url)
+        self.assertNotContains(res_after, 'Credenciais temporárias geradas')
+
+        # Novo corretor precisa definir senha pessoal antes de navegar no CRM
+        new_client = Client()
+        new_client.force_login(new_user)
+        res_redirect_pwd = new_client.get(reverse('kanban'))
+        self.assertEqual(res_redirect_pwd.status_code, 302)
+        self.assertIn(reverse('account_change_password'), res_redirect_pwd['Location'])
+
+        res_pwd_change = new_client.post(
+            reverse('account_change_password'),
+            {
+                'new_password': 'MinhaNovaSenhaForte!987',
+                'confirm_password': 'MinhaNovaSenhaForte!987',
+            },
+        )
+        self.assertEqual(res_pwd_change.status_code, 302)
+        new_user.profile.refresh_from_db()
+        self.assertFalse(new_user.profile.must_change_password)
+        self.assertEqual(new_client.get(reverse('kanban')).status_code, 200)
+
+        # 6. Owner altera papel (agent <-> manager), suspende e reativa membro
+        self.client.force_login(self.owner_a)
+        res_promote = self.client.post(
+            reverse('agency_member_update', kwargs={'user_id': new_user.id}),
+            {'role': 'manager', 'team_id': str(self.team_a.id)},
+        )
+        self.assertEqual(res_promote.status_code, 302)
+        new_user.profile.refresh_from_db()
+        self.assertEqual(new_user.profile.role, 'manager')
+        self.assertFalse(new_user.is_staff)
+        self.assertFalse(new_user.is_superuser)
+
+        res_demote = self.client.post(
+            reverse('agency_member_update', kwargs={'user_id': new_user.id}),
+            {'role': 'agent', 'team_id': ''},
+        )
+        self.assertEqual(res_demote.status_code, 302)
+        new_user.profile.refresh_from_db()
+        self.assertEqual(new_user.profile.role, 'agent')
+        self.assertIsNone(new_user.profile.team_id)
+
+        # Owner não pode rebaixar nem suspender a si mesmo
+        self.assertEqual(
+            self.client.post(
+                reverse('agency_member_update', kwargs={'user_id': self.owner_a.id}),
+                {'role': 'agent'},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                reverse('agency_member_toggle_status', kwargs={'user_id': self.owner_a.id}),
+                {'action': 'suspend'},
+            ).status_code,
+            403,
+        )
+
+        # Suspende e reativa membro
+        self.assertEqual(
+            self.client.post(
+                reverse('agency_member_toggle_status', kwargs={'user_id': new_user.id}),
+                {'action': 'suspend'},
+            ).status_code,
+            302,
+        )
+        new_user.refresh_from_db()
+        self.assertFalse(new_user.is_active)
+        self.assertEqual(self.org_a.active_members_count(), 3)
+
+        self.assertEqual(
+            self.client.post(
+                reverse('agency_member_toggle_status', kwargs={'user_id': new_user.id}),
+                {'action': 'activate'},
+            ).status_code,
+            302,
+        )
+        new_user.refresh_from_db()
+        self.assertTrue(new_user.is_active)
+        self.assertEqual(self.org_a.active_members_count(), 4)
+
+    def test_seat_limit_blocks_31st_active_member_and_suspend_frees_slot_preserving_history(self):
+        from core.services.agency_team import SeatLimitExceededError, add_organization_member
+
+        # Preenche org_a até 30/30 membros ativos (já possui 3 no setUp: owner_a, manager_a, agent_a)
+        for idx in range(4, 31):
+            u = User.objects.create_user(username=f'agp_slot_{idx}', password='StrongPassword!123')
+            UserProfile.objects.create(
+                user=u,
+                organization=self.org_a,
+                role='agent',
+                is_approved=True,
+            )
+
+        self.assertEqual(self.org_a.active_members_count(), 30)
+        self.assertFalse(self.org_a.has_available_seat())
+
+        # Histórico vinculado a agent_a deve sobreviver intacto após suspensão
+        client_a = Person.objects.create(name='Cliente Histórico', phone='98987770001', assigned_agent=self.agent_a)
+        prop_a = Property.objects.create(
+            code='SLOTHIST01',
+            title='Imóvel Histórico',
+            neighborhood='Renascença',
+            owner=client_a,
+            captured_by=self.agent_a,
+        )
+        lead_a = PropertyLead.objects.create(
+            title='Lead Histórico',
+            client=client_a,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+        )
+        visit_a = PropertyVisit.objects.create(
+            lead=lead_a,
+            visit_property=prop_a,
+            agent=self.agent_a,
+            scheduled_date=timezone.now() + timedelta(days=1),
+        )
+        from core.models import withdraw_property_key
+
+        withdraw_property_key(
+            prop_a,
+            holder=self.agent_a,
+            actor=self.agent_a,
+            visit=visit_a,
+        )
+
+        # Tentativa de adicionar 31º ativo é bloqueada (409) com banner e opção Enterprise
+        self.client.force_login(self.owner_a)
+        res_limit = self.client.post(
+            reverse('agency_member_add'),
+            {'username': 'agp_slot_31', 'password': 'StrongPassword!999', 'role': 'agent'},
+        )
+        self.assertEqual(res_limit.status_code, 409)
+        self.assertContains(res_limit, '30 / 30 corretores ativos', status_code=409)
+        self.assertContains(res_limit, 'Enterprise', status_code=409)
+        self.assertFalse(User.objects.filter(username='agp_slot_31').exists())
+
+        # Suspende agent_a -> libera 1 assento (29/30) preservando leads, visitas e movimentações
+        res_suspend = self.client.post(
+            reverse('agency_member_toggle_status', kwargs={'user_id': self.agent_a.id}),
+            {'action': 'suspend'},
+        )
+        self.assertEqual(res_suspend.status_code, 302)
+        self.assertEqual(self.org_a.active_members_count(), 29)
+        self.assertTrue(PropertyLead.objects.filter(pk=lead_a.pk).exists())
+        self.assertTrue(PropertyVisit.objects.filter(pk=visit_a.pk).exists())
+        self.assertTrue(PropertyKeyMovement.objects.filter(visit=visit_a).exists())
+
+        # Com a vaga aberta, consegue cadastrar um novo corretor (30/30 novamente)
+        res_add_30 = self.client.post(
+            reverse('agency_member_add'),
+            {'username': 'agp_slot_replacement', 'password': 'StrongPassword!999', 'role': 'agent'},
+        )
+        self.assertEqual(res_add_30.status_code, 302)
+        self.assertEqual(self.org_a.active_members_count(), 30)
+
+        # Agora tentar reativar agent_a no teto 30/30 é bloqueado com 409
+        res_reactivate_blocked = self.client.post(
+            reverse('agency_member_toggle_status', kwargs={'user_id': self.agent_a.id}),
+            {'action': 'activate'},
+        )
+        self.assertEqual(res_reactivate_blocked.status_code, 409)
+        self.agent_a.refresh_from_db()
+        self.assertFalse(self.agent_a.is_active)
+
+        # Conta individual bloqueia 2º membro ativo
+        with self.assertRaises(SeatLimitExceededError):
+            add_organization_member(
+                self.org_ind,
+                actor=self.owner_ind,
+                username='ind_second_user',
+                password='StrongPassword!999',
+                role='agent',
+            )
+
+    def test_cross_tenant_member_team_and_portfolio_actions_return_404_and_audit(self):
+        self.client.force_login(self.owner_a)
+
+        # Painel da Org A não exibe membros nem equipes da Org B
+        res_panel = self.client.get(reverse('agency_team_panel'))
+        self.assertEqual(res_panel.status_code, 200)
+        self.assertNotContains(res_panel, 'Corretor Beta')
+        self.assertNotContains(res_panel, 'agp_agent_b')
+        self.assertNotContains(res_panel, 'Equipe Secreta B')
+
+        before_audit = SecurityAuditLog.objects.filter(action='unauthorized_access').count()
+
+        # Alterar papel de usuário da Org B -> 404
+        res_upd_cross = self.client.post(
+            reverse('agency_member_update', kwargs={'user_id': self.agent_b.id}),
+            {'role': 'manager'},
+        )
+        self.assertEqual(res_upd_cross.status_code, 404)
+        self.agent_b.profile.refresh_from_db()
+        self.assertEqual(self.agent_b.profile.role, 'agent')
+
+        # Vincular equipe da Org B em membro da Org A -> 404
+        res_team_cross = self.client.post(
+            reverse('agency_member_update', kwargs={'user_id': self.agent_a.id}),
+            {'role': 'agent', 'team_id': str(self.team_b.id)},
+        )
+        self.assertEqual(res_team_cross.status_code, 404)
+        self.agent_a.profile.refresh_from_db()
+        self.assertIsNone(self.agent_a.profile.team_id)
+
+        # Suspender usuário da Org B -> 404
+        res_susp_cross = self.client.post(
+            reverse('agency_member_toggle_status', kwargs={'user_id': self.agent_b.id}),
+            {'action': 'suspend'},
+        )
+        self.assertEqual(res_susp_cross.status_code, 404)
+        self.agent_b.refresh_from_db()
+        self.assertTrue(self.agent_b.is_active)
+
+        # Transferir carteira de/para usuário da Org B -> 404
+        res_tr_cross_src = self.client.post(
+            reverse('agency_transfer_portfolio', kwargs={'user_id': self.agent_b.id}),
+            {'target_user_id': str(self.agent_a.id)},
+        )
+        self.assertEqual(res_tr_cross_src.status_code, 404)
+
+        res_tr_cross_dst = self.client.post(
+            reverse('agency_transfer_portfolio', kwargs={'user_id': self.agent_a.id}),
+            {'target_user_id': str(self.agent_b.id)},
+        )
+        self.assertEqual(res_tr_cross_dst.status_code, 404)
+
+        after_audit = SecurityAuditLog.objects.filter(action='unauthorized_access').count()
+        self.assertGreaterEqual(after_audit, before_audit + 5)
+
+    def test_portfolio_transfer_within_same_organization_and_audit(self):
+        agent_a2 = User.objects.create_user(
+            username='agp_agent_a2',
+            password='StrongPassword!123',
+            first_name='Destino Alpha',
+        )
+        UserProfile.objects.create(
+            user=agent_a2,
+            organization=self.org_a,
+            role='agent',
+            is_approved=True,
+        )
+
+        person_a = Person.objects.create(name='Titular Transferência', phone='98983330001', assigned_agent=self.agent_a)
+        prop_a = Property.objects.create(
+            code='TRFA001',
+            title='Casa Transferência',
+            neighborhood='Calhau',
+            owner=person_a,
+            captured_by=self.agent_a,
+        )
+        lead_open = PropertyLead.objects.create(
+            title='Lead Aberto A',
+            client=person_a,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_a,
+            status='open',
+        )
+        lead_won = PropertyLead.objects.create(
+            title='Lead Ganho Histórico A',
+            client=person_a,
+            pipeline=self.pipeline,
+            stage=self.stage_won,
+            agent=self.agent_a,
+            status='won',
+        )
+
+        # Dados da Org B não podem ser tocados
+        person_b = Person.objects.create(name='Titular B Intocado', phone='98984440002', assigned_agent=self.agent_b)
+        lead_b = PropertyLead.objects.create(
+            title='Lead B Intocado',
+            client=person_b,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.agent_b,
+            status='open',
+        )
+
+        self.client.force_login(self.owner_a)
+        # Suspende origem e depois transfere a carteira para corretor ativo da mesma organização
+        self.assertEqual(
+            self.client.post(
+                reverse('agency_member_toggle_status', kwargs={'user_id': self.agent_a.id}),
+                {'action': 'suspend'},
+            ).status_code,
+            302,
+        )
+
+        # Não pode transferir para corretor suspenso/inativo
+        res_invalid_target = self.client.post(
+            reverse('agency_transfer_portfolio', kwargs={'user_id': self.manager_a.id}),
+            {'target_user_id': str(self.agent_a.id)},
+        )
+        self.assertEqual(res_invalid_target.status_code, 400)
+
+        res_transfer = self.client.post(
+            reverse('agency_transfer_portfolio', kwargs={'user_id': self.agent_a.id}),
+            {
+                'scopes_present': '1',
+                'target_user_id': str(agent_a2.id),
+                'transfer_leads': 'true',
+                'transfer_contacts': 'true',
+                'transfer_properties': 'true',
+            },
+        )
+        self.assertEqual(res_transfer.status_code, 302)
+
+        lead_open.refresh_from_db()
+        lead_won.refresh_from_db()
+        person_a.refresh_from_db()
+        prop_a.refresh_from_db()
+        lead_b.refresh_from_db()
+
+        self.assertEqual(lead_open.agent_id, agent_a2.id)
+        self.assertEqual(person_a.assigned_agent_id, agent_a2.id)
+        self.assertEqual(prop_a.captured_by_id, agent_a2.id)
+        # Lead encerrado histórico mantém o corretor original
+        self.assertEqual(lead_won.agent_id, self.agent_a.id)
+        # Org B permanece 100% intacta
+        self.assertEqual(lead_b.agent_id, self.agent_b.id)
+
+        audit_log = SecurityAuditLog.objects.filter(
+            action='permission_changed',
+            target=f'PortfolioTransfer User #{self.agent_a.id} -> User #{agent_a2.id}',
+        ).first()
+        self.assertIsNotNone(audit_log)
+        self.assertEqual(audit_log.user_id, self.owner_a.id)
+        self.assertIn('leads_abertos=1', audit_log.details)
+        self.assertIn('contatos=1', audit_log.details)
+        self.assertIn('imoveis=1', audit_log.details)
+
+
+@override_settings(
+    MP_ACCESS_TOKEN='APP_USR-test-token',
+    MP_PUBLIC_KEY='APP_USR-test-public',
+    SUPPORT_WHATSAPP_NUMBER='5598992216778',
+)
+class OrganizationSubscriptionInheritanceAndWhatsAppTests(TestCase):
+    """Valida herança de assinatura da Organization, bloqueio de não-titulares e links de WhatsApp."""
+
+    def setUp(self):
+        self.agency_org = Organization.objects.create(
+            name='Imobiliária Alpha SaaS',
+            account_type='agency',
+            max_active_users=30,
+            is_active=True,
+        )
+        self.owner = User.objects.create_user(
+            username='saas_owner',
+            email='owner@alpha.com.br',
+            password='StrongPassword!2026',
+        )
+        self.agency_org.owner = self.owner
+        self.agency_org.save(update_fields=['owner'])
+        UserProfile.objects.create(
+            user=self.owner,
+            organization=self.agency_org,
+            role='owner',
+            is_approved=True,
+        )
+
+        self.manager = User.objects.create_user(
+            username='saas_manager',
+            email='manager@alpha.com.br',
+            password='StrongPassword!2026',
+        )
+        UserProfile.objects.create(
+            user=self.manager,
+            organization=self.agency_org,
+            role='manager',
+            is_approved=True,
+        )
+
+        self.agent = User.objects.create_user(
+            username='saas_agent',
+            email='agent@alpha.com.br',
+            password='StrongPassword!2026',
+        )
+        UserProfile.objects.create(
+            user=self.agent,
+            organization=self.agency_org,
+            role='agent',
+            is_approved=True,
+        )
+
+        self.ind_org = Organization.objects.create(
+            name='Corretor Solo Beta',
+            account_type='individual',
+            max_active_users=1,
+            is_active=True,
+        )
+        self.ind_user = User.objects.create_user(
+            username='saas_individual',
+            email='solo@beta.com.br',
+            password='StrongPassword!2026',
+        )
+        self.ind_org.owner = self.ind_user
+        self.ind_org.save(update_fields=['owner'])
+        UserProfile.objects.create(
+            user=self.ind_user,
+            organization=self.ind_org,
+            role='agent',
+            is_approved=True,
+        )
+
+    def test_organization_subscription_inheritance_and_expired_routing(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from payments.models import Subscription
+        from payments.plans import PLAN_AGENCY_MONTHLY
+
+        sub = Subscription.objects.create(
+            user=self.owner,
+            organization=self.agency_org,
+            status=Subscription.STATUS_ACTIVE,
+            plan_code=PLAN_AGENCY_MONTHLY,
+            billing_cycle='monthly',
+            auto_renew=True,
+            current_period_end=timezone.now() + timedelta(days=15),
+        )
+
+        # Assinatura ativa da Organization libera todos os membros ativos
+        for member in (self.owner, self.manager, self.agent):
+            self.client.force_login(member)
+            resp = self.client.get(reverse('kanban'))
+            self.assertEqual(resp.status_code, 200)
+
+        # Assinatura vencida: owner vai para checkout; agent/manager vão para tela amigável de pendência
+        sub.current_period_end = timezone.now() - timedelta(days=1)
+        sub.status = Subscription.STATUS_EXPIRED
+        sub.save(update_fields=['current_period_end', 'status'])
+
+        self.client.force_login(self.owner)
+        owner_resp = self.client.get(reverse('kanban'))
+        self.assertEqual(owner_resp.status_code, 302)
+        self.assertIn('/payments/checkout/', owner_resp['Location'])
+
+        checkout_expired_resp = self.client.get(reverse('payments:checkout') + '?expired=1')
+        self.assertEqual(checkout_expired_resp.status_code, 200)
+        self.assertContains(checkout_expired_resp, 'https://wa.me/5598992216778')
+
+        for non_titular in (self.manager, self.agent):
+            self.client.force_login(non_titular)
+            resp = self.client.get(reverse('kanban'))
+            self.assertEqual(resp.status_code, 302)
+            self.assertIn('/payments/assinatura-pendente/', resp['Location'])
+
+            pending_resp = self.client.get(reverse('payments:subscription_pending'))
+            self.assertEqual(pending_resp.status_code, 200)
+            html = pending_resp.content.decode('utf-8')
+            self.assertIn(
+                'A assinatura da sua imobiliária está pendente. Entre em contato com o responsável pela conta.',
+                html,
+            )
+            self.assertNotIn('mp-card-brick-container', html)
+
+            # Não-titular também não pode iniciar ou cancelar assinatura
+            create_forbidden = self.client.post(
+                reverse('payments:create_subscription'),
+                data=json.dumps({'plan_code': PLAN_AGENCY_MONTHLY, 'card_token_id': 'tok_x'}),
+                content_type='application/json',
+            )
+            self.assertEqual(create_forbidden.status_code, 403)
+
+            cancel_forbidden = self.client.post(
+                reverse('payments:cancel_subscription'),
+                HTTP_ACCEPT='application/json',
+            )
+            self.assertEqual(cancel_forbidden.status_code, 403)
+
+    def test_require_organization_subscription_setting_blocks_org_without_record(self):
+        with override_settings(REQUIRE_ORGANIZATION_SUBSCRIPTION=True):
+            self.client.force_login(self.owner)
+            owner_resp = self.client.get(reverse('kanban'))
+            self.assertEqual(owner_resp.status_code, 302)
+            self.assertIn('/payments/checkout/', owner_resp['Location'])
+
+            self.client.force_login(self.agent)
+            agent_resp = self.client.get(reverse('kanban'))
+            self.assertEqual(agent_resp.status_code, 302)
+            self.assertIn('/payments/assinatura-pendente/', agent_resp['Location'])
+
+    def test_whatsapp_support_links_on_sidebar_and_login_by_role(self):
+        # Individual, owner e manager exibem link direto WhatsApp no menu lateral
+        for user_with_support in (self.ind_user, self.owner, self.manager):
+            self.client.force_login(user_with_support)
+            res = self.client.get(reverse('kanban'))
+            self.assertEqual(res.status_code, 200)
+            self.assertContains(res, 'https://wa.me/5598992216778')
+            self.assertContains(res, 'Suporte no WhatsApp')
+
+        # Corretor comum (agent) em imobiliária exibe orientação ao gestor sem link direto na sidebar
+        self.client.force_login(self.agent)
+        agent_res = self.client.get(reverse('kanban'))
+        self.assertEqual(agent_res.status_code, 200)
+        self.assertNotContains(agent_res, 'https://wa.me/5598992216778')
+        self.assertContains(agent_res, 'Fale primeiro com o gestor ou responsável da sua imobiliária')
+
+        # Login e conta pendente de aprovação exibem WhatsApp de suporte
+        self.client.logout()
+        login_res = self.client.get(reverse('crm_login'))
+        self.assertEqual(login_res.status_code, 200)
+        self.assertContains(login_res, 'https://wa.me/5598992216778')
+
+        unapproved = User.objects.create_user(
+            username='unapproved_wa',
+            email='unapproved@wa.com',
+            password='StrongPassword!2026',
+        )
+        UserProfile.objects.create(
+            user=unapproved,
+            organization=self.ind_org,
+            role='agent',
+            is_approved=False,
+        )
+        pending_login_res = self.client.post(
+            reverse('crm_login'),
+            {'email': 'unapproved@wa.com', 'password': 'StrongPassword!2026'},
+        )
+        self.assertEqual(pending_login_res.status_code, 200)
+        self.assertContains(pending_login_res, 'aguardando aprovação')
+        self.assertContains(pending_login_res, 'https://wa.me/5598992216778')
+
+
+class AutomaticImmutablePropertyCodeTests(TestCase):
+    """
+    Valida geração 100% automática, atômica, imutável e isolada por Organization
+    dos códigos de imóveis em HTML, API REST, Django Admin e Feed XML.
+    """
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+
+        self.org_a = Organization.objects.create(
+            name='Imobiliária Alfa Códigos',
+            account_type='agency',
+            max_active_users=30,
+            is_active=True,
+        )
+        self.agent_a = User.objects.create_user(
+            username='code_agent_a',
+            email='agent_a@alfa.com',
+            password='StrongPassword!2026',
+            is_staff=True,
+        )
+        self.org_a.owner = self.agent_a
+        self.org_a.save(update_fields=['owner'])
+        UserProfile.objects.create(
+            user=self.agent_a,
+            organization=self.org_a,
+            role='owner',
+            is_approved=True,
+        )
+
+        self.org_b = Organization.objects.create(
+            name='Imobiliária Beta Códigos',
+            account_type='agency',
+            max_active_users=30,
+            is_active=True,
+        )
+        self.agent_b = User.objects.create_user(
+            username='code_agent_b',
+            email='agent_b@beta.com',
+            password='StrongPassword!2026',
+        )
+        self.org_b.owner = self.agent_b
+        self.org_b.save(update_fields=['owner'])
+        UserProfile.objects.create(
+            user=self.agent_b,
+            organization=self.org_b,
+            role='owner',
+            is_approved=True,
+        )
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_html_form_has_no_manual_code_input_and_generates_sequential_codes(self):
+        self.client.force_login(self.agent_a)
+
+        # Formulário HTML de criação não expõe input manual de código
+        get_create = self.client.get(reverse('property_create'))
+        self.assertEqual(get_create.status_code, 200)
+        create_html = get_create.content.decode('utf-8')
+        self.assertNotIn('name="code"', create_html)
+        self.assertNotIn('name="code_mode"', create_html)
+        self.assertIn('AP0001', create_html)
+
+        # Criação HTML sem informar código -> AP0001
+        res_html_1 = self.client.post(
+            reverse('property_create'),
+            {
+                'property_type': 'apartment',
+                'transaction_type': 'sale',
+                'title': 'Apartamento Auto HTML 1',
+                'neighborhood': 'Calhau',
+            },
+        )
+        self.assertEqual(res_html_1.status_code, 302)
+        prop_1 = Property.objects.get(title='Apartamento Auto HTML 1')
+        self.assertEqual(prop_1.code, 'AP0001')
+
+        # Formulário HTML de edição mostra código como somente leitura sem input editável
+        get_edit = self.client.get(reverse('property_edit', kwargs={'pk': prop_1.pk}))
+        self.assertEqual(get_edit.status_code, 200)
+        edit_html = get_edit.content.decode('utf-8')
+        self.assertNotIn('name="code"', edit_html)
+        self.assertIn('AP0001', edit_html)
+        self.assertIn('Imutável', edit_html)
+
+        # Criação via API REST sem informar código -> AP0002
+        res_api_2 = self.client.post(
+            '/api/properties/',
+            data=json.dumps({
+                'property_type': 'apartment',
+                'transaction_type': 'sale',
+                'title': 'Apartamento Auto API 2',
+                'neighborhood': 'Renascença',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_api_2.status_code, 201)
+        self.assertEqual(res_api_2.json()['code'], 'AP0002')
+
+        # Captação rápida -> CA0001 quando tipo='house'
+        res_quick_house = self.client.post(
+            reverse('property_quick_create'),
+            {
+                'property_type': 'house',
+                'transaction_type': 'sale',
+                'title': 'Casa Auto Quick 1',
+                'neighborhood': 'Olho d Água',
+            },
+        )
+        self.assertEqual(res_quick_house.status_code, 302)
+        prop_house = Property.objects.get(title='Casa Auto Quick 1')
+        self.assertEqual(prop_house.code, 'CA0001')
+
+        # Django Admin: code é readonly_fields e criado automaticamente sem code
+        from django.contrib import admin
+        from django.test import RequestFactory
+        from core.admin import PropertyAdmin
+
+        prop_admin = PropertyAdmin(Property, admin.site)
+        rf = RequestFactory()
+        req_add = rf.post('/admin/core/property/add/')
+        req_add.user = self.agent_a
+        self.assertIn('code', prop_admin.get_readonly_fields(req_add, None))
+        admin_prop = Property(
+            title='Admin Auto Code',
+            property_type='apartment',
+            transaction_type='sale',
+            neighborhood='Centro',
+        )
+        prop_admin.save_model(req_add, admin_prop, form=None, change=False)
+        admin_prop.refresh_from_db()
+        self.assertEqual(admin_prop.code, 'AP0003')
+
+    def test_manual_code_forgery_and_edit_mutations_are_ignored(self):
+        self.client.force_login(self.agent_a)
+
+        # POST HTML tentando forjar 'FORJADO-999' é ignorado -> AP0001
+        res_create = self.client.post(
+            reverse('property_create'),
+            {
+                'code': 'FORJADO-999',
+                'code_mode': 'manual',
+                'auto_code': '0',
+                'property_type': 'apartment',
+                'transaction_type': 'sale',
+                'title': 'Imóvel Antiforja HTML',
+                'neighborhood': 'Calhau',
+            },
+        )
+        self.assertEqual(res_create.status_code, 302)
+        prop_html = Property.objects.get(title='Imóvel Antiforja HTML')
+        self.assertEqual(prop_html.code, 'AP0001')
+
+        # Edição HTML tentando mudar code para 'HACKEADO' mantém 'AP0001'
+        res_edit_html = self.client.post(
+            reverse('property_edit', kwargs={'pk': prop_html.pk}),
+            {
+                'code': 'HACKEADO',
+                'property_type': 'house',
+                'transaction_type': 'sale',
+                'title': 'Título Editado Seguro',
+                'neighborhood': 'Calhau',
+            },
+        )
+        self.assertEqual(res_edit_html.status_code, 302)
+        prop_html.refresh_from_db()
+        self.assertEqual(prop_html.code, 'AP0001')
+        self.assertEqual(prop_html.title, 'Título Editado Seguro')
+
+        # API POST tentando forjar 'AP-FAKE' é ignorado -> AP0002
+        res_api_create = self.client.post(
+            '/api/properties/',
+            data=json.dumps({
+                'code': 'AP-FAKE',
+                'property_type': 'apartment',
+                'transaction_type': 'sale',
+                'title': 'Imóvel Antiforja API',
+                'neighborhood': 'Renascença',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_api_create.status_code, 201)
+        api_id = res_api_create.json()['id']
+        self.assertEqual(res_api_create.json()['code'], 'AP0002')
+
+        # API PATCH e PUT tentando alterar code mantêm 'AP0002'
+        res_patch = self.client.patch(
+            f'/api/properties/{api_id}/',
+            data=json.dumps({'code': 'MUTATED-PATCH', 'title': 'API Patch OK'}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_patch.status_code, 200)
+        self.assertEqual(res_patch.json()['code'], 'AP0002')
+
+        res_put = self.client.put(
+            f'/api/properties/{api_id}/',
+            data=json.dumps({
+                'code': 'MUTATED-PUT',
+                'property_type': 'apartment',
+                'transaction_type': 'sale',
+                'title': 'API Put OK',
+                'neighborhood': 'Renascença',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_put.status_code, 200)
+        self.assertEqual(res_put.json()['code'], 'AP0002')
+
+        # Mesmo em model.save() direto durante UPDATE, o código permanece imutável
+        prop_html.code = 'ORM-MUTATE'
+        prop_html.save()
+        prop_html.refresh_from_db()
+        self.assertEqual(prop_html.code, 'AP0001')
+
+    def test_deletion_never_renumbers_existing_codes_and_next_property_increments_without_collision(self):
+        self.client.force_login(self.agent_a)
+
+        ids = []
+        for idx in range(1, 4):
+            res = self.client.post(
+                '/api/properties/',
+                data=json.dumps({
+                    'property_type': 'apartment',
+                    'transaction_type': 'sale',
+                    'title': f'Apto Sequência {idx}',
+                    'neighborhood': 'Calhau',
+                }),
+                content_type='application/json',
+            )
+            self.assertEqual(res.status_code, 201)
+            ids.append((res.json()['id'], res.json()['code']))
+
+        self.assertEqual([c for _, c in ids], ['AP0001', 'AP0002', 'AP0003'])
+
+        # Exclui o imóvel intermediário AP0002 e depois também o AP0003
+        del_mid = self.client.delete(f'/api/properties/{ids[1][0]}/')
+        self.assertEqual(del_mid.status_code, 204)
+
+        prop_1 = Property.objects.get(pk=ids[0][0])
+        prop_3 = Property.objects.get(pk=ids[2][0])
+        self.assertEqual(prop_1.code, 'AP0001')
+        self.assertEqual(prop_3.code, 'AP0003')
+
+        # Mesmo excluindo o último (AP0003), próximo criado NÃO reutiliza AP0002 nem AP0003 -> recebe AP0004
+        del_last = self.client.delete(f'/api/properties/{ids[2][0]}/')
+        self.assertEqual(del_last.status_code, 204)
+
+        res_4 = self.client.post(
+            '/api/properties/',
+            data=json.dumps({
+                'property_type': 'apartment',
+                'transaction_type': 'sale',
+                'title': 'Apto Pós-Exclusão',
+                'neighborhood': 'Calhau',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_4.status_code, 201)
+        self.assertEqual(res_4.json()['code'], 'AP0004')
+
+        # Feed XML preserva <ListingID> estável e busca por código funciona
+        feed_resp = self.client.get(reverse('portal_xml_feed'))
+        self.assertEqual(feed_resp.status_code, 200)
+        xml_text = feed_resp.content.decode('utf-8')
+        self.assertIn('<ListingID>AP0001</ListingID>', xml_text)
+        self.assertIn('<ListingID>AP0004</ListingID>', xml_text)
+
+        list_search = self.client.get(reverse('property_list'), {'q': 'AP0004', 'scope': 'all'})
+        self.assertEqual(list_search.status_code, 200)
+        self.assertContains(list_search, 'Apto Pós-Exclusão')
+
+    def test_multitenant_code_sequences_are_strictly_isolated_per_organization(self):
+        # Organização A gera AP0001 e AP0002
+        self.client.force_login(self.agent_a)
+        res_a1 = self.client.post(
+            '/api/properties/',
+            data=json.dumps({
+                'property_type': 'apartment',
+                'transaction_type': 'sale',
+                'title': 'Org A 1',
+                'neighborhood': 'Calhau',
+            }),
+            content_type='application/json',
+        )
+        res_a2 = self.client.post(
+            '/api/properties/',
+            data=json.dumps({
+                'property_type': 'apartment',
+                'transaction_type': 'sale',
+                'title': 'Org A 2',
+                'neighborhood': 'Calhau',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_a1.status_code, 201)
+        self.assertEqual(res_a2.status_code, 201)
+        self.assertEqual(res_a1.json()['code'], 'AP0001')
+        self.assertEqual(res_a2.json()['code'], 'AP0002')
+
+        # Organização B gera seu próprio AP0001 independente sem conflito de unicidade
+        self.client.force_login(self.agent_b)
+        preview_b = self.client.get(reverse('property_next_code'), {'prefix': 'AP'})
+        self.assertEqual(preview_b.status_code, 200)
+        self.assertEqual(preview_b.json()['code'], 'AP0001')
+
+        res_b1 = self.client.post(
+            reverse('property_create'),
+            {
+                'property_type': 'apartment',
+                'transaction_type': 'sale',
+                'title': 'Org B 1',
+                'neighborhood': 'Centro',
+            },
+        )
+        self.assertEqual(res_b1.status_code, 302)
+        prop_b1 = Property.objects.get(organization=self.org_b, title='Org B 1')
+        self.assertEqual(prop_b1.code, 'AP0001')
+        self.assertEqual(Property.objects.filter(code='AP0001').count(), 2)
+
+
+class ConfirmSaleAndActiveFunnelTests(TestCase):
+    """
+    Valida o fluxo explícito 'Confirmar Venda Fechada', atualização atômica do Lead + Property +
+    Dashboard/Metas, remoção imediata do funil ativo, isolamento multi-tenant, idempotência e estorno gerencial.
+    """
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+
+        self.org_a = Organization.objects.create(
+            name='Imobiliária Alfa Vendas',
+            account_type='agency',
+            max_active_users=30,
+            is_active=True,
+        )
+        self.owner_a = User.objects.create_user(
+            username='sale_owner_a',
+            email='owner_a@alfa.com',
+            password='StrongPassword!2026',
+        )
+        self.org_a.owner = self.owner_a
+        self.org_a.save(update_fields=['owner'])
+        UserProfile.objects.create(
+            user=self.owner_a,
+            organization=self.org_a,
+            role='owner',
+            is_approved=True,
+            monthly_goal=Decimal('1000000.00'),
+        )
+
+        self.manager_a = User.objects.create_user(
+            username='sale_manager_a',
+            email='manager_a@alfa.com',
+            password='StrongPassword!2026',
+        )
+        UserProfile.objects.create(
+            user=self.manager_a,
+            organization=self.org_a,
+            role='manager',
+            is_approved=True,
+            monthly_goal=Decimal('0.00'),
+        )
+
+        self.agent_a = User.objects.create_user(
+            username='sale_agent_a',
+            email='agent_a@alfa.com',
+            password='StrongPassword!2026',
+        )
+        UserProfile.objects.create(
+            user=self.agent_a,
+            organization=self.org_a,
+            role='agent',
+            is_approved=True,
+            monthly_goal=Decimal('500000.00'),
+        )
+
+        self.agent_a2 = User.objects.create_user(
+            username='sale_agent_a2',
+            email='agent_a2@alfa.com',
+            password='StrongPassword!2026',
+        )
+        UserProfile.objects.create(
+            user=self.agent_a2,
+            organization=self.org_a,
+            role='agent',
+            is_approved=True,
+        )
+
+        # Organização B isolada
+        self.org_b = Organization.objects.create(
+            name='Imobiliária Beta Vendas',
+            account_type='agency',
+            max_active_users=30,
+            is_active=True,
+        )
+        self.owner_b = User.objects.create_user(
+            username='sale_owner_b',
+            email='owner_b@beta.com',
+            password='StrongPassword!2026',
+        )
+        self.org_b.owner = self.owner_b
+        self.org_b.save(update_fields=['owner'])
+        UserProfile.objects.create(
+            user=self.owner_b,
+            organization=self.org_b,
+            role='owner',
+            is_approved=True,
+        )
+
+        self.pipeline = Pipeline.objects.create(name='Funil Vendas Confirmadas', is_default=True)
+        self.stage_open = Stage.objects.create(pipeline=self.pipeline, name='1. Novo Lead', order=1, stage_type='open')
+        self.stage_neg = Stage.objects.create(pipeline=self.pipeline, name='4. Proposta / Negociação', order=4, stage_type='open')
+        self.stage_won = Stage.objects.create(pipeline=self.pipeline, name='5. Fechado (Ganho)', order=5, stage_type='won')
+
+        self.buyer_a = Person.objects.create(
+            name='Comprador Confirmado Silva',
+            phone='98991112233',
+            client_type='buyer',
+            organization=self.org_a,
+            assigned_agent=self.agent_a,
+        )
+        self.prop_a = Property.objects.create(
+            title='Cobertura Vista Mar Confirmada',
+            property_type='penthouse',
+            transaction_type='sale',
+            status='available',
+            sale_price=Decimal('820000.00'),
+            agreed_commission_rate=Decimal('5.00'),
+            neighborhood='Ponta d Areia',
+            organization=self.org_a,
+            captured_by=self.agent_a,
+        )
+        self.lead_a = PropertyLead.objects.create(
+            title='Compra Cobertura Ponta d Areia',
+            organization=self.org_a,
+            client=self.buyer_a,
+            pipeline=self.pipeline,
+            stage=self.stage_neg,
+            agent=self.agent_a,
+            transaction_type='buy',
+            budget=Decimal('800000.00'),
+            status='open',
+        )
+        self.lead_a.interested_properties.add(self.prop_a)
+
+        self.buyer_b = Person.objects.create(
+            name='Comprador Beta Isolado',
+            phone='98992223344',
+            client_type='buyer',
+            organization=self.org_b,
+            assigned_agent=self.owner_b,
+        )
+        self.prop_b = Property.objects.create(
+            title='Apartamento Beta Exclusivo',
+            property_type='apartment',
+            transaction_type='sale',
+            status='available',
+            sale_price=Decimal('600000.00'),
+            neighborhood='Centro',
+            organization=self.org_b,
+            captured_by=self.owner_b,
+        )
+        self.lead_b = PropertyLead.objects.create(
+            title='Lead Beta Isolado',
+            organization=self.org_b,
+            client=self.buyer_b,
+            pipeline=self.pipeline,
+            stage=self.stage_open,
+            agent=self.owner_b,
+            transaction_type='buy',
+            budget=Decimal('600000.00'),
+            status='open',
+        )
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_confirm_sale_updates_lead_property_dashboard_and_hides_buyer_from_active_kanban_and_api(self):
+        self.client.force_login(self.agent_a)
+
+        # Antes do fechamento: botão Confirmar Venda visível no card/drawer e comprador no Kanban ativo
+        res_kanban_before = self.client.get(reverse('kanban'))
+        self.assertEqual(res_kanban_before.status_code, 200)
+        self.assertContains(res_kanban_before, 'Comprador Confirmado Silva')
+        self.assertContains(res_kanban_before, 'Confirmar Venda')
+
+        res_drawer = self.client.get(reverse('lead_detail_drawer', kwargs={'pk': self.lead_a.pk}))
+        self.assertEqual(res_drawer.status_code, 200)
+        self.assertContains(res_drawer, 'Confirmar Venda Fechada')
+
+        # Pré-carregamento do modal retorna imóvel vinculado e valores padrão
+        res_close_data = self.client.get(reverse('lead_close_data', kwargs={'pk': self.lead_a.pk}))
+        self.assertEqual(res_close_data.status_code, 200)
+        close_payload = res_close_data.json()
+        self.assertEqual(close_payload['default_property_id'], self.prop_a.id)
+        self.assertEqual(close_payload['won_stage_id'], self.stage_won.id)
+
+        # Confirma venda fechada com imóvel, valor final, data hoje, comissão e observação
+        today_str = timezone.localdate().isoformat()
+        res_confirm = self.client.post(
+            reverse('lead_confirm_sale', kwargs={'pk': self.lead_a.pk}),
+            data=json.dumps({
+                'property_id': self.prop_a.id,
+                'closed_value': '850.000,00',
+                'closed_date': today_str,
+                'commission_rate': '5,00',
+                'closing_notes': 'Escritura assinada no 2º Ofício.',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_confirm.status_code, 200)
+        confirm_json = res_confirm.json()
+        self.assertTrue(confirm_json['success'])
+        self.assertEqual(confirm_json['status'], 'won')
+        self.assertEqual(confirm_json['closed_property_id'], self.prop_a.id)
+        self.assertEqual(confirm_json['columns'][str(self.stage_won.id)]['count'], 0)
+
+        # Lead atualizado no banco e Imóvel marcado como 'sold' (fora do feed XML)
+        self.lead_a.refresh_from_db()
+        self.prop_a.refresh_from_db()
+        self.assertEqual(self.lead_a.status, 'won')
+        self.assertEqual(self.lead_a.stage_id, self.stage_won.id)
+        self.assertEqual(self.lead_a.closed_value, Decimal('850000.00'))
+        self.assertEqual(self.lead_a.commission_rate, Decimal('5.00'))
+        self.assertEqual(self.lead_a.closed_property_id, self.prop_a.id)
+        self.assertEqual(self.lead_a.closing_notes, 'Escritura assinada no 2º Ofício.')
+        self.assertEqual(self.prop_a.status, 'sold')
+
+        xml_res = self.client.get(reverse('portal_xml_feed') + '?raw=1')
+        self.assertNotIn(f'<ListingID>{self.prop_a.code}</ListingID>', xml_res.content.decode('utf-8'))
+
+        # Dashboard e Metas refletem imediatamente a venda fechada e o VGV de R$ 850.000
+        res_dash = self.client.get(reverse('dashboard'))
+        self.assertEqual(res_dash.status_code, 200)
+        won_funnel_row = next(r for r in res_dash.context['funnel_data'] if r['stage'].id == self.stage_won.id)
+        self.assertEqual(won_funnel_row['count'], 1)
+        self.assertEqual(res_dash.context['taxa_conversao_geral'], 100.0)
+        self.assertEqual(res_dash.context['vgv_fechado_mes'], Decimal('850000.00'))
+        self.assertEqual(res_dash.context['vgv_vendas_mes'], Decimal('850000.00'))
+        self.assertEqual(res_dash.context['comissao_realizada'], Decimal('42500.00'))
+        self.assertEqual(res_dash.context['meta_progress_percent'], 100.0)
+
+        # Comprador desaparece imediatamente da renderização ativa do Kanban e de GET /api/leads/
+        res_kanban_after = self.client.get(reverse('kanban'))
+        self.assertEqual(res_kanban_after.status_code, 200)
+        self.assertNotContains(res_kanban_after, 'Comprador Confirmado Silva')
+        self.assertNotContains(res_kanban_after, 'Compra Cobertura Ponta d Areia')
+
+        res_api_active = self.client.get('/api/leads/')
+        self.assertEqual(res_api_active.status_code, 200)
+        self.assertEqual(res_api_active.json()['count'], 0)
+
+        # Mas permanece intacto em Histórico de Vendas (?show_closed=1), Contatos e ?show_closed=1 na API
+        res_history = self.client.get(reverse('kanban') + '?show_closed=1')
+        self.assertEqual(res_history.status_code, 200)
+        self.assertContains(res_history, 'Comprador Confirmado Silva')
+        self.assertContains(res_history, '850.000')
+
+        res_contacts = self.client.get(reverse('contact_list'))
+        self.assertContains(res_contacts, 'Comprador Confirmado Silva')
+
+        res_api_history = self.client.get('/api/leads/?show_closed=1')
+        self.assertEqual(res_api_history.status_code, 200)
+        self.assertEqual(res_api_history.json()['count'], 1)
+
+    def test_cross_tenant_or_unauthorized_confirm_sale_blocked_and_duplicate_is_idempotent(self):
+        # Corretor a2 sem acesso à carteira tenta confirmar venda do lead_a -> 403 + SecurityAuditLog
+        self.client.force_login(self.agent_a2)
+        res_unauth_agent = self.client.post(
+            reverse('lead_confirm_sale', kwargs={'pk': self.lead_a.pk}),
+            data=json.dumps({'closed_value': '800000'}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_unauth_agent.status_code, 403)
+        self.assertTrue(
+            SecurityAuditLog.objects.filter(
+                action='unauthorized_access',
+                target=f'PropertyLead #{self.lead_a.pk}',
+                user=self.agent_a2,
+            ).exists()
+        )
+
+        # Owner da Org B tenta fechar lead da Org A -> 403 + SecurityAuditLog
+        self.client.force_login(self.owner_b)
+        res_cross_lead = self.client.post(
+            reverse('lead_confirm_sale', kwargs={'pk': self.lead_a.pk}),
+            data=json.dumps({'closed_value': '800000'}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_cross_lead.status_code, 403)
+
+        # Corretor A tenta vincular imóvel da Org B ao fechar lead_a -> 403 + sem alterar imóvel B nem lead A
+        self.client.force_login(self.agent_a)
+        res_cross_prop = self.client.post(
+            reverse('lead_confirm_sale', kwargs={'pk': self.lead_a.pk}),
+            data=json.dumps({'property_id': self.prop_b.id, 'closed_value': '600000'}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_cross_prop.status_code, 403)
+        self.lead_a.refresh_from_db()
+        self.prop_b.refresh_from_db()
+        self.assertEqual(self.lead_a.status, 'open')
+        self.assertEqual(self.prop_b.status, 'available')
+
+        # Confirmação válida seguida de duplicata -> segunda retorna 409 sem erro 500 nem duplicar VGV
+        res_ok = self.client.post(
+            reverse('lead_confirm_sale', kwargs={'pk': self.lead_a.pk}),
+            data=json.dumps({'property_id': self.prop_a.id, 'closed_value': '810000'}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_ok.status_code, 200)
+
+        res_dup = self.client.post(
+            reverse('lead_confirm_sale', kwargs={'pk': self.lead_a.pk}),
+            data=json.dumps({'property_id': self.prop_a.id, 'closed_value': '810000'}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_dup.status_code, 409)
+
+        dash_res = self.client.get(reverse('dashboard'))
+        won_row = next(r for r in dash_res.context['funnel_data'] if r['stage'].id == self.stage_won.id)
+        self.assertEqual(won_row['count'], 1)
+        self.assertEqual(dash_res.context['vgv_fechado_mes'], Decimal('810000.00'))
+
+    def test_reopen_closed_sale_restricted_to_same_org_owner_or_manager(self):
+        # Fecha venda primeiro como corretor A
+        self.client.force_login(self.agent_a)
+        res_ok = self.client.post(
+            reverse('lead_confirm_sale', kwargs={'pk': self.lead_a.pk}),
+            data=json.dumps({
+                'property_id': self.prop_a.id,
+                'closed_value': '820000',
+                'commission_rate': '5',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_ok.status_code, 200)
+
+        # Corretor comum NÃO pode estornar venda fechada -> 403 + SecurityAuditLog
+        res_agent_reopen = self.client.post(
+            reverse('lead_reopen_sale', kwargs={'pk': self.lead_a.pk}),
+            HTTP_ACCEPT='application/json',
+        )
+        self.assertEqual(res_agent_reopen.status_code, 403)
+        self.lead_a.refresh_from_db()
+        self.assertEqual(self.lead_a.status, 'won')
+
+        # Owner de outra organização (Org B) NÃO pode estornar -> 403 + SecurityAuditLog
+        self.client.force_login(self.owner_b)
+        res_cross_reopen = self.client.post(
+            reverse('lead_reopen_sale', kwargs={'pk': self.lead_a.pk}),
+            HTTP_ACCEPT='application/json',
+        )
+        self.assertEqual(res_cross_reopen.status_code, 403)
+
+        # Gestor / Owner da mesma Org A estorna com sucesso -> lead volta ao funil ativo e imóvel volta para available
+        self.client.force_login(self.manager_a)
+        res_mgr_reopen = self.client.post(
+            reverse('lead_reopen_sale', kwargs={'pk': self.lead_a.pk}),
+            data=json.dumps({'reason': 'Financiamento reprovado'}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_mgr_reopen.status_code, 200)
+        self.lead_a.refresh_from_db()
+        self.prop_a.refresh_from_db()
+        self.assertEqual(self.lead_a.status, 'open')
+        self.assertEqual(self.lead_a.stage_id, self.stage_neg.id)
+        self.assertIsNone(self.lead_a.closed_value)
+        self.assertIsNone(self.lead_a.closed_at)
+        self.assertIsNone(self.lead_a.closed_property_id)
+        self.assertEqual(self.prop_a.status, 'available')
+
+        # Dashboard zera VGV fechado e Kanban ativo volta a exibir o comprador em Proposta / Negociação
+        dash_after = self.client.get(reverse('dashboard'))
+        won_row_after = next(r for r in dash_after.context['funnel_data'] if r['stage'].id == self.stage_won.id)
+        self.assertEqual(won_row_after['count'], 0)
+        self.assertEqual(dash_after.context['vgv_fechado_mes'], Decimal('0.00'))
+
+        kanban_after = self.client.get(reverse('kanban'))
+        self.assertContains(kanban_after, 'Comprador Confirmado Silva')
+
+
+
+
+
 
 
 

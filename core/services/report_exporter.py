@@ -31,7 +31,12 @@ from core.models import (
     PropertyVisit,
     Stage,
 )
-from core.security import get_accessible_persons_qs, is_user_manager
+from core.security import (
+    filter_queryset_by_organization,
+    get_accessible_persons_qs,
+    get_organization_users_qs,
+    is_user_manager,
+)
 from core.utils import format_brl, sanitize_xml_control_chars
 
 
@@ -317,7 +322,8 @@ def _materialize_dataset_rows(
 
 
 def _apply_lead_filters(qs, user, filters, *, apply_status=True, date_mode='created'):
-    """Aplica isolamento Anti-IDOR e filtros de negócio sobre QuerySets de PropertyLead."""
+    """Aplica isolamento por Organization, Anti-IDOR e filtros de negócio sobre QuerySets de PropertyLead."""
+    qs = filter_queryset_by_organization(qs, user)
     is_mgr = filters['is_manager']
     agent_id = filters['agent_id']
     date_from = filters['date_from']
@@ -409,7 +415,10 @@ def _build_filtered_querysets(user, filters):
         )
 
     # 2. Imóveis
-    props_qs = Property.objects.select_related('captured_by', 'owner')
+    props_qs = filter_queryset_by_organization(
+        Property.objects.select_related('captured_by', 'owner'),
+        user,
+    )
     if not is_mgr:
         props_qs = props_qs.filter(captured_by=user)
     elif agent_id is not None:
@@ -466,8 +475,11 @@ def _build_filtered_querysets(user, filters):
         )
 
     # 4. Visitas
-    visits_qs = PropertyVisit.objects.select_related(
-        'lead', 'lead__client', 'lead__stage', 'visit_property', 'agent'
+    visits_qs = filter_queryset_by_organization(
+        PropertyVisit.objects.select_related(
+            'lead', 'lead__client', 'lead__stage', 'visit_property', 'agent'
+        ),
+        user,
     )
     if not is_mgr:
         visits_qs = visits_qs.filter(agent=user)
@@ -499,8 +511,11 @@ def _build_filtered_querysets(user, filters):
         )
 
     # 5. Tarefas / Atividades
-    tasks_qs = Activity.objects.select_related(
-        'assigned_to', 'lead', 'lead__client', 'related_property'
+    tasks_qs = filter_queryset_by_organization(
+        Activity.objects.select_related(
+            'assigned_to', 'lead', 'lead__client', 'related_property'
+        ),
+        user,
     )
     if not is_mgr:
         tasks_qs = tasks_qs.filter(assigned_to=user)
@@ -558,7 +573,7 @@ def _build_filter_summary(user, filters):
     if not filters['is_manager']:
         summary.append(f"Corretor: {_user_display(user)}")
     elif filters['agent_id'] is not None:
-        agent_obj = User.objects.filter(pk=filters['agent_id']).first()
+        agent_obj = get_organization_users_qs(user).filter(pk=filters['agent_id']).first()
         agent_name = _user_display(agent_obj) if agent_obj else f"ID #{filters['agent_id']}"
         summary.append(f"Corretor: {agent_name}")
     else:

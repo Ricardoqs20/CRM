@@ -4,7 +4,6 @@ from typing import Any
 
 import mercadopago
 from django.conf import settings
-from mercadopago.config import RequestOptions
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +24,7 @@ class MercadoPagoError(Exception):
 
 
 class MercadoPagoService:
-    """Camada de integração encapsulada com o SDK oficial do Mercado Pago."""
+    """Camada de integração encapsulada exclusivamente para assinaturas recorrentes (/preapproval) no Mercado Pago."""
 
     def __init__(self, access_token: str | None = None) -> None:
         token = (access_token if access_token is not None else getattr(settings, 'MP_ACCESS_TOKEN', '')).strip()
@@ -60,41 +59,6 @@ class MercadoPagoService:
 
         return payload
 
-    def create_one_off_order(
-        self,
-        order_data: dict[str, Any],
-        idempotency_key: str,
-    ) -> dict[str, Any]:
-        """Cria Order avulsa (Cartão ou Pix) na API /v1/orders enviando X-Idempotency-Key."""
-        cleaned_key = (idempotency_key or '').strip()
-        if not cleaned_key:
-            raise ValueError('idempotency_key é obrigatório para criar orders no Mercado Pago.')
-
-        request_options = RequestOptions(
-            custom_headers={'X-Idempotency-Key': cleaned_key},
-        )
-        try:
-            result = self.sdk.order().create(order_data, request_options=request_options)
-        except Exception as exc:
-            logger.exception('Exceção ao criar order avulsa no Mercado Pago (idempotency_key=%s)', cleaned_key)
-            raise MercadoPagoError(f'Erro ao comunicar com o Mercado Pago ao criar order: {exc}') from exc
-
-        return self._handle_response(result, 'create_one_off_order')
-
-    def get_order(self, order_id: str) -> dict[str, Any]:
-        """Consulta dados atualizados de uma Order (/v1/orders/{order_id}) no Mercado Pago."""
-        cleaned_id = str(order_id or '').strip()
-        if not cleaned_id:
-            raise ValueError('order_id é obrigatório.')
-
-        try:
-            result = self.sdk.order().get(cleaned_id)
-        except Exception as exc:
-            logger.exception('Exceção ao consultar order %s no Mercado Pago', cleaned_id)
-            raise MercadoPagoError(f'Erro ao consultar order no Mercado Pago: {exc}') from exc
-
-        return self._handle_response(result, 'get_order')
-
     def create_card_subscription(
         self,
         payer_email: str,
@@ -102,9 +66,11 @@ class MercadoPagoService:
         reason: str,
         amount: float,
         external_reference: str,
+        frequency: int = 1,
+        frequency_type: str = 'months',
         back_url: str | None = None,
     ) -> dict[str, Any]:
-        """Cria assinatura recorrente mensal no cartão via endpoint /preapproval."""
+        """Cria assinatura recorrente (mensal ou anual) via endpoint /preapproval."""
         resolved_back_url = (back_url or getattr(settings, 'MP_BACK_URL', '') or '').strip()
         payload: dict[str, Any] = {
             'payer_email': (payer_email or '').strip(),
@@ -113,8 +79,8 @@ class MercadoPagoService:
             'external_reference': str(external_reference or '').strip(),
             'status': 'authorized',
             'auto_recurring': {
-                'frequency': 1,
-                'frequency_type': 'months',
+                'frequency': int(frequency),
+                'frequency_type': str(frequency_type or 'months').strip(),
                 'transaction_amount': round(float(amount), 2),
                 'currency_id': 'BRL',
             },
@@ -132,22 +98,22 @@ class MercadoPagoService:
 
         return self._handle_response(result, 'create_card_subscription')
 
-    def get_payment(self, payment_id: str) -> dict[str, Any]:
-        """Consulta dados atualizados de um pagamento no Mercado Pago."""
-        cleaned_id = str(payment_id or '').strip()
+    def cancel_subscription(self, preapproval_id: str) -> dict[str, Any]:
+        """Cancela a renovação automática de uma assinatura via PUT /preapproval/{id}."""
+        cleaned_id = str(preapproval_id or '').strip()
         if not cleaned_id:
-            raise ValueError('payment_id é obrigatório.')
+            raise ValueError('preapproval_id é obrigatório para cancelamento.')
 
         try:
-            result = self.sdk.payment().get(cleaned_id)
+            result = self.sdk.preapproval().update(cleaned_id, {'status': 'cancelled'})
         except Exception as exc:
-            logger.exception('Exceção ao consultar pagamento %s no Mercado Pago', cleaned_id)
-            raise MercadoPagoError(f'Erro ao consultar pagamento no Mercado Pago: {exc}') from exc
+            logger.exception('Exceção ao cancelar assinatura %s no Mercado Pago', cleaned_id)
+            raise MercadoPagoError(f'Erro ao cancelar assinatura no Mercado Pago: {exc}') from exc
 
-        return self._handle_response(result, 'get_payment')
+        return self._handle_response(result, 'cancel_subscription')
 
     def get_subscription(self, preapproval_id: str) -> dict[str, Any]:
-        """Consulta dados atualizados de uma assinatura (preapproval) no Mercado Pago."""
+        """Consulta dados atualizados de uma assinatura (/preapproval/{id}) no Mercado Pago."""
         cleaned_id = str(preapproval_id or '').strip()
         if not cleaned_id:
             raise ValueError('preapproval_id é obrigatório.')
@@ -159,3 +125,31 @@ class MercadoPagoService:
             raise MercadoPagoError(f'Erro ao consultar assinatura no Mercado Pago: {exc}') from exc
 
         return self._handle_response(result, 'get_subscription')
+
+    def get_authorized_payment(self, authorized_payment_id: str) -> dict[str, Any]:
+        """Consulta detalhes de uma cobrança recorrente (/authorized_payments/{id}) no Mercado Pago."""
+        cleaned_id = str(authorized_payment_id or '').strip()
+        if not cleaned_id:
+            raise ValueError('authorized_payment_id é obrigatório.')
+
+        try:
+            result = self.sdk.invoice().get(cleaned_id)
+        except Exception as exc:
+            logger.exception('Exceção ao consultar cobrança recorrente %s no Mercado Pago', cleaned_id)
+            raise MercadoPagoError(f'Erro ao consultar cobrança recorrente no Mercado Pago: {exc}') from exc
+
+        return self._handle_response(result, 'get_authorized_payment')
+
+    def get_payment(self, payment_id: str) -> dict[str, Any]:
+        """Consulta dados atualizados de um pagamento (/v1/payments/{id}) associado a assinatura."""
+        cleaned_id = str(payment_id or '').strip()
+        if not cleaned_id:
+            raise ValueError('payment_id é obrigatório.')
+
+        try:
+            result = self.sdk.payment().get(cleaned_id)
+        except Exception as exc:
+            logger.exception('Exceção ao consultar pagamento %s no Mercado Pago', cleaned_id)
+            raise MercadoPagoError(f'Erro ao consultar pagamento no Mercado Pago: {exc}') from exc
+
+        return self._handle_response(result, 'get_payment')

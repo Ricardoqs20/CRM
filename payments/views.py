@@ -1,303 +1,506 @@
 import json
 import logging
-import uuid
 from typing import Any
 
 from django.conf import settings
+from django.contrib import messages
 from django.contrib.auth.decorators import login_required
-from django.http import JsonResponse
-from django.shortcuts import render
+from django.http import HttpResponseForbidden, JsonResponse
+from django.shortcuts import redirect, render
 from django.urls import reverse
+from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import csrf_exempt, ensure_csrf_cookie
-from django.views.decorators.http import require_GET, require_POST
+from django.views.decorators.http import require_POST
 
-from core.security import rate_limit
+from core.models import UserProfile, get_or_create_default_organization
+from core.security import get_user_organization, is_user_manager, log_security_event, rate_limit
 from payments.logic import (
-    extract_order_first_payment,
-    extract_order_pix_data,
+    DowngradeBlockedError,
+    build_external_reference,
+    cancel_subscription_auto_renew,
+    get_organization_subscription,
+    is_subscription_titular,
     process_approved_payment,
-    process_order_status,
+    process_authorized_payment,
     sync_subscription_from_mp,
+    validate_plan_change_for_organization,
     verify_mp_webhook_signature,
 )
 from payments.models import Subscription
+from payments.plans import (
+    ACCOUNT_AGENCY,
+    PLAN_AGENCY_MONTHLY,
+    PLAN_INDIVIDUAL_MONTHLY,
+    VALID_PLAN_CODES,
+    build_whatsapp_support_url,
+    get_plan_catalog,
+    get_plan_spec,
+)
 from payments.services import MercadoPagoError, MercadoPagoService
 
 logger = logging.getLogger(__name__)
 
 
-def _parse_json_body(request, *, allow_empty: bool = False) -> tuple[dict[str, Any] | None, JsonResponse | None]:
-    raw_body = request.body or b''
-    if not raw_body.strip():
-        if allow_empty:
-            return {}, None
-        return None, JsonResponse({'error': 'Corpo JSON obrigatório.'}, status=400)
-
+def _parse_json_body(request) -> dict[str, Any]:
+    if not request.body:
+        return {}
     try:
-        data = json.loads(raw_body.decode('utf-8'))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return None, JsonResponse({'error': 'JSON inválido.'}, status=400)
-
-    if not isinstance(data, dict):
-        return None, JsonResponse({'error': 'Payload JSON deve ser um objeto.'}, status=400)
-
-    return data, None
+        parsed = json.loads(request.body.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError('JSON inválido no corpo da requisição.') from exc
+    if not isinstance(parsed, dict):
+        raise ValueError('O payload JSON deve ser um objeto.')
+    return parsed
 
 
-def _mp_error_response(exc: MercadoPagoError) -> JsonResponse:
-    status_code = exc.status_code if exc.status_code and 400 <= exc.status_code < 500 else 502
-    return JsonResponse(
-        {
-            'error': str(exc),
-            'details': exc.payload,
+def _wants_json(request) -> bool:
+    accept_hdr = (request.headers.get('Accept') or '').lower()
+    content_type = (request.content_type or '').lower()
+    return 'application/json' in accept_hdr or 'application/json' in content_type
+
+
+def _ensure_user_organization(user):
+    org = get_user_organization(user)
+    if org is not None:
+        return org
+    profile, _ = UserProfile.objects.get_or_create(user=user)
+    if profile.organization is None:
+        profile.organization = get_or_create_default_organization()
+        profile.save(update_fields=['organization'])
+    return profile.organization
+
+
+def _resolve_back_url(request) -> str:
+    configured = (getattr(settings, 'MP_BACK_URL', '') or '').strip()
+    if configured:
+        return configured
+    return request.build_absolute_uri(reverse('dashboard'))
+
+
+def _get_or_create_org_subscription(user, org, plan) -> Subscription:
+    existing = get_organization_subscription(org)
+    if existing is not None:
+        return existing
+    sub, _ = Subscription.objects.get_or_create(
+        user=user,
+        defaults={
+            'organization': org,
+            'status': Subscription.STATUS_PENDING,
+            'plan_code': plan.code,
+            'billing_cycle': plan.billing_cycle,
+            'plan_type': Subscription.PLAN_MONTHLY_CARD,
+            'auto_renew': True,
+            'cancel_at_period_end': False,
         },
-        status=status_code,
     )
+    if sub.organization_id != org.id:
+        sub.organization = org
+        sub.save(update_fields=['organization', 'updated_at'])
+    return sub
 
 
-@login_required(login_url='crm_login')
-@require_GET
+@login_required
+@never_cache
 @ensure_csrf_cookie
 def checkout_view(request):
-    """Exibe a página de checkout embutida com Mercado Pago Checkout Bricks."""
-    subscription = Subscription.objects.filter(user=request.user).first()
-    plan_price_decimal = settings.MP_MONTHLY_PLAN_PRICE
-    plan_price_brl = f'{plan_price_decimal:,.2f}'.replace(',', 'X').replace('.', ',').replace('X', '.')
-    plan_duration_days = settings.MP_PLAN_DURATION_DAYS
-    user_email = (request.user.email or '').strip()
+    """Renderiza o checkout 100% recorrente (Individual / Imobiliária, Mensal / Anual + Enterprise)."""
+    org = _ensure_user_organization(request.user)
+    subscription = get_organization_subscription(org)
+
+    if not is_subscription_titular(request.user, org):
+        log_security_event(
+            action='unauthorized_access',
+            target=f'Organization #{org.id}',
+            details='Membro não-titular tentou acessar o checkout financeiro da organização.',
+            user=request.user,
+            request=request,
+        )
+        if subscription is None or not subscription.is_active:
+            return redirect('payments:subscription_pending')
+        return render(
+            request,
+            'payments/subscription_pending.html',
+            {
+                'organization': org,
+                'subscription': subscription,
+                'is_org_active': True,
+                'can_contact_whatsapp': is_user_manager(request.user),
+            },
+            status=403,
+        )
+
+    catalog = get_plan_catalog()
+    plans_public = {code: spec.to_public_dict() for code, spec in catalog.items()}
+
+    requested_plan = (request.GET.get('plan') or '').strip().lower()
+    if requested_plan in VALID_PLAN_CODES:
+        default_plan_code = requested_plan
+    elif subscription and subscription.plan_code in VALID_PLAN_CODES:
+        default_plan_code = subscription.plan_code
+    elif org.account_type == ACCOUNT_AGENCY:
+        default_plan_code = PLAN_AGENCY_MONTHLY
+    else:
+        default_plan_code = PLAN_INDIVIDUAL_MONTHLY
+
+    active_members_count = org.active_members_count()
+    downgrade_blocked = bool(org.account_type == ACCOUNT_AGENCY and active_members_count > 1)
+    mp_public_key = (getattr(settings, 'MP_PUBLIC_KEY', '') or '').strip()
+
+    enterprise_whatsapp_url = build_whatsapp_support_url(
+        f'Olá! Gostaria de contratar o plano ImobiCRM Enterprise (31+ corretores) para a organização {org.name}.'
+    )
+    support_whatsapp_url = build_whatsapp_support_url(
+        f'Olá! Preciso de suporte com a assinatura da organização {org.name} no ImobiCRM.'
+    )
 
     checkout_config = {
-        'publicKey': settings.MP_PUBLIC_KEY,
-        'planPrice': float(plan_price_decimal),
-        'planPriceBrl': plan_price_brl,
-        'planDurationDays': plan_duration_days,
-        'userEmail': user_email,
-        'processPaymentUrl': reverse('payments:process_payment'),
+        'publicKey': mp_public_key,
         'createSubscriptionUrl': reverse('payments:create_subscription'),
-        'dashboardUrl': reverse('dashboard'),
+        'subscriptionDetailUrl': reverse('payments:subscription_detail'),
+        'userEmail': request.user.email or '',
+        'defaultPlanCode': default_plan_code,
+        'accountType': org.account_type,
+        'activeMembersCount': active_members_count,
+        'downgradeBlocked': downgrade_blocked,
+        'plans': plans_public,
     }
 
-    context = {
-        'mp_public_key': settings.MP_PUBLIC_KEY,
-        'plan_price': float(plan_price_decimal),
-        'plan_price_brl': plan_price_brl,
-        'plan_duration_days': plan_duration_days,
-        'user_email': user_email,
-        'subscription': subscription,
-        'checkout_config': checkout_config,
-    }
-    return render(request, 'payments/checkout.html', context)
-
-
-@login_required(login_url='crm_login')
-@require_POST
-def process_payment_view(request):
-    """Processa pagamento avulso (Cartão ou Pix) via API de Orders (/v1/orders) com preço do servidor."""
-    payload, error_response = _parse_json_body(request)
-    if error_response is not None:
-        return error_response
-
-    payment_method_id = str(payload.get('payment_method_id') or '').strip()
-    if not payment_method_id:
-        return JsonResponse({'error': 'payment_method_id é obrigatório.'}, status=400)
-
-    raw_payer = payload.get('payer') if isinstance(payload.get('payer'), dict) else {}
-    payer_email = str(raw_payer.get('email') or payload.get('payer_email') or request.user.email or '').strip()
-    if not payer_email:
-        return JsonResponse({'error': 'payer_email é obrigatório.'}, status=400)
-
-    selected_method = str(
-        payload.get('selected_payment_method')
-        or payload.get('payment_type_id')
-        or ''
-    ).strip().lower()
-
-    if payment_method_id.lower() == 'pix' or selected_method == 'bank_transfer':
-        pm_type = 'bank_transfer'
-    elif selected_method in ('credit_card', 'debit_card'):
-        pm_type = selected_method
-    elif payment_method_id.lower().startswith('deb'):
-        pm_type = 'debit_card'
-    else:
-        pm_type = 'credit_card'
-
-    payment_method_payload: dict[str, Any] = {
-        'id': payment_method_id,
-        'type': pm_type,
-    }
-
-    if pm_type != 'bank_transfer':
-        token = str(payload.get('token') or '').strip()
-        if not token:
-            return JsonResponse({'error': 'token do cartão é obrigatório.'}, status=400)
-        payment_method_payload['token'] = token
-
-        raw_installments = payload.get('installments')
-        try:
-            installments = max(1, int(raw_installments)) if raw_installments is not None else 1
-        except (TypeError, ValueError):
-            return JsonResponse({'error': 'installments inválido.'}, status=400)
-        payment_method_payload['installments'] = installments
-
-    subscription, _ = Subscription.objects.get_or_create(user=request.user)
-    server_amount = settings.MP_MONTHLY_PLAN_PRICE
-    total_amount_str = f'{server_amount:.2f}'
-
-    payer_payload: dict[str, Any] = {'email': payer_email}
-    if isinstance(raw_payer.get('identification'), dict):
-        payer_payload['identification'] = raw_payer['identification']
-    if raw_payer.get('first_name'):
-        payer_payload['first_name'] = str(raw_payer['first_name']).strip()
-    if raw_payer.get('last_name'):
-        payer_payload['last_name'] = str(raw_payer['last_name']).strip()
-
-    order_data: dict[str, Any] = {
-        'type': 'online',
-        'processing_mode': 'automatic',
-        'total_amount': total_amount_str,
-        'external_reference': f'sub_{subscription.id}',
-        'description': str(payload.get('description') or 'Assinatura Mensal ImobiCRM').strip()[:255],
-        'payer': payer_payload,
-        'transactions': {
-            'payments': [
-                {
-                    'amount': total_amount_str,
-                    'payment_method': payment_method_payload,
-                }
-            ]
-        },
-    }
-
-    idempotency_key = str(uuid.uuid4())
-
-    try:
-        service = MercadoPagoService()
-        mp_response = service.create_one_off_order(order_data, idempotency_key=idempotency_key)
-    except MercadoPagoError as exc:
-        return _mp_error_response(exc)
-
-    payment = process_order_status(mp_response, subscription=subscription)
-    sub_status = payment.subscription.status if payment is not None else subscription.status
-
-    first_tx = extract_order_first_payment(mp_response)
-    pix_data = extract_order_pix_data(mp_response)
-    order_id = str(mp_response.get('id') or '')
-    tx_payment_id = str(first_tx.get('id') or '')
-
-    return JsonResponse(
+    return render(
+        request,
+        'payments/checkout.html',
         {
-            'order_id': order_id,
-            'payment_id': tx_payment_id or order_id,
-            'status': str(mp_response.get('status') or first_tx.get('status') or ''),
-            'status_detail': str(mp_response.get('status_detail') or first_tx.get('status_detail') or ''),
-            'amount': total_amount_str,
-            'subscription_status': sub_status,
-            'qr_code': pix_data['qr_code'],
-            'qr_code_base64': pix_data['qr_code_base64'],
-            'ticket_url': pix_data['ticket_url'],
+            'mp_public_key': mp_public_key,
+            'plans': catalog,
+            'plans_json': plans_public,
+            'default_plan_code': default_plan_code,
+            'organization': org,
+            'subscription': subscription,
+            'active_members_count': active_members_count,
+            'downgrade_blocked': downgrade_blocked,
+            'is_expired_redirect': request.GET.get('expired') == '1',
+            'user_email': request.user.email or '',
+            'enterprise_whatsapp_url': enterprise_whatsapp_url,
+            'support_whatsapp_url': support_whatsapp_url,
+            'checkout_config': checkout_config,
         },
-        status=200,
     )
 
 
-@login_required(login_url='crm_login')
+@login_required
 @require_POST
+@never_cache
+@rate_limit('payments_create_subscription', 10, 60, methods=('POST',), scope='user_ip')
 def create_subscription_view(request):
-    """Cria assinatura mensal recorrente no cartão (/preapproval) com preço definido no servidor."""
-    payload, error_response = _parse_json_body(request)
-    if error_response is not None:
-        return error_response
+    """Cria assinatura recorrente via /preapproval usando exclusivamente preços e regras do servidor."""
+    org = _ensure_user_organization(request.user)
+    if not is_subscription_titular(request.user, org):
+        log_security_event(
+            action='unauthorized_access',
+            target=f'Organization #{org.id}',
+            details='Membro não-titular tentou contratar assinatura da organização.',
+            user=request.user,
+            request=request,
+        )
+        return JsonResponse(
+            {'error': 'Apenas o titular responsável da conta pode gerenciar ou contratar a assinatura.'},
+            status=403,
+        )
+
+    try:
+        payload = _parse_json_body(request)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+
+    raw_plan_code = payload.get('plan_code')
+    try:
+        plan = get_plan_spec(raw_plan_code)
+    except ValueError:
+        return JsonResponse(
+            {'error': 'Selecione um plano recorrente válido (Individual ou Imobiliária, Mensal ou Anual).'},
+            status=400,
+        )
+
+    try:
+        validate_plan_change_for_organization(org, plan)
+    except DowngradeBlockedError as exc:
+        return JsonResponse({'error': str(exc)}, status=409)
 
     card_token_id = str(payload.get('card_token_id') or payload.get('token') or '').strip()
     if not card_token_id:
-        return JsonResponse({'error': 'card_token_id é obrigatório.'}, status=400)
+        return JsonResponse(
+            {'error': 'Token do cartão não informado para criar a assinatura recorrente.'},
+            status=400,
+        )
 
-    raw_payer = payload.get('payer') if isinstance(payload.get('payer'), dict) else {}
-    payer_email = str(payload.get('payer_email') or raw_payer.get('email') or request.user.email or '').strip()
+    payer_email = str(payload.get('payer_email') or request.user.email or '').strip()
     if not payer_email:
-        return JsonResponse({'error': 'payer_email é obrigatório.'}, status=400)
+        return JsonResponse(
+            {'error': 'Informe um e-mail válido do pagador para a assinatura.'},
+            status=400,
+        )
 
-    subscription, _ = Subscription.objects.get_or_create(user=request.user)
-    server_amount = settings.MP_MONTHLY_PLAN_PRICE
-    back_url = (getattr(settings, 'MP_BACK_URL', '') or '').strip() or request.build_absolute_uri('/dashboard/')
+    subscription = _get_or_create_org_subscription(request.user, org, plan)
 
     try:
         service = MercadoPagoService()
         mp_response = service.create_card_subscription(
             payer_email=payer_email,
             card_token_id=card_token_id,
-            reason='Assinatura Mensal ImobiCRM',
-            amount=float(server_amount),
-            external_reference=f'sub:{subscription.id}',
-            back_url=back_url,
+            reason=plan.reason,
+            amount=float(plan.price),
+            frequency=plan.frequency,
+            frequency_type=plan.frequency_type,
+            external_reference=build_external_reference(subscription.id, plan.code),
+            back_url=_resolve_back_url(request),
         )
     except MercadoPagoError as exc:
-        return _mp_error_response(exc)
+        return JsonResponse(
+            {'error': str(exc)},
+            status=exc.status_code if exc.status_code and 400 <= exc.status_code < 500 else 502,
+        )
 
-    synced_sub = sync_subscription_from_mp(mp_response, subscription=subscription)
+    synced = sync_subscription_from_mp(mp_response, subscription=subscription, plan_code=plan.code)
+    if synced is None:
+        return JsonResponse({'error': 'Falha ao sincronizar assinatura local.'}, status=500)
+
+    org.refresh_from_db()
+    log_security_event(
+        action='permission_changed',
+        target=f'Subscription #{synced.id}',
+        details=(
+            f'Assinatura recorrente {synced.plan_code} ({mp_response.get("status", "")}) '
+            f'vinculada à Organization #{org.id}.'
+        ),
+        user=request.user,
+        request=request,
+    )
 
     return JsonResponse(
         {
-            'preapproval_id': str(mp_response.get('id') or ''),
-            'status': mp_response.get('status') or '',
-            'amount': str(server_amount),
-            'subscription_status': synced_sub.status if synced_sub is not None else subscription.status,
+            'preapproval_id': synced.mp_preapproval_id or mp_response.get('id', ''),
+            'status': mp_response.get('status', ''),
+            'subscription_status': synced.status,
+            'plan_code': synced.plan_code,
+            'billing_cycle': synced.billing_cycle,
+            'auto_renew': synced.auto_renew,
+            'cancel_at_period_end': synced.cancel_at_period_end,
+            'current_period_end': synced.current_period_end.isoformat() if synced.current_period_end else None,
+            'organization_account_type': org.account_type,
+            'organization_max_active_users': org.max_active_users,
+        }
+    )
+
+
+@login_required
+@never_cache
+@ensure_csrf_cookie
+def subscription_detail_view(request):
+    """Aba Assinatura: status do plano recorrente, próxima cobrança, cancelamento self-serve e suporte."""
+    org = _ensure_user_organization(request.user)
+    subscription = get_organization_subscription(org)
+    is_titular = is_subscription_titular(request.user, org)
+    payments_history = list(subscription.payments.all()[:12]) if subscription else []
+    plan_spec = subscription.plan_spec if subscription else None
+
+    enterprise_whatsapp_url = build_whatsapp_support_url(
+        f'Olá! Gostaria de saber mais sobre o plano ImobiCRM Enterprise (31+ corretores) para {org.name}.'
+    )
+    support_whatsapp_url = build_whatsapp_support_url(
+        f'Olá! Preciso de suporte sobre minha assinatura ImobiCRM ({org.name}).'
+    )
+
+    return render(
+        request,
+        'payments/subscription_detail.html',
+        {
+            'organization': org,
+            'subscription': subscription,
+            'plan_spec': plan_spec,
+            'is_titular': is_titular,
+            'can_contact_whatsapp': is_titular or is_user_manager(request.user),
+            'payments_history': payments_history,
+            'enterprise_whatsapp_url': enterprise_whatsapp_url,
+            'support_whatsapp_url': support_whatsapp_url,
         },
-        status=200,
+    )
+
+
+@login_required
+@require_POST
+@never_cache
+@rate_limit('payments_cancel_subscription', 10, 60, methods=('POST',), scope='user_ip')
+def cancel_subscription_view(request):
+    """
+    Cancela a renovação automática no Mercado Pago (PUT /preapproval/{id} com status='cancelled')
+    e mantém o acesso ativo até o término de current_period_end.
+    """
+    org = _ensure_user_organization(request.user)
+    if not is_subscription_titular(request.user, org):
+        log_security_event(
+            action='unauthorized_access',
+            target=f'Organization #{org.id}',
+            details='Membro não-titular tentou cancelar a assinatura da organização.',
+            user=request.user,
+            request=request,
+        )
+        if _wants_json(request):
+            return JsonResponse(
+                {'error': 'Apenas o titular responsável da conta pode cancelar a renovação automática.'},
+                status=403,
+            )
+        return HttpResponseForbidden('Apenas o titular responsável da conta pode cancelar a renovação automática.')
+
+    subscription = get_organization_subscription(org)
+    if subscription is None:
+        if _wants_json(request):
+            return JsonResponse({'error': 'Nenhuma assinatura encontrada para esta organização.'}, status=404)
+        messages.warning(request, 'Nenhuma assinatura encontrada para esta organização.')
+        return redirect('payments:checkout')
+
+    if subscription.mp_preapproval_id:
+        try:
+            service = MercadoPagoService()
+            service.cancel_subscription(subscription.mp_preapproval_id)
+        except MercadoPagoError as exc:
+            if _wants_json(request):
+                return JsonResponse({'error': str(exc)}, status=502)
+            messages.error(request, f'Não foi possível cancelar no Mercado Pago: {exc}')
+            return redirect('payments:subscription_detail')
+
+    updated_sub = cancel_subscription_auto_renew(subscription)
+    period_end_str = (
+        updated_sub.current_period_end.strftime('%d/%m/%Y')
+        if updated_sub.current_period_end
+        else 'o fim do ciclo atual'
+    )
+    log_security_event(
+        action='permission_changed',
+        target=f'Subscription #{updated_sub.id}',
+        details=(
+            f'Renovação automática cancelada pelo titular ({request.user.username}); '
+            f'acesso mantido até {updated_sub.current_period_end}.'
+        ),
+        user=request.user,
+        request=request,
+    )
+
+    if _wants_json(request):
+        return JsonResponse(
+            {
+                'status': updated_sub.status,
+                'auto_renew': updated_sub.auto_renew,
+                'cancel_at_period_end': updated_sub.cancel_at_period_end,
+                'is_active': updated_sub.is_active,
+                'current_period_end': (
+                    updated_sub.current_period_end.isoformat() if updated_sub.current_period_end else None
+                ),
+            }
+        )
+
+    messages.success(
+        request,
+        f'Renovação automática cancelada com sucesso. Seu acesso permanece ativo até {period_end_str}.',
+    )
+    return redirect('payments:subscription_detail')
+
+
+@login_required
+@never_cache
+def subscription_pending_view(request):
+    """Tela amigável exibida a corretores/gestores não-titulares quando a assinatura da imobiliária está pendente."""
+    org = _ensure_user_organization(request.user)
+    subscription = get_organization_subscription(org)
+    is_titular = is_subscription_titular(request.user, org)
+
+    if subscription is not None and subscription.is_active:
+        return redirect('dashboard')
+    if is_titular:
+        return redirect('payments:checkout')
+
+    support_whatsapp_url = build_whatsapp_support_url(
+        f'Olá! Preciso de ajuda sobre a pendência da assinatura da imobiliária {org.name} no ImobiCRM.'
+    )
+    return render(
+        request,
+        'payments/subscription_pending.html',
+        {
+            'organization': org,
+            'subscription': subscription,
+            'is_org_active': False,
+            'can_contact_whatsapp': is_user_manager(request.user),
+            'support_whatsapp_url': support_whatsapp_url,
+        },
     )
 
 
 @csrf_exempt
 @require_POST
-@rate_limit('webhook_mercadopago', max_requests=120, window_seconds=60, scope='ip')
 def mercadopago_webhook_view(request):
-    """Recebe notificações de webhook do Mercado Pago, valida HMAC e consulta a API oficial."""
-    payload, error_response = _parse_json_body(request, allow_empty=True)
-    if error_response is not None:
-        return error_response
+    """
+    Endpoint oficial de webhooks recorrentes do Mercado Pago.
+    Processa exclusivamente assinaturas recorrentes (subscription_preapproval,
+    subscription_authorized_payment e payment recorrente) validando assinatura HMAC SHA-256.
+    """
+    try:
+        payload = _parse_json_body(request)
+    except ValueError:
+        payload = {}
 
-    body_data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
-    data_id = (
+    data_obj = payload.get('data') if isinstance(payload.get('data'), dict) else {}
+    data_id = str(
         request.GET.get('data.id')
         or request.GET.get('id')
-        or body_data.get('id')
+        or data_obj.get('id')
         or payload.get('id')
-    )
-    data_id_str = str(data_id).strip() if data_id is not None else ''
+        or ''
+    ).strip()
 
-    is_valid_signature = verify_mp_webhook_signature(
-        x_signature=request.headers.get('x-signature'),
-        x_request_id=request.headers.get('x-request-id'),
-        data_id=data_id_str,
-    )
-    if not is_valid_signature:
-        logger.warning('Webhook Mercado Pago rejeitado por assinatura inválida (data_id=%r).', data_id_str)
-        return JsonResponse({'error': 'Assinatura do webhook inválida.'}, status=401)
-
-    topic = str(
-        request.GET.get('type')
-        or request.GET.get('topic')
-        or payload.get('type')
+    event_type = str(
+        payload.get('type')
         or payload.get('topic')
+        or request.GET.get('type')
+        or request.GET.get('topic')
         or ''
     ).strip().lower()
-    action = str(payload.get('action') or '').strip().lower()
+
+    x_signature = request.headers.get('X-Signature') or request.META.get('HTTP_X_SIGNATURE')
+    x_request_id = request.headers.get('X-Request-Id') or request.META.get('HTTP_X_REQUEST_ID')
+
+    if not verify_mp_webhook_signature(
+        x_signature=x_signature,
+        x_request_id=x_request_id,
+        data_id=data_id,
+    ):
+        log_security_event(
+            action='webhook_rejected',
+            target=f'mercadopago:{event_type or "unknown"}:{data_id or "none"}',
+            details='Assinatura HMAC X-Signature ausente ou inválida no webhook do Mercado Pago.',
+            request=request,
+        )
+        return JsonResponse({'error': 'Assinatura de webhook inválida.'}, status=401)
+
+    if not data_id:
+        return JsonResponse({'received': True, 'ignored': True})
+
+    if event_type in ('order', 'orders', 'merchant_order'):
+        logger.info('Evento legado avulso (%s, id=%s) ignorado: apenas recorrência é aceita.', event_type, data_id)
+        return JsonResponse({'received': True, 'ignored': True})
 
     try:
         service = MercadoPagoService()
-        if topic in ('order', 'orders') or (not topic and action.startswith('order.')):
-            mp_order_data = service.get_order(data_id_str)
-            process_order_status(mp_order_data)
-        elif topic in ('payment', 'payments') or (not topic and action.startswith('payment.')):
-            mp_payment_data = service.get_payment(data_id_str)
-            process_approved_payment(mp_payment_data)
-        elif topic in ('subscription_preapproval', 'preapproval') or 'preapproval' in topic:
-            mp_preapproval_data = service.get_subscription(data_id_str)
-            sync_subscription_from_mp(mp_preapproval_data)
+        if event_type == 'subscription_preapproval':
+            mp_subscription = service.get_subscription(data_id)
+            sync_subscription_from_mp(mp_subscription)
+        elif event_type == 'subscription_authorized_payment':
+            mp_invoice = service.get_authorized_payment(data_id)
+            process_authorized_payment(mp_invoice)
+        elif event_type == 'payment':
+            mp_payment = service.get_payment(data_id)
+            process_approved_payment(mp_payment)
         else:
-            logger.info('Webhook Mercado Pago recebido com tópico não tratado: type=%r action=%r', topic, action)
+            logger.info('Evento Mercado Pago ignorado (type=%s, id=%s).', event_type, data_id)
     except MercadoPagoError as exc:
-        logger.warning('Erro ao consultar API oficial no webhook Mercado Pago (data_id=%s): %s', data_id_str, exc)
-        return JsonResponse({'error': 'Falha temporária ao consultar Mercado Pago.'}, status=502)
+        logger.warning('Erro ao consultar Mercado Pago no webhook (%s %s): %s', event_type, data_id, exc)
+        return JsonResponse({'error': 'Erro ao sincronizar evento com Mercado Pago.'}, status=502)
 
-    return JsonResponse({'status': 'ok'}, status=200)
+    return JsonResponse({'received': True})

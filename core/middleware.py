@@ -1,16 +1,21 @@
 import re
 
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import logout
 from django.http import JsonResponse
 from django.shortcuts import redirect
+from django.urls import reverse
 
+from .models import UserProfile
 from .security import (
     check_rate_limit,
     get_rate_limit_response_if_blocked,
+    get_user_organization,
     is_user_approved,
     log_security_event,
 )
+from payments.logic import get_organization_subscription, is_subscription_titular
 
 
 class AuthenticatedNoStoreMiddleware:
@@ -35,6 +40,8 @@ class AuthenticatedNoStoreMiddleware:
         '/relatorios/',
         '/templates/',
         '/properties/',
+        '/imobiliaria/',
+        '/conta/',
         '/api/',
         '/admin/',
         '/logout/',
@@ -185,10 +192,14 @@ class ApprovedUserMiddleware:
         '/api/webhook/leads',
         '/payments/checkout/',
         '/payments/checkout',
-        '/payments/api/process-payment/',
-        '/payments/api/process-payment',
+        '/payments/assinatura/',
+        '/payments/assinatura',
+        '/payments/assinatura-pendente/',
+        '/payments/assinatura-pendente',
         '/payments/api/create-subscription/',
         '/payments/api/create-subscription',
+        '/payments/api/cancel-subscription/',
+        '/payments/api/cancel-subscription',
         '/payments/webhooks/mercadopago/',
         '/payments/webhooks/mercadopago',
         '/integrations/feed-portais.xml',
@@ -271,4 +282,145 @@ class ApprovedUserMiddleware:
             response['Cache-Control'] = 'no-store'
             return response
 
+        if (
+            user is not None
+            and getattr(user, 'is_authenticated', False)
+            and not getattr(user, 'is_superuser', False)
+            and not self._is_exempt_path(path)
+            and not path.startswith('/conta/alterar-senha')
+            and UserProfile.objects.filter(user_id=user.pk, must_change_password=True).exists()
+        ):
+            headers = getattr(request, 'headers', {}) or {}
+            hx_request = headers.get('HX-Request') if hasattr(headers, 'get') else None
+            accept_header = (headers.get('Accept') or '') if hasattr(headers, 'get') else ''
+            if (
+                path.startswith('/api/')
+                or hx_request == 'true'
+                or 'application/json' in accept_header
+            ):
+                response = JsonResponse(
+                    {'detail': 'Troca de senha obrigatória no primeiro acesso antes de continuar.'},
+                    status=403,
+                )
+                response['Cache-Control'] = 'no-store'
+                return response
+            response = redirect('account_change_password')
+            response['Cache-Control'] = 'no-store'
+            return response
+
         return self.get_response(request)
+
+
+class OrganizationSubscriptionMiddleware:
+    """
+    Aplica herança de assinatura da Organization:
+    - Se a organização possui assinatura ativa, todos os membros ativos acessam normalmente.
+    - Se a assinatura estiver vencida/pendente (ou ausente com REQUIRE_ORGANIZATION_SUBSCRIPTION=True):
+      - O titular (owner/individual) é redirecionado para /payments/checkout/;
+      - Membros vinculados (agent/manager não-titulares) vão para /payments/assinatura-pendente/.
+    """
+
+    EXEMPT_EXACT_PATHS = {
+        '/favicon.ico',
+        '/robots.txt',
+        '/sw.js',
+        '/manifest.json',
+        '/api/webhooks/leads/',
+        '/api/webhooks/leads',
+        '/api/webhook/leads/',
+        '/api/webhook/leads',
+        '/integrations/feed-portais.xml',
+    }
+
+    EXEMPT_PREFIXES = (
+        '/login/',
+        '/logout/',
+        '/health/',
+        '/privacidade/',
+        '/login/google/',
+        '/auth/google/',
+        '/admin/',
+        '/static/',
+        '/payments/',
+        '/conta/alterar-senha/',
+    )
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    @classmethod
+    def _is_exempt_path(cls, path: str) -> bool:
+        if (
+            path in cls.EXEMPT_EXACT_PATHS
+            or ApprovedUserMiddleware._ICAL_FEED_PATH_RE.match(path)
+            or ApprovedUserMiddleware._PORTAL_MEDIA_PATH_RE.match(path)
+        ):
+            return True
+        for prefix in cls.EXEMPT_PREFIXES:
+            if path.startswith(prefix) or path == prefix.rstrip('/'):
+                return True
+        return False
+
+    @staticmethod
+    def _is_api_or_async_request(request, path: str) -> bool:
+        headers = getattr(request, 'headers', {}) or {}
+        hx_request = headers.get('HX-Request') if hasattr(headers, 'get') else None
+        accept_header = (headers.get('Accept') or '').lower() if hasattr(headers, 'get') else ''
+        return (
+            path.startswith('/api/')
+            or hx_request == 'true'
+            or 'application/json' in accept_header
+        )
+
+    def __call__(self, request):
+        path = getattr(request, 'path', '') or ''
+        user = getattr(request, 'user', None)
+
+        if (
+            user is None
+            or not getattr(user, 'is_authenticated', False)
+            or getattr(user, 'is_superuser', False)
+            or self._is_exempt_path(path)
+        ):
+            return self.get_response(request)
+
+        org = get_user_organization(user)
+        if org is None:
+            return self.get_response(request)
+
+        org_sub = get_organization_subscription(org)
+        if org_sub is not None and org_sub.is_active:
+            return self.get_response(request)
+
+        require_all = bool(getattr(settings, 'REQUIRE_ORGANIZATION_SUBSCRIPTION', False))
+        should_block = (org_sub is not None and not org_sub.is_active) or (org_sub is None and require_all)
+        if not should_block:
+            return self.get_response(request)
+
+        is_titular = is_subscription_titular(user, org)
+        if self._is_api_or_async_request(request, path):
+            if is_titular:
+                response = JsonResponse(
+                    {
+                        'error': 'Sua assinatura está pendente ou expirada. Regularize no checkout.',
+                        'redirect_url': reverse('payments:checkout'),
+                    },
+                    status=402,
+                )
+            else:
+                response = JsonResponse(
+                    {
+                        'error': 'A assinatura da sua imobiliária está pendente. Entre em contato com o responsável pela conta.',
+                        'redirect_url': reverse('payments:subscription_pending'),
+                    },
+                    status=402,
+                )
+            response['Cache-Control'] = 'no-store'
+            return response
+
+        if is_titular:
+            response = redirect(f"{reverse('payments:checkout')}?expired=1")
+        else:
+            response = redirect('payments:subscription_pending')
+        response['Cache-Control'] = 'no-store'
+        return response

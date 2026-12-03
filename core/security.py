@@ -14,7 +14,7 @@ from django.contrib.auth.models import User
 from django.core.cache import cache, caches
 from django.core.cache.backends.db import DatabaseCache
 from django.db import IntegrityError, OperationalError, connections, models, router, transaction
-from django.db.models import Case, IntegerField, Q, When
+from django.db.models import Case, F, IntegerField, Q, When
 from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
 from django.utils.http import url_has_allowed_host_and_scheme
@@ -22,6 +22,7 @@ from rest_framework.permissions import BasePermission
 from core.models import (
     Activity,
     InteractionLog,
+    Organization,
     Person,
     Property,
     PropertyKeyMovement,
@@ -29,6 +30,7 @@ from core.models import (
     PropertyVisit,
     SecurityAuditLog,
     UserProfile,
+    WhatsAppTemplate,
 )
 
 logger = logging.getLogger(__name__)
@@ -352,16 +354,102 @@ def get_safe_redirect_url(request, candidate_url: str | None, fallback: str = '/
 
 
 # ==========================================
-# CONTROLE DE ACESSO E ANTI-IDOR (ISOLAMENTO DE CARTEIRA)
+# CONTROLE DE ACESSO E ANTI-IDOR (ISOLAMENTO DE CARTEIRA E TENANT)
 # ==========================================
 
+def get_user_organization_id(user) -> int | None:
+    """Retorna o organization_id do UserProfile do usuário autenticado, ou None."""
+    if not user or not getattr(user, 'is_authenticated', False):
+        return None
+    return (
+        UserProfile.objects.filter(user_id=user.id, organization_id__isnull=False)
+        .values_list('organization_id', flat=True)
+        .first()
+    )
+
+
+def get_user_organization(user):
+    """Retorna a Organization vinculada ao usuário autenticado, ou None."""
+    if not user or not getattr(user, 'is_authenticated', False):
+        return None
+    profile = (
+        UserProfile.objects.filter(user_id=user.id, organization__isnull=False)
+        .select_related('organization')
+        .first()
+    )
+    return profile.organization if profile else None
+
+
+def is_user_org_owner(user) -> bool:
+    """Retorna True se o usuário é titular ('owner') ativo de uma Organization."""
+    if not user or not getattr(user, 'is_authenticated', False):
+        return False
+    return UserProfile.objects.filter(
+        user=user,
+        role='owner',
+        organization__is_active=True,
+    ).exists()
+
+
 def is_user_manager(user) -> bool:
-    """Verifica se o usuário é Administrador (superuser) ou Gestor da imobiliária."""
+    """Verifica se o usuário é Superusuário, Dono da Imobiliária ('owner') ou Gestor ('manager')."""
     if not user or not getattr(user, 'is_authenticated', False):
         return False
     if user.is_superuser:
         return True
-    return UserProfile.objects.filter(user=user, role='manager').exists()
+    return (
+        UserProfile.objects.filter(user=user, role__in=('owner', 'manager'))
+        .filter(Q(organization__isnull=True) | Q(organization__is_active=True))
+        .exists()
+    )
+
+
+def is_same_organization(user, obj, *, obj_org_id=None) -> bool:
+    """
+    Garante fronteira estrita entre organizações (Tenant Boundary).
+    Usuários vinculados a uma Organization só acessam registros da mesma Organization.
+    Superusuários de plataforma sem Organization mantêm visão administrativa global.
+    """
+    if not user or not getattr(user, 'is_authenticated', False):
+        return False
+    user_org_id = get_user_organization_id(user)
+    if user_org_id is None:
+        return bool(getattr(user, 'is_superuser', False))
+    if obj is None and obj_org_id is None:
+        return False
+    target_org_id = obj_org_id
+    if target_org_id is None:
+        if isinstance(obj, User):
+            target_org_id = get_user_organization_id(obj)
+        elif isinstance(obj, Organization):
+            target_org_id = obj.pk
+        else:
+            target_org_id = getattr(obj, 'organization_id', None)
+    return target_org_id is not None and target_org_id == user_org_id
+
+
+def filter_queryset_by_organization(qs, user, *, org_field: str = 'organization_id'):
+    """Aplica o filtro obrigatório de organização no QuerySet (fail-closed)."""
+    if not user or not getattr(user, 'is_authenticated', False):
+        return qs.none()
+    org_id = get_user_organization_id(user)
+    if org_id is not None:
+        return qs.filter(**{org_field: org_id})
+    if getattr(user, 'is_superuser', False):
+        return qs
+    return qs.none()
+
+
+def get_organization_users_qs(user):
+    """Retorna usuários ativos pertencentes à mesma Organization do usuário atual."""
+    if not user or not getattr(user, 'is_authenticated', False):
+        return User.objects.none()
+    org_id = get_user_organization_id(user)
+    if org_id is not None:
+        return User.objects.filter(is_active=True, profile__organization_id=org_id).distinct()
+    if getattr(user, 'is_superuser', False):
+        return User.objects.filter(is_active=True)
+    return User.objects.none()
 
 
 def is_user_approved(user) -> bool:
@@ -394,9 +482,19 @@ class IsApprovedUser(BasePermission):
         )
 
 
+def get_accessible_leads_qs(user):
+    """Retorna QuerySet de leads isolado por Organization e, para não-gestores, pela carteira."""
+    qs = filter_queryset_by_organization(PropertyLead.objects.all(), user)
+    if not is_user_manager(user):
+        qs = qs.filter(agent=user)
+    return qs
+
+
 def can_access_lead(user, lead: PropertyLead) -> bool:
-    """Garante que não-gestores acessem apenas leads de sua própria carteira."""
-    if not user or not user.is_authenticated:
+    """Garante fronteira de Organization primeiro e, para não-gestores, isolamento de carteira."""
+    if not user or not getattr(user, 'is_authenticated', False) or lead is None:
+        return False
+    if not is_same_organization(user, lead):
         return False
     if is_user_manager(user):
         return True
@@ -405,13 +503,14 @@ def can_access_lead(user, lead: PropertyLead) -> bool:
 
 def get_accessible_persons_qs(user):
     """
-    Retorna QuerySet de Person acessíveis ao usuário conforme isolamento Anti-IDOR de carteira.
+    Retorna QuerySet de Person acessíveis ao usuário conforme fronteira de Organization e Anti-IDOR.
     """
+    base_qs = filter_queryset_by_organization(Person.objects.all(), user)
     if not user or not getattr(user, 'is_authenticated', False):
-        return Person.objects.none()
+        return base_qs
     if is_user_manager(user):
-        return Person.objects.all()
-    return Person.objects.filter(
+        return base_qs
+    return base_qs.filter(
         Q(assigned_agent=user)
         | Q(leads__agent=user)
         | Q(owned_properties__captured_by=user)
@@ -420,17 +519,18 @@ def get_accessible_persons_qs(user):
 
 def get_permitted_owners_qs(user, current_owner_id=None):
     """
-    Retorna QuerySet de proprietários permitidos para seleção em formulários de imóveis.
+    Retorna QuerySet de proprietários permitidos da mesma Organization para formulários de imóveis.
     """
+    base_qs = filter_queryset_by_organization(Person.objects.all(), user)
     if not user or not getattr(user, 'is_authenticated', False):
-        return Person.objects.none()
+        return base_qs
     if is_user_manager(user):
-        qs = Person.objects.all()
+        qs = base_qs
     else:
         q_filter = Q(assigned_agent=user, client_type='owner') | Q(owned_properties__captured_by=user)
         if current_owner_id:
             q_filter |= Q(pk=current_owner_id, owned_properties__captured_by=user)
-        qs = Person.objects.filter(q_filter).distinct()
+        qs = base_qs.filter(q_filter).distinct()
     return qs.order_by(
         Case(When(client_type='owner', then=0), default=1, output_field=IntegerField()),
         'name',
@@ -439,10 +539,11 @@ def get_permitted_owners_qs(user, current_owner_id=None):
 
 def can_access_person(user, person: Person) -> bool:
     """
-    Garante que corretores não-administradores acessem apenas contatos atribuídos à sua carteira,
-    clientes de leads sob sua responsabilidade ou proprietários de imóveis que captaram.
+    Garante fronteira de Organization e isolamento de carteira para acesso a contatos.
     """
     if not user or not getattr(user, 'is_authenticated', False) or person is None:
+        return False
+    if not is_same_organization(user, person):
         return False
     if is_user_manager(user):
         return True
@@ -456,8 +557,10 @@ def can_access_person(user, person: Person) -> bool:
 
 
 def can_edit_person(user, person: Person) -> bool:
-    """Apenas gestores, o corretor atribuído ou corretor com acesso quando não há responsável."""
+    """Apenas gestores da Organization, o corretor atribuído ou com acesso quando sem responsável."""
     if not user or not getattr(user, 'is_authenticated', False) or person is None:
+        return False
+    if not is_same_organization(user, person):
         return False
     if is_user_manager(user):
         return True
@@ -470,10 +573,12 @@ def can_edit_person(user, person: Person) -> bool:
 
 def can_delete_person(user, person: Person) -> bool:
     """
-    Impede deleção quando há negócios vinculados (PROTECT) ou imóveis captados por outros corretores.
-    Para não-gestores, exige ainda que o contato esteja atribuído ao próprio usuário.
+    Exige mesma Organization e impede deleção quando há negócios vinculados (PROTECT)
+    ou imóveis captados por outros corretores.
     """
     if not user or not getattr(user, 'is_authenticated', False) or person is None:
+        return False
+    if not is_same_organization(user, person):
         return False
     if PropertyLead.objects.filter(client=person).exists():
         return False
@@ -505,7 +610,7 @@ def find_person_by_phone(phone: str, queryset=None):
 
 
 def get_user_team_id(user) -> int | None:
-    """Retorna o ID da equipe ativa vinculada ao usuário autenticado, ou None."""
+    """Retorna o ID da equipe ativa da mesma Organization vinculada ao usuário autenticado, ou None."""
     if not user or not getattr(user, 'is_authenticated', False):
         return None
     return (
@@ -514,6 +619,11 @@ def get_user_team_id(user) -> int | None:
             team__isnull=False,
             team__is_active=True,
         )
+        .filter(
+            Q(organization__isnull=True)
+            | Q(team__organization__isnull=True)
+            | Q(team__organization_id=F('organization_id'))
+        )
         .values_list('team_id', flat=True)
         .first()
     )
@@ -521,28 +631,29 @@ def get_user_team_id(user) -> int | None:
 
 def get_accessible_properties_qs(user, scope: str = 'mine'):
     """
-    Retorna QuerySet de Property visíveis ao usuário conforme escopo ('mine', 'team',
-    'mine_and_team' ou 'all'), isolando imóveis não compartilhados de outros corretores.
+    Retorna QuerySet de Property visíveis ao usuário dentro da sua Organization,
+    conforme escopo ('mine', 'team', 'mine_and_team' ou 'all').
     """
     if not user or not getattr(user, 'is_authenticated', False):
         return Property.objects.none()
 
+    base_qs = filter_queryset_by_organization(Property.objects.all(), user)
     team_id = get_user_team_id(user)
 
     if is_user_manager(user):
         if scope == 'mine':
-            return Property.objects.filter(captured_by=user)
+            return base_qs.filter(captured_by=user)
         if scope == 'team':
             if team_id:
-                return Property.objects.filter(
+                return base_qs.filter(
                     share_with_team=True,
                     captured_by__profile__team_id=team_id,
                     captured_by__profile__team__is_active=True,
                 ).exclude(captured_by=user)
-            return Property.objects.none()
+            return base_qs.none()
         if scope == 'mine_and_team':
             if team_id:
-                return Property.objects.filter(
+                return base_qs.filter(
                     Q(captured_by=user)
                     | Q(
                         share_with_team=True,
@@ -550,22 +661,22 @@ def get_accessible_properties_qs(user, scope: str = 'mine'):
                         captured_by__profile__team__is_active=True,
                     )
                 ).distinct()
-            return Property.objects.filter(captured_by=user)
-        return Property.objects.all()
+            return base_qs.filter(captured_by=user)
+        return base_qs
 
     if scope == 'mine':
-        return Property.objects.filter(captured_by=user)
+        return base_qs.filter(captured_by=user)
     if scope == 'team':
         if team_id:
-            return Property.objects.filter(
+            return base_qs.filter(
                 share_with_team=True,
                 captured_by__profile__team_id=team_id,
                 captured_by__profile__team__is_active=True,
             ).exclude(captured_by=user)
-        return Property.objects.none()
+        return base_qs.none()
     if scope in ('mine_and_team', 'all'):
         if team_id:
-            return Property.objects.filter(
+            return base_qs.filter(
                 Q(captured_by=user)
                 | Q(
                     share_with_team=True,
@@ -573,16 +684,13 @@ def get_accessible_properties_qs(user, scope: str = 'mine'):
                     captured_by__profile__team__is_active=True,
                 )
             ).distinct()
-        return Property.objects.filter(captured_by=user)
-    return Property.objects.filter(captured_by=user)
+        return base_qs.filter(captured_by=user)
+    return base_qs.filter(captured_by=user)
 
 
 def get_visible_properties_for_user(user):
     """
-    Retorna QuerySet de Property visíveis ao usuário:
-    - Não autenticado: vazio;
-    - Gestor/superuser: todos os imóveis;
-    - Corretor: próprios + compartilhados da mesma equipe ativa.
+    Retorna QuerySet de Property visíveis ao usuário dentro da sua Organization.
     """
     if not user or not getattr(user, 'is_authenticated', False):
         return Property.objects.none()
@@ -593,14 +701,12 @@ def get_visible_properties_for_user(user):
 
 def get_ranking_visible_users_qs(user):
     """
-    Retorna QuerySet de usuários ativos visíveis no ranking de produtividade
-    de vendas: apenas usuários da mesma equipe ativa do usuário logado,
-    contas com permissão explícita de compartilhamento (share_ranking_metrics=True)
-    ou o próprio usuário logado.
+    Retorna QuerySet de usuários ativos da mesma Organization visíveis no ranking de produtividade.
     """
     if not user or not getattr(user, 'is_authenticated', False):
         return User.objects.none()
 
+    org_users_qs = get_organization_users_qs(user)
     team_id = get_user_team_id(user)
     visibility_q = Q(pk=user.pk) | Q(profile__share_ranking_metrics=True)
     if team_id is not None:
@@ -610,7 +716,7 @@ def get_ranking_visible_users_qs(user):
         )
 
     return (
-        User.objects.filter(is_active=True)
+        org_users_qs
         .filter(visibility_q)
         .select_related('profile', 'profile__team')
         .distinct()
@@ -619,8 +725,10 @@ def get_ranking_visible_users_qs(user):
 
 
 def can_view_property(user, prop: Property) -> bool:
-    """Permite visualizar imóvel próprio, de equipe compartilhada ativa, ou se gestor."""
+    """Permite visualizar imóvel da mesma Organization (próprio, compartilhado na equipe ativa ou gestor)."""
     if not user or not getattr(user, 'is_authenticated', False) or prop is None:
+        return False
+    if not is_same_organization(user, prop):
         return False
     if is_user_manager(user) or prop.captured_by_id == user.id:
         return True
@@ -634,6 +742,11 @@ def can_view_property(user, prop: Property) -> bool:
                 team__isnull=False,
                 team__is_active=True,
             )
+            .filter(
+                Q(organization__isnull=True)
+                | Q(team__organization__isnull=True)
+                | Q(team__organization_id=F('organization_id'))
+            )
             .values_list('team_id', flat=True)
             .first()
         )
@@ -642,18 +755,21 @@ def can_view_property(user, prop: Property) -> bool:
 
 
 def can_view_property_commission(user, prop: Property) -> bool:
-    """Apenas gestores/administradores ou o corretor captador podem ver a comissão combinada."""
+    """Apenas gestores da mesma Organization ou o corretor captador podem ver a comissão."""
     return bool(
         user
         and getattr(user, 'is_authenticated', False)
         and prop is not None
+        and is_same_organization(user, prop)
         and (is_user_manager(user) or prop.captured_by_id == user.id)
     )
 
 
 def can_edit_property(user, prop: Property) -> bool:
-    """Apenas gestores/administradores ou o corretor captador podem editar/excluir o imóvel."""
-    if not user or not user.is_authenticated or prop is None:
+    """Apenas gestores da mesma Organization ou o corretor captador podem editar/excluir o imóvel."""
+    if not user or not getattr(user, 'is_authenticated', False) or prop is None:
+        return False
+    if not is_same_organization(user, prop):
         return False
     if is_user_manager(user):
         return True
@@ -661,15 +777,25 @@ def can_edit_property(user, prop: Property) -> bool:
 
 
 def can_withdraw_property_key(user, prop: Property) -> bool:
-    """Valida se o usuário possui autorização de carteira/equipe para movimentar a chave do imóvel."""
+    """Valida se o usuário possui autorização na Organization e carteira/equipe para movimentar a chave."""
     if not user or not getattr(user, 'is_authenticated', False) or prop is None:
         return False
     return can_view_property(user, prop)
 
 
+def get_accessible_visits_qs(user):
+    """Retorna QuerySet de PropertyVisit isolado por Organization e, para não-gestores, pela carteira."""
+    qs = filter_queryset_by_organization(PropertyVisit.objects.all(), user)
+    if not is_user_manager(user):
+        qs = qs.filter(Q(agent=user) | Q(lead__agent=user)).distinct()
+    return qs
+
+
 def can_access_visit(user, visit) -> bool:
-    """Apenas gestores/administradores, o corretor da visita ou o corretor do lead acessam a visita."""
-    if not user or not user.is_authenticated:
+    """Exige mesma Organization e autorização de gestor, corretor da visita ou corretor do lead."""
+    if not user or not getattr(user, 'is_authenticated', False) or visit is None:
+        return False
+    if not is_same_organization(user, visit):
         return False
     if is_user_manager(user):
         return True
@@ -680,9 +806,19 @@ def can_access_visit(user, visit) -> bool:
     return False
 
 
+def get_accessible_tasks_qs(user):
+    """Retorna QuerySet de Activity isolado por Organization e, para não-gestores, pela carteira."""
+    qs = filter_queryset_by_organization(Activity.objects.all(), user)
+    if not is_user_manager(user):
+        qs = qs.filter(Q(assigned_to=user) | Q(lead__agent=user)).distinct()
+    return qs
+
+
 def can_access_task(user, task) -> bool:
-    """Apenas gestores/administradores, o responsável pela tarefa ou o corretor do lead acessam a tarefa."""
-    if not user or not user.is_authenticated:
+    """Exige mesma Organization e autorização de gestor, responsável ou corretor do lead."""
+    if not user or not getattr(user, 'is_authenticated', False) or task is None:
+        return False
+    if not is_same_organization(user, task):
         return False
     if is_user_manager(user):
         return True
@@ -693,9 +829,30 @@ def can_access_task(user, task) -> bool:
     return False
 
 
+def get_accessible_whatsapp_templates_qs(user):
+    """Retorna QuerySet de WhatsAppTemplate isolado por Organization e escopo global/criador."""
+    qs = filter_queryset_by_organization(WhatsAppTemplate.objects.all(), user)
+    if not is_user_manager(user):
+        qs = qs.filter(Q(is_global=True) | Q(created_by=user))
+    return qs
+
+
+def can_view_whatsapp_template(user, template) -> bool:
+    """Exige mesma Organization e acesso ao modelo (gestor, global da org ou criador)."""
+    if not user or not getattr(user, 'is_authenticated', False) or template is None:
+        return False
+    if not is_same_organization(user, template):
+        return False
+    if is_user_manager(user):
+        return True
+    return bool(getattr(template, 'is_global', False) or template.created_by_id == user.id)
+
+
 def can_edit_whatsapp_template(user, template) -> bool:
-    """Modelos globais só podem ser alterados/excluídos por gestores; modelos próprios pelo criador."""
-    if not user or not user.is_authenticated:
+    """Exige mesma Organization; modelos globais apenas gestores da org, modelos próprios pelo criador."""
+    if not user or not getattr(user, 'is_authenticated', False) or template is None:
+        return False
+    if not is_same_organization(user, template):
         return False
     if is_user_manager(user):
         return True

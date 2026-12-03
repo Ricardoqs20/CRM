@@ -14,9 +14,12 @@ from .crypto import (
 )
 from .security import (
     can_access_person,
+    get_accessible_leads_qs,
     get_accessible_persons_qs,
+    get_organization_users_qs,
     get_permitted_owners_qs,
     get_visible_properties_for_user,
+    is_same_organization,
     is_user_manager,
 )
 
@@ -49,11 +52,30 @@ class PersonSerializer(serializers.ModelSerializer):
             'phone': {'required': True, 'allow_blank': False},
         }
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not self.fields:
+            return
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        is_auth = bool(user and user.is_authenticated)
+        if 'assigned_agent' in self.fields and hasattr(self.fields['assigned_agent'], 'queryset'):
+            if is_auth:
+                self.fields['assigned_agent'].queryset = (
+                    get_organization_users_qs(user)
+                    if is_user_manager(user)
+                    else User.objects.filter(pk=user.pk)
+                )
+            else:
+                self.fields['assigned_agent'].queryset = User.objects.none()
+
     def validate_assigned_agent(self, value):
         request = self.context.get('request')
         user = getattr(request, 'user', None)
-        if user and user.is_authenticated and not is_user_manager(user):
-            if value is not None and value != user:
+        if value and user and user.is_authenticated:
+            if not is_same_organization(user, value):
+                raise serializers.ValidationError('Não é permitido atribuir contato a usuário de outra organização.')
+            if not is_user_manager(user) and value != user:
                 raise serializers.ValidationError('Apenas gestores podem atribuir contato a outro corretor.')
         return value
 
@@ -107,7 +129,7 @@ class PropertyImageSerializer(serializers.ModelSerializer):
 
 
 class PropertySerializer(serializers.ModelSerializer):
-    code = serializers.CharField(required=False, allow_blank=True, max_length=50, validators=[])
+    code = serializers.CharField(read_only=True)
     images = PropertyImageSerializer(many=True, read_only=True)
     property_type_display = serializers.CharField(source='get_property_type_display', read_only=True)
     transaction_type_display = serializers.CharField(source='get_transaction_type_display', read_only=True)
@@ -135,6 +157,7 @@ class PropertySerializer(serializers.ModelSerializer):
             'agreed_commission_rate', 'share_owner_contact', 'key_location',
             'images', 'created_at', 'updated_at',
         ]
+        read_only_fields = ['code', 'created_at', 'updated_at']
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -149,7 +172,7 @@ class PropertySerializer(serializers.ModelSerializer):
         if 'captured_by' in self.fields and hasattr(self.fields['captured_by'], 'queryset'):
             if is_auth:
                 self.fields['captured_by'].queryset = (
-                    User.objects.all() if is_user_manager(user) else User.objects.filter(pk=user.pk)
+                    get_organization_users_qs(user) if is_user_manager(user) else User.objects.filter(pk=user.pk)
                 )
             else:
                 self.fields['captured_by'].queryset = User.objects.none()
@@ -211,24 +234,22 @@ class PropertySerializer(serializers.ModelSerializer):
     def validate_owner(self, value):
         request = self.context.get('request')
         user = getattr(request, 'user', None)
-        if value and user and user.is_authenticated and not is_user_manager(user):
-            if not get_permitted_owners_qs(user).filter(pk=value.pk).exists():
+        if value and user and user.is_authenticated:
+            if not is_same_organization(user, value):
+                raise serializers.ValidationError('Não é permitido vincular proprietário de outra organização.')
+            if not is_user_manager(user) and not get_permitted_owners_qs(user).filter(pk=value.pk).exists():
                 raise serializers.ValidationError('Você não tem permissão para vincular este contato como proprietário.')
         return value
 
     def validate_captured_by(self, value):
         request = self.context.get('request')
         user = getattr(request, 'user', None)
-        if value and user and user.is_authenticated and not is_user_manager(user):
-            if value != user:
+        if value and user and user.is_authenticated:
+            if not is_same_organization(user, value):
+                raise serializers.ValidationError('Não é permitido definir captador de outra organização.')
+            if not is_user_manager(user) and value != user:
                 raise serializers.ValidationError('Apenas gestores podem definir outro captador.')
         return value
-
-    def validate_code(self, value):
-        cleaned = (value or '').strip()
-        if self.instance is not None and not cleaned:
-            raise serializers.ValidationError('O código de referência do imóvel não pode ser vazio.')
-        return cleaned
 
 
 class StageSerializer(serializers.ModelSerializer):
@@ -242,9 +263,7 @@ class StageSerializer(serializers.ModelSerializer):
         user = getattr(self.context.get('request'), 'user', None)
         if not (user and user.is_authenticated):
             return 0
-        if is_user_manager(user):
-            return obj.leads.count()
-        return obj.leads.filter(agent=user).count()
+        return get_accessible_leads_qs(user).filter(stage=obj).count()
 
 
 class PipelineSerializer(serializers.ModelSerializer):
@@ -273,12 +292,13 @@ class PropertyLeadSerializer(serializers.ModelSerializer):
             'pipeline', 'stage', 'stage_name', 'agent', 'agent_name',
             'transaction_type', 'transaction_type_display',
             'property_type', 'property_type_display',
-            'budget', 'closed_value', 'commission_rate', 'preferred_location',
+            'budget', 'closed_value', 'commission_rate', 'closed_property', 'closing_notes', 'preferred_location',
             'interested_properties', 'interested_properties_details',
             'origin', 'origin_display', 'status', 'lost_reason', 'notes',
             'last_contact_at', 'closed_at', 'is_followup_overdue',
             'created_at', 'updated_at',
         ]
+        read_only_fields = ['closed_property', 'created_at', 'updated_at']
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -293,7 +313,7 @@ class PropertyLeadSerializer(serializers.ModelSerializer):
         if 'agent' in self.fields and hasattr(self.fields['agent'], 'queryset'):
             if is_auth:
                 self.fields['agent'].queryset = (
-                    User.objects.all() if is_user_manager(user) else User.objects.filter(pk=user.pk)
+                    get_organization_users_qs(user) if is_user_manager(user) else User.objects.filter(pk=user.pk)
                 )
             else:
                 self.fields['agent'].queryset = User.objects.none()
@@ -394,16 +414,20 @@ class PropertyLeadSerializer(serializers.ModelSerializer):
     def validate_client(self, value):
         request = self.context.get('request')
         user = getattr(request, 'user', None)
-        if value and user and user.is_authenticated and not is_user_manager(user):
-            if not can_access_person(user, value):
+        if value and user and user.is_authenticated:
+            if not is_same_organization(user, value):
+                raise serializers.ValidationError('Não é permitido vincular contato de outra organização.')
+            if not is_user_manager(user) and not can_access_person(user, value):
                 raise serializers.ValidationError('Você não tem permissão para vincular este contato.')
         return value
 
     def validate_agent(self, value):
         request = self.context.get('request')
         user = getattr(request, 'user', None)
-        if user and user.is_authenticated and not is_user_manager(user):
-            if value is not None and value != user:
+        if value and user and user.is_authenticated:
+            if not is_same_organization(user, value):
+                raise serializers.ValidationError('Não é permitido transferir lead para usuário de outra organização.')
+            if not is_user_manager(user) and value != user:
                 raise serializers.ValidationError('Apenas gestores podem transferir leads para outro corretor.')
         return value
 

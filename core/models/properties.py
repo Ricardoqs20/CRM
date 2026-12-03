@@ -8,12 +8,13 @@ from io import BytesIO
 from PIL import Image, UnidentifiedImageError
 from django.core.exceptions import ValidationError
 from django.core.files.base import ContentFile
-from django.db import models, transaction
+from django.db import IntegrityError, models, transaction
 from django.db.models.signals import post_delete
 from django.dispatch import receiver
 from django.contrib.auth.models import User
 from core.utils import format_cep
 from .clients import Person
+from .users import Organization, _resolve_user_org_id, get_or_create_default_organization
 
 logger = logging.getLogger(__name__)
 
@@ -261,7 +262,12 @@ class Property(models.Model):
     ]
 
     # Identificação
-    code = models.CharField(max_length=50, unique=True, verbose_name='Código de Referência (ex: AP0102)')
+    code = models.CharField(
+        max_length=50,
+        blank=True,
+        default='',
+        verbose_name='Código de Referência (ex: AP0001)',
+    )
     title = models.CharField(max_length=255, verbose_name='Título do Anúncio')
     description = models.TextField(blank=True, null=True, verbose_name='Descrição Completa')
     observations = models.TextField(blank=True, default='', db_default='', verbose_name='Observações')
@@ -308,6 +314,14 @@ class Property(models.Model):
     external_features = models.JSONField(default=list, db_default=[], blank=True, verbose_name='Características Externas')
 
     # Controle de Captação & Proprietário
+    organization = models.ForeignKey(
+        Organization,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='properties',
+        verbose_name='Organização',
+    )
     owner = models.ForeignKey(
         Person, on_delete=models.SET_NULL, null=True, blank=True,
         related_name='owned_properties', verbose_name='Proprietário'
@@ -335,6 +349,20 @@ class Property(models.Model):
             models.Index(fields=['captured_by', 'status', 'created_at'], name='prop_captor_status_idx'),
             models.Index(fields=['status', 'transaction_type'], name='prop_status_tx_idx'),
         ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['organization', 'code'],
+                name='uniq_property_organization_code',
+            ),
+        ]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        deferred = self.get_deferred_fields()
+        if self.pk is not None and 'code' not in deferred:
+            self._original_code = self.code
+        else:
+            self._original_code = None
 
     def __str__(self):
         return f"[{self.code}] {self.title} - {self.neighborhood} (R$ {self.sale_price if self.sale_price > 0 else self.rental_price})"
@@ -345,18 +373,34 @@ class Property(models.Model):
         return cls.PROPERTY_TYPE_TO_PREFIX.get((property_type or '').strip(), 'IM')
 
     @classmethod
-    def get_next_code_for_prefix(cls, prefix: str | None) -> str:
-        """Calcula o próximo código sequencial disponível para um prefixo (ex.: AP0001)."""
-        clean_prefix = re.sub(r'[^A-Z]', '', str(prefix or '').strip().upper())[:4] or 'AP'
+    def _get_max_code_number(cls, clean_prefix: str, organization_id: int | None = None) -> int:
+        resolved_org_id = PropertyCodeSequence._resolve_org_id(organization_id)
         pattern = re.compile(rf'{re.escape(clean_prefix)}(\d+)', re.IGNORECASE)
         max_num = 0
-        for code in cls.objects.filter(code__istartswith=clean_prefix).values_list('code', flat=True):
+        for code in cls.objects.filter(
+            organization_id=resolved_org_id,
+            code__istartswith=clean_prefix,
+        ).values_list('code', flat=True):
             match = pattern.fullmatch(str(code or '').strip())
             if match:
                 num = int(match.group(1))
                 if num > max_num:
                     max_num = num
-        return f'{clean_prefix}{max_num + 1:04d}'
+        return max_num
+
+    @classmethod
+    def get_next_code_for_prefix(cls, prefix: str | None, organization=None) -> str:
+        """Retorna a prévia do próximo código sequencial da Organização para um prefixo (ex.: AP0001)."""
+        clean_prefix = PropertyCodeSequence.normalize_prefix(prefix)
+        org_id = PropertyCodeSequence._resolve_org_id(organization)
+        max_existing = cls._get_max_code_number(clean_prefix, organization_id=org_id)
+        seq_last = (
+            PropertyCodeSequence.objects.filter(organization_id=org_id, prefix=clean_prefix)
+            .values_list('last_number', flat=True)
+            .first()
+            or 0
+        )
+        return f'{clean_prefix}{max(max_existing, seq_last) + 1:04d}'
 
     @staticmethod
     def _normalize_feature_list(values) -> list[str]:
@@ -417,10 +461,43 @@ class Property(models.Model):
         self.extra_features = self._normalize_feature_list(self.extra_features)
         self.external_features = self._normalize_feature_list(self.external_features)
 
+        if self.organization_id is None and (
+            update_fields_set is None
+            or 'organization' in update_fields_set
+            or 'organization_id' in update_fields_set
+        ):
+            org_id = _resolve_user_org_id(self.captured_by_id)
+            if org_id is None and self.owner_id:
+                org_id = (
+                    Person.objects.filter(pk=self.owner_id, organization_id__isnull=False)
+                    .values_list('organization_id', flat=True)
+                    .first()
+                )
+            if org_id is not None:
+                self.organization_id = org_id
+            else:
+                self.organization = get_or_create_default_organization()
+
+        if self._state.adding:
+            if not (self.code or '').strip():
+                prefix = self.get_prefix_for_type(self.property_type)
+                self.code = PropertyCodeSequence.allocate_next_code(self.organization_id, prefix)
+                if update_fields_set is not None:
+                    update_fields_set.add('code')
+        else:
+            orig_code = self._original_code
+            if orig_code is None and self.pk is not None:
+                orig_code = Property.objects.filter(pk=self.pk).values_list('code', flat=True).first()
+            if orig_code:
+                self.code = orig_code
+            if update_fields_set is not None:
+                update_fields_set.discard('code')
+
         if update_fields_set is not None:
             kwargs['update_fields'] = list(update_fields_set)
 
         super().save(*args, **kwargs)
+        self._original_code = self.code
 
     def get_differential_labels(self) -> list[str]:
         """Retorna rótulos legíveis e sem duplicatas dos diferenciais ativos do imóvel."""
@@ -483,11 +560,13 @@ class Property(models.Model):
 
     def can_view_owner(self, user):
         """Verifica se o usuário pode visualizar os dados de contato do proprietário"""
+        from core.security import is_same_organization, is_user_manager
+
         if not user or not user.is_authenticated:
             return False
-        if user.is_superuser:
-            return True
-        if hasattr(user, 'profile') and user.profile.is_manager:
+        if not is_same_organization(user, self):
+            return False
+        if is_user_manager(user):
             return True
         if self.captured_by_id is not None and self.captured_by_id == user.id:
             return True
@@ -501,6 +580,79 @@ class Property(models.Model):
             return None
         featured = next((img for img in imgs if img.is_featured), None)
         return (featured or imgs[0]).image.url
+
+
+class PropertyCodeSequence(models.Model):
+    """Sequência atômica e isolada por Organização para geração de códigos de imóveis."""
+
+    organization = models.ForeignKey(
+        Organization,
+        on_delete=models.CASCADE,
+        related_name='property_code_sequences',
+        verbose_name='Organização',
+    )
+    prefix = models.CharField(max_length=4, verbose_name='Prefixo')
+    last_number = models.PositiveIntegerField(default=0, verbose_name='Último Número Gerado')
+    updated_at = models.DateTimeField(auto_now=True, verbose_name='Atualizado em')
+
+    class Meta:
+        verbose_name = 'Sequência de Código de Imóvel'
+        verbose_name_plural = 'Sequências de Códigos de Imóveis'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['organization', 'prefix'],
+                name='uniq_property_code_sequence_org_prefix',
+            ),
+        ]
+
+    def __str__(self):
+        return f'Org #{self.organization_id} [{self.prefix}] -> {self.last_number}'
+
+    @classmethod
+    def normalize_prefix(cls, prefix: str | None) -> str:
+        return re.sub(r'[^A-Z]', '', str(prefix or '').strip().upper())[:4] or 'AP'
+
+    @classmethod
+    def _resolve_org_id(cls, organization_or_id) -> int:
+        if organization_or_id is None:
+            return get_or_create_default_organization().pk
+        if isinstance(organization_or_id, Organization):
+            return organization_or_id.pk
+        return int(organization_or_id)
+
+    @classmethod
+    def allocate_next_code(cls, organization_or_id, prefix: str | None) -> str:
+        """
+        Aloca o próximo código sequencial de forma transacional e atômica por (organization, prefix).
+        Usa select_for_update() para segurança sob concorrência e nunca reutiliza códigos excluídos.
+        """
+        clean_prefix = cls.normalize_prefix(prefix)
+        org_id = cls._resolve_org_id(organization_or_id)
+        with transaction.atomic():
+            seq = (
+                cls.objects.select_for_update()
+                .filter(organization_id=org_id, prefix=clean_prefix)
+                .first()
+            )
+            if seq is None:
+                try:
+                    with transaction.atomic():
+                        seq = cls.objects.create(
+                            organization_id=org_id,
+                            prefix=clean_prefix,
+                            last_number=0,
+                        )
+                except IntegrityError:
+                    pass
+                seq = cls.objects.select_for_update().get(
+                    organization_id=org_id,
+                    prefix=clean_prefix,
+                )
+            max_existing = Property._get_max_code_number(clean_prefix, organization_id=org_id)
+            next_num = max(seq.last_number, max_existing) + 1
+            seq.last_number = next_num
+            seq.save(update_fields=['last_number', 'updated_at'])
+            return f'{clean_prefix}{next_num:04d}'
 
 
 class PropertyImage(models.Model):

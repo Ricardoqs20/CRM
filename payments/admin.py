@@ -5,20 +5,31 @@ from .models import Payment, Subscription
 
 @admin.register(Subscription)
 class SubscriptionAdmin(admin.ModelAdmin):
-    """Administração de assinaturas dos usuários."""
+    """Administração de assinaturas recorrentes vinculadas às organizações."""
 
     list_display = [
         'id',
+        'organization',
         'user',
+        'plan_code',
+        'billing_cycle',
         'status',
-        'plan_type',
+        'auto_renew',
+        'cancel_at_period_end',
         'is_active_display',
-        'expires_at',
+        'current_period_end',
         'mp_preapproval_id',
         'updated_at',
     ]
-    list_filter = ['status', 'plan_type']
+    list_filter = [
+        'status',
+        'plan_code',
+        'billing_cycle',
+        'auto_renew',
+        'cancel_at_period_end',
+    ]
     search_fields = [
+        'organization__name',
         'user__username',
         'user__email',
         'user__first_name',
@@ -33,7 +44,7 @@ class SubscriptionAdmin(admin.ModelAdmin):
 
 @admin.register(Payment)
 class PaymentAdmin(admin.ModelAdmin):
-    """Administração de pagamentos vinculados às assinaturas."""
+    """Administração de pagamentos recorrentes vinculados às assinaturas."""
 
     list_display = [
         'id',
@@ -49,6 +60,7 @@ class PaymentAdmin(admin.ModelAdmin):
     search_fields = [
         'mp_payment_id',
         'external_reference',
+        'subscription__organization__name',
         'subscription__user__username',
         'subscription__user__email',
         'subscription__mp_preapproval_id',

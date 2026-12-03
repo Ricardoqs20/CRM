@@ -1,6 +1,6 @@
-from .users import Team, UserProfile
+from .users import Organization, Team, UserProfile, get_or_create_default_organization
 from .clients import Person, Company, ClientPreference
-from .properties import Property, PropertyImage
+from .properties import Property, PropertyCodeSequence, PropertyImage
 from .leads import Pipeline, Stage, PropertyLead
 from .activities import Activity, InteractionLog
 from .visits import (
@@ -23,12 +23,15 @@ from .integrations import (
 from .security import SecurityAuditLog
 
 __all__ = [
+    'Organization',
     'Team',
     'UserProfile',
+    'get_or_create_default_organization',
     'Person',
     'Company',
     'ClientPreference',
     'Property',
+    'PropertyCodeSequence',
     'PropertyImage',
     'Pipeline',
     'Stage',

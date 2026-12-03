@@ -1,0 +1,204 @@
+{% extends "base.html" %}
+
+{% block title %}Minha Assinatura - ImobiCRM{% endblock %}
+{% block header_title %}Assinatura & Renovação{% endblock %}
+
+{% block content %}
+<div class="max-w-4xl mx-auto space-y-5" x-data="{ confirmCancelModal: false }">
+    <div class="bg-white border border-slate-200 rounded-2xl shadow-xs overflow-hidden">
+        <div class="bg-[#01125B] text-white px-6 py-5 flex flex-wrap items-center justify-between gap-4">
+            <div>
+                <p class="text-[11px] font-bold uppercase tracking-wider text-blue-200">
+                    Organização &bull; {{ organization.name }}
+                </p>
+                <h2 class="text-lg font-extrabold mt-1">
+                    {% if plan_spec %}{{ plan_spec.name }}{% else %}Sem assinatura ativa{% endif %}
+                </h2>
+                <p class="text-xs text-blue-100 mt-0.5">
+                    Conta {{ organization.get_account_type_display }} &bull; Limite de {{ organization.get_seat_limit }} usuário(s) ativo(s)
+                </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+                {% if subscription and subscription.is_active %}
+                    {% if subscription.cancel_at_period_end %}
+                    <span class="px-3 py-1.5 rounded-full text-xs font-bold bg-amber-400/20 text-amber-100 border border-amber-300/30">
+                        Cancelamento agendado
+                    </span>
+                    {% else %}
+                    <span class="px-3 py-1.5 rounded-full text-xs font-bold bg-emerald-400/20 text-emerald-100 border border-emerald-300/30">
+                        Ativa (Renovação automática)
+                    </span>
+                    {% endif %}
+                {% else %}
+                    <span class="px-3 py-1.5 rounded-full text-xs font-bold bg-red-400/20 text-red-100 border border-red-300/30">
+                        Inativa / Pendente
+                    </span>
+                {% endif %}
+            </div>
+        </div>
+
+        <div class="p-6 space-y-5">
+            {% if subscription %}
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                    <p class="text-[11px] font-semibold text-slate-500">Ciclo de Cobrança</p>
+                    <p class="text-sm font-bold text-slate-900 mt-0.5">
+                        {{ subscription.get_billing_cycle_display|default:"Mensal" }}
+                    </p>
+                </div>
+                <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                    <p class="text-[11px] font-semibold text-slate-500">Valor do Plano</p>
+                    <p class="text-sm font-bold text-slate-900 mt-0.5">
+                        {% if plan_spec %}R$ {{ plan_spec.price_brl }}{% else %}--{% endif %}
+                    </p>
+                </div>
+                <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                    <p class="text-[11px] font-semibold text-slate-500">Renovação Automática</p>
+                    <p class="text-sm font-bold mt-0.5 {% if subscription.auto_renew %}text-emerald-700{% else %}text-amber-700{% endif %}">
+                        {% if subscription.auto_renew %}Ativada{% else %}Desativada{% endif %}
+                    </p>
+                </div>
+                <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                    <p class="text-[11px] font-semibold text-slate-500">
+                        {% if subscription.auto_renew %}Próxima Cobrança{% else %}Encerramento do Acesso{% endif %}
+                    </p>
+                    <p class="text-sm font-bold text-slate-900 mt-0.5">
+                        {% if subscription.effective_period_end %}
+                            {{ subscription.effective_period_end|date:"d/m/Y H:i" }}
+                        {% else %}
+                            Pendente
+                        {% endif %}
+                    </p>
+                </div>
+            </div>
+
+            {% if subscription.cancel_at_period_end and subscription.is_active %}
+            <div class="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs leading-relaxed">
+                <strong>Renovação automática cancelada.</strong> Nenhuma nova cobrança será realizada. Seu acesso e o da sua organização seguem liberados normalmente até
+                <strong>{{ subscription.effective_period_end|date:"d/m/Y H:i" }}</strong>.
+            </div>
+            {% endif %}
+            {% else %}
+            <div class="p-4 rounded-xl bg-slate-50 border border-slate-200 text-slate-700 text-xs">
+                Sua organização ainda não possui uma assinatura recorrente configurada.
+            </div>
+            {% endif %}
+
+            {% if is_titular %}
+            <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+                <div class="flex flex-wrap items-center gap-2.5">
+                    <a href="{% url 'payments:checkout' %}"
+                       class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#01125B] hover:bg-[#0A2580] text-white text-xs font-bold transition shadow-xs">
+                        <i data-lucide="refresh-cw" class="w-4 h-4"></i>
+                        <span>{% if subscription and subscription.cancel_at_period_end %}Reativar / Assinar Novamente{% elif subscription and subscription.is_active %}Alterar Plano{% else %}Assinar Plano Recorrente{% endif %}</span>
+                    </a>
+
+                    {% if subscription and subscription.is_active and subscription.auto_renew %}
+                    <button type="button" @click="confirmCancelModal = true"
+                            class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold transition">
+                        <i data-lucide="x-circle" class="w-4 h-4"></i>
+                        <span>Cancelar renovação automática</span>
+                    </button>
+                    {% endif %}
+                </div>
+
+                <a href="{{ support_whatsapp_url }}" target="_blank" rel="noopener noreferrer"
+                   class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition shadow-xs">
+                    <i data-lucide="message-circle" class="w-4 h-4"></i>
+                    <span>Suporte no WhatsApp</span>
+                </a>
+            </div>
+            {% else %}
+            <div class="p-4 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-900 flex flex-wrap items-center justify-between gap-3">
+                <span>A assinatura é administrada exclusivamente pelo titular responsável da imobiliária.</span>
+                {% if can_contact_whatsapp %}
+                <a href="{{ support_whatsapp_url }}" target="_blank" rel="noopener noreferrer"
+                   class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold transition">
+                    <i data-lucide="message-circle" class="w-3.5 h-3.5"></i>
+                    <span>Suporte no WhatsApp</span>
+                </a>
+                {% endif %}
+            </div>
+            {% endif %}
+        </div>
+    </div>
+
+    {% if is_titular %}
+    <!-- Card Enterprise (31+ corretores) -->
+    <div class="bg-white border border-slate-200 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
+        <div>
+            <p class="text-xs font-bold uppercase tracking-wider text-[#01125B]">Plano Enterprise (31+ corretores)</p>
+            <p class="text-xs text-slate-600 mt-1">
+                Precisa ampliar sua imobiliária além de 30 usuários ativos? Nossa equipe configura um contrato dedicado via WhatsApp.
+            </p>
+        </div>
+        <a href="{{ enterprise_whatsapp_url }}" target="_blank" rel="noopener noreferrer"
+           class="inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold transition shrink-0">
+            <i data-lucide="message-circle" class="w-4 h-4"></i>
+            <span>Consultar Enterprise no WhatsApp</span>
+        </a>
+    </div>
+
+    {% if payments_history %}
+    <div class="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-xs">
+        <div class="px-6 py-4 border-b border-slate-100">
+            <h3 class="text-sm font-bold text-slate-900">Histórico de Cobranças Recorrentes</h3>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+                <thead class="bg-slate-50 text-slate-500 uppercase text-[11px]">
+                    <tr>
+                        <th class="px-5 py-3">Data</th>
+                        <th class="px-5 py-3">ID Pagamento</th>
+                        <th class="px-5 py-3">Valor</th>
+                        <th class="px-5 py-3">Status</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 text-slate-700">
+                    {% for item in payments_history %}
+                    <tr>
+                        <td class="px-5 py-3">{{ item.created_at|date:"d/m/Y H:i" }}</td>
+                        <td class="px-5 py-3 font-mono">{{ item.mp_payment_id }}</td>
+                        <td class="px-5 py-3 font-semibold">R$ {{ item.amount }}</td>
+                        <td class="px-5 py-3">{{ item.get_status_display }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {% endif %}
+
+    <!-- Modal de Confirmação Explícita de Cancelamento -->
+    <div x-show="confirmCancelModal" x-cloak
+         class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
+        <div @click.away="confirmCancelModal = false"
+             class="bg-white rounded-2xl border border-slate-200 shadow-xl max-w-md w-full p-6 space-y-4">
+            <div class="flex items-start gap-3">
+                <div class="w-10 h-10 rounded-xl bg-red-50 text-red-600 flex items-center justify-center shrink-0">
+                    <i data-lucide="alert-triangle" class="w-5 h-5"></i>
+                </div>
+                <div>
+                    <h3 class="text-sm font-bold text-slate-900">Confirmar cancelamento da renovação automática?</h3>
+                    <p class="text-xs text-slate-600 mt-1 leading-relaxed">
+                        A cobrança automática no cartão será interrompida no Mercado Pago. Você continuará com acesso completo ao ImobiCRM até
+                        <strong>{% if subscription and subscription.effective_period_end %}{{ subscription.effective_period_end|date:"d/m/Y" }}{% else %}o fim do ciclo pago{% endif %}</strong>.
+                    </p>
+                </div>
+            </div>
+            <form method="post" action="{% url 'payments:cancel_subscription' %}" class="flex items-center justify-end gap-2 pt-2">
+                {% csrf_token %}
+                <button type="button" @click="confirmCancelModal = false"
+                        class="px-4 py-2 rounded-xl border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-50 transition">
+                    Manter Assinatura
+                </button>
+                <button type="submit"
+                        class="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold transition">
+                    Confirmar Cancelamento
+                </button>
+            </form>
+        </div>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}

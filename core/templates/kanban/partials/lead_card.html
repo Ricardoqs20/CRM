@@ -9,7 +9,7 @@
      @click="openLeadDrawer({{ lead.id }})"
      @keydown.enter.prevent="openLeadDrawer({{ lead.id }})"
      @keydown.space.prevent="openLeadDrawer({{ lead.id }})"
-     class="p-2 rounded-lg bg-white border cursor-grab active:cursor-grabbing hover:border-[#01125B]/40 hover:shadow-xs outline-none focus:ring-2 focus:ring-[#01125B] transition space-y-1 {% if lead.is_followup_overdue %}border-red-300 bg-red-50/20{% else %}border-slate-200{% endif %}">
+     class="p-2 rounded-lg bg-white border cursor-grab active:cursor-grabbing hover:border-[#01125B]/40 hover:shadow-xs outline-none focus:ring-2 focus:ring-[#01125B] transition space-y-1.5 {% if lead.is_followup_overdue %}border-red-300 bg-red-50/20{% else %}border-slate-200{% endif %}">
 
     <!-- Linha 1: Nome do cliente + indicador discreto de atraso (>48h) -->
     <div class="flex items-center justify-between gap-1.5">
@@ -24,4 +24,18 @@
         <span class="text-slate-500 truncate" title="{{ lead.title }}">{{ lead.title }}</span>
         <span class="font-bold text-[#01125B] tabular-nums shrink-0">R$ {{ lead.budget|brl }}</span>
     </div>
+
+    {% if lead.status == 'open' %}
+    <!-- Ação rápida: Confirmar Venda -->
+    <div class="pt-1 border-t border-slate-100 flex justify-end">
+        <button type="button"
+                @click.stop="openWonModal({{ lead.id }}, {{ won_stage_id|default:'null' }})"
+                @keydown.enter.stop
+                @keydown.space.stop
+                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-[10px] font-bold transition">
+            <i data-lucide="badge-check" class="w-3 h-3"></i>
+            <span>Confirmar Venda</span>
+        </button>
+    </div>
+    {% endif %}
 </div>

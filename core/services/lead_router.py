@@ -4,13 +4,13 @@ from core.models import LeadRouterState, PropertyLead, UserProfile
 
 
 def _is_eligible_routing_agent(user) -> bool:
-    """Retorna True apenas se o usuário estiver ativo e possuir perfil aprovado como corretor ou gestor."""
+    """Retorna True apenas se o usuário estiver ativo e possuir perfil aprovado como corretor, gestor ou dono."""
     if not user or not getattr(user, 'pk', None) or not getattr(user, 'is_active', False):
         return False
     return UserProfile.objects.filter(
         user=user,
         is_approved=True,
-        role__in=('agent', 'manager'),
+        role__in=('agent', 'manager', 'owner'),
     ).exists()
 
 
@@ -20,7 +20,8 @@ def assign_lead_smart(property_obj=None):
     - Regra 1 (Prioridade do Captador): Se o lead veio interessado em um imóvel específico que possui
       corretor captador ativo e aprovado, o lead é atribuído diretamente ao captador.
     - Regra 2 (Roleta Circular / Round-Robin): Se for busca genérica ou o captador estiver inelegível,
-      distribui de forma circular e equitativa entre todos os corretores/gestores ativos e aprovados.
+      distribui de forma circular e equitativa entre todos os corretores/gestores ativos e aprovados
+      da mesma Organization do imóvel (ou do escopo padrão quando sem imóvel).
     """
     # 1. Prioridade do Captador
     if property_obj and _is_eligible_routing_agent(property_obj.captured_by):
@@ -28,12 +29,16 @@ def assign_lead_smart(property_obj=None):
 
     # 2. Roleta Circular entre Corretores Ativos e Aprovados (com lock transacional)
     with transaction.atomic():
+        agents_qs = User.objects.filter(
+            is_active=True,
+            profile__is_approved=True,
+            profile__role__in=['agent', 'manager', 'owner'],
+        )
+        prop_org_id = getattr(property_obj, 'organization_id', None) if property_obj is not None else None
+        if prop_org_id is not None:
+            agents_qs = agents_qs.filter(profile__organization_id=prop_org_id)
         active_agents = list(
-            User.objects.filter(
-                is_active=True,
-                profile__is_approved=True,
-                profile__role__in=['agent', 'manager'],
-            )
+            agents_qs
             .distinct()
             .order_by('id')
         )

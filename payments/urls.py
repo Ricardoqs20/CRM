@@ -6,7 +6,9 @@ app_name = 'payments'
 
 urlpatterns = [
     path('checkout/', views.checkout_view, name='checkout'),
-    path('api/process-payment/', views.process_payment_view, name='process_payment'),
+    path('assinatura/', views.subscription_detail_view, name='subscription_detail'),
+    path('assinatura-pendente/', views.subscription_pending_view, name='subscription_pending'),
     path('api/create-subscription/', views.create_subscription_view, name='create_subscription'),
+    path('api/cancel-subscription/', views.cancel_subscription_view, name='cancel_subscription'),
     path('webhooks/mercadopago/', views.mercadopago_webhook_view, name='mercadopago_webhook'),
 ]

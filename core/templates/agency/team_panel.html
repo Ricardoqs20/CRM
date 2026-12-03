@@ -1,0 +1,538 @@
+{% extends 'base.html' %}
+
+{% block title %}Equipe da Imobiliária — {{ organization.name }} | ImobiCRM{% endblock %}
+{% block header_title %}Gestão da Imobiliária &amp; Equipe{% endblock %}
+
+{% block header_actions %}
+{% if can_manage_agency %}
+<div class="flex items-center gap-2">
+    <button type="button"
+            @click="$dispatch('open-team-modal')"
+            class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition">
+        <i data-lucide="folder-plus" class="w-3.5 h-3.5 text-slate-500"></i>
+        <span class="hidden sm:inline">Nova Equipe</span>
+    </button>
+    <button type="button"
+            @click="$dispatch('open-add-member-modal')"
+            {% if seat_limit_reached %}disabled title="Limite de assentos atingido"{% endif %}
+            class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold shadow-xs transition
+                   {% if seat_limit_reached %}bg-slate-200 text-slate-400 cursor-not-allowed{% else %}bg-[#01125B] hover:bg-[#021a80] text-white{% endif %}">
+        <i data-lucide="user-plus" class="w-3.5 h-3.5"></i>
+        <span>Adicionar Corretor</span>
+    </button>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block content %}
+<div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6"
+     x-data="{
+         addModalOpen: false,
+         teamModalOpen: false,
+         editModalOpen: false,
+         transferModalOpen: false,
+         editFormAction: '',
+         editMemberName: '',
+         editRole: 'agent',
+         editTeamId: '',
+         transferFormAction: '',
+         transferMemberName: '',
+         transferMemberId: '',
+         openEditModal(btn) {
+             this.editFormAction = btn.dataset.action;
+             this.editMemberName = btn.dataset.name;
+             this.editRole = btn.dataset.role;
+             this.editTeamId = btn.dataset.teamId || '';
+             this.editModalOpen = true;
+         },
+         openTransferModal(btn) {
+             this.transferFormAction = btn.dataset.action;
+             this.transferMemberName = btn.dataset.name;
+             this.transferMemberId = btn.dataset.userId;
+             this.transferModalOpen = true;
+         }
+     }"
+     @open-add-member-modal.window="addModalOpen = true"
+     @open-team-modal.window="teamModalOpen = true"
+     @keydown.escape.window="addModalOpen = false; teamModalOpen = false; editModalOpen = false; transferModalOpen = false">
+
+    <!-- Topo: Indicador de Assentos & Dados da Organização -->
+    <div class="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs space-y-4">
+        <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+            <div class="space-y-1">
+                <div class="flex items-center gap-2.5 flex-wrap">
+                    <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#01125B]/10 text-[#01125B] text-[11px] font-bold uppercase tracking-wider">
+                        <i data-lucide="building-2" class="w-3.5 h-3.5"></i>
+                        Plano Imobiliária
+                    </span>
+                    <h2 class="text-lg font-extrabold text-slate-900">{{ organization.name }}</h2>
+                    {% if organization.cnpj %}
+                    <span class="text-xs text-slate-500 font-medium">CNPJ {{ organization.cnpj }}</span>
+                    {% endif %}
+                </div>
+                <p class="text-xs text-slate-500">
+                    {% if can_manage_agency %}
+                    Gerencie seus corretores, permissões, equipes internas e transferência de carteiras sem depender do painel técnico.
+                    {% else %}
+                    Visualização somente leitura dos membros e equipes da sua imobiliária. Apenas o titular (owner) pode alterar usuários e carteiras.
+                    {% endif %}
+                </p>
+            </div>
+
+            <div class="bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 min-w-[260px]">
+                <div class="flex items-center justify-between gap-3">
+                    <span class="text-xs font-semibold text-slate-600">Uso de assentos</span>
+                    <span class="text-sm font-extrabold tabular-nums {% if seat_limit_reached %}text-amber-700{% else %}text-[#01125B]{% endif %}">
+                        {{ active_members_count }} / {{ seat_limit }} corretores ativos
+                    </span>
+                </div>
+                <div class="w-full bg-slate-200 rounded-full h-2 mt-2 overflow-hidden">
+                    <div class="h-2 rounded-full transition-all {% if seat_limit_reached %}bg-amber-500{% else %}bg-[#01125B]{% endif %}"
+                         style="width: {{ seat_percent }}%"></div>
+                </div>
+            </div>
+        </div>
+
+        {% if seat_limit_reached %}
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-xs text-amber-900">
+            <div class="flex items-start sm:items-center gap-2.5">
+                <i data-lucide="alert-triangle" class="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0"></i>
+                <div>
+                    <p class="font-bold">Limite de assentos atingido ({{ active_members_count }} / {{ seat_limit }} corretores ativos).</p>
+                    <p class="text-amber-800">Suspenda um membro inativo para liberar vaga ou solicite upgrade para o plano Enterprise.</p>
+                </div>
+            </div>
+            <a href="{{ enterprise_contact_url }}"
+               class="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold whitespace-nowrap transition shadow-xs">
+                <i data-lucide="sparkles" class="w-3.5 h-3.5"></i>
+                <span>Falar sobre Plano Enterprise</span>
+            </a>
+        </div>
+        {% endif %}
+
+        {% if form_error %}
+        <div class="bg-red-50 border border-red-200 text-red-800 rounded-xl px-4 py-3 text-xs font-medium flex items-center gap-2">
+            <i data-lucide="alert-circle" class="w-4 h-4 text-red-600 shrink-0"></i>
+            <span>{{ form_error }}</span>
+        </div>
+        {% endif %}
+
+        {% if generated_credentials %}
+        <div class="bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-xl px-4 py-3 text-xs space-y-1">
+            <div class="flex items-center gap-2 font-bold">
+                <i data-lucide="key-round" class="w-4 h-4 text-emerald-700 shrink-0"></i>
+                <span>Credenciais temporárias geradas (exibidas apenas nesta visualização):</span>
+            </div>
+            <p>
+                Usuário: <code class="font-mono font-bold bg-white px-1.5 py-0.5 rounded border border-emerald-200">{{ generated_credentials.username }}</code>
+                · Senha temporária: <code class="font-mono font-bold bg-white px-1.5 py-0.5 rounded border border-emerald-200">{{ generated_credentials.temporary_password }}</code>
+                · Será exigida troca obrigatória da senha no primeiro acesso.
+            </p>
+        </div>
+        {% endif %}
+    </div>
+
+    <!-- Lista de Equipes Internas -->
+    <div class="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs">
+        <div class="flex items-center justify-between mb-3">
+            <h3 class="text-sm font-bold text-slate-800 flex items-center gap-2">
+                <i data-lucide="layers" class="w-4 h-4 text-[#01125B]"></i>
+                <span>Equipes da Imobiliária ({{ teams|length }})</span>
+            </h3>
+            {% if can_manage_agency %}
+            <button type="button" @click="teamModalOpen = true"
+                    class="text-xs font-semibold text-[#01125B] hover:underline">
+                + Criar equipe
+            </button>
+            {% endif %}
+        </div>
+        {% if teams %}
+        <div class="flex flex-wrap gap-2">
+            {% for t in teams %}
+            <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-semibold">
+                <span class="w-2 h-2 rounded-full bg-[#01125B]"></span>
+                {{ t.name }}
+            </span>
+            {% endfor %}
+        </div>
+        {% else %}
+        <p class="text-xs text-slate-500">Nenhuma equipe interna cadastrada ainda nesta imobiliária.</p>
+        {% endif %}
+    </div>
+
+    <!-- Tabela de Membros -->
+    <div class="bg-white border border-slate-200 rounded-2xl shadow-xs overflow-hidden">
+        <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+            <h3 class="text-sm font-bold text-slate-800 flex items-center gap-2">
+                <i data-lucide="users" class="w-4 h-4 text-[#01125B]"></i>
+                <span>Membros e Permissões</span>
+            </h3>
+            <span class="text-xs text-slate-500">{{ member_rows|length }} registro(s) na organização</span>
+        </div>
+
+        <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-slate-200 text-xs">
+                <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px]">
+                    <tr>
+                        <th class="px-5 py-3 text-left font-bold">Membro</th>
+                        <th class="px-4 py-3 text-left font-bold">Papel</th>
+                        <th class="px-4 py-3 text-left font-bold">Equipe</th>
+                        <th class="px-4 py-3 text-left font-bold">Status</th>
+                        <th class="px-4 py-3 text-left font-bold">Carteira</th>
+                        {% if can_manage_agency %}
+                        <th class="px-5 py-3 text-right font-bold">Ações</th>
+                        {% endif %}
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 bg-white">
+                    {% for row in member_rows %}
+                    <tr class="hover:bg-slate-50/70 transition {% if not row.user.is_active %}opacity-75 bg-slate-50/40{% endif %}">
+                        <td class="px-5 py-3.5">
+                            <div class="flex items-center gap-3">
+                                <div class="w-9 h-9 rounded-full bg-[#01125B]/10 text-[#01125B] flex items-center justify-center font-bold shrink-0">
+                                    {{ row.user.get_full_name|default:row.user.username|slice:":1"|upper }}
+                                </div>
+                                <div class="min-w-0">
+                                    <p class="font-bold text-slate-900 truncate">
+                                        {{ row.user.get_full_name|default:row.user.username }}
+                                    </p>
+                                    <p class="text-[11px] text-slate-500 truncate">
+                                        @{{ row.user.username }}{% if row.user.email %} · {{ row.user.email }}{% endif %}
+                                    </p>
+                                    {% if row.profile.creci or row.profile.phone %}
+                                    <p class="text-[11px] text-slate-400">
+                                        {% if row.profile.creci %}CRECI {{ row.profile.creci }}{% endif %}
+                                        {% if row.profile.creci and row.profile.phone %} · {% endif %}
+                                        {% if row.profile.phone %}{{ row.profile.phone }}{% endif %}
+                                    </p>
+                                    {% endif %}
+                                </div>
+                            </div>
+                        </td>
+                        <td class="px-4 py-3.5">
+                            {% if row.profile.role == 'owner' %}
+                            <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#01125B] text-white font-bold text-[11px]">
+                                Titular (Owner)
+                            </span>
+                            {% elif row.profile.role == 'manager' %}
+                            <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-bold text-[11px]">
+                                Gestor
+                            </span>
+                            {% else %}
+                            <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 font-semibold text-[11px]">
+                                {{ row.profile.get_role_display }}
+                            </span>
+                            {% endif %}
+                        </td>
+                        <td class="px-4 py-3.5 text-slate-700">
+                            {% if row.profile.team %}
+                            <span class="font-medium">{{ row.profile.team.name }}</span>
+                            {% else %}
+                            <span class="text-slate-400">Sem equipe</span>
+                            {% endif %}
+                        </td>
+                        <td class="px-4 py-3.5">
+                            {% if row.user.is_active and row.profile.is_approved %}
+                            <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold text-[11px]">
+                                Ativo
+                            </span>
+                            {% else %}
+                            <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-red-50 text-red-700 border border-red-200 font-bold text-[11px]">
+                                Suspenso
+                            </span>
+                            {% endif %}
+                            {% if row.profile.must_change_password %}
+                            <span class="block text-[10px] text-amber-700 font-semibold mt-1">Troca de senha pendente</span>
+                            {% endif %}
+                        </td>
+                        <td class="px-4 py-3.5 text-slate-600 tabular-nums">
+                            <div>{{ row.open_leads_count }} lead(s) aberto(s)</div>
+                            <div class="text-[11px] text-slate-400">{{ row.contacts_count }} contato(s) · {{ row.properties_count }} imóvel(is)</div>
+                        </td>
+                        {% if can_manage_agency %}
+                        <td class="px-5 py-3.5 text-right">
+                            <div class="inline-flex items-center justify-end gap-1.5 flex-wrap">
+                                {% if row.can_edit_row %}
+                                <button type="button"
+                                        data-action="{% url 'agency_member_update' user_id=row.user.id %}"
+                                        data-name="{{ row.user.get_full_name|default:row.user.username }}"
+                                        data-role="{{ row.profile.role }}"
+                                        data-team-id="{{ row.profile.team_id|default:'' }}"
+                                        @click="openEditModal($el)"
+                                        class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold transition">
+                                    Papel / Equipe
+                                </button>
+
+                                <form method="post" action="{% url 'agency_member_toggle_status' user_id=row.user.id %}" class="inline">
+                                    {% csrf_token %}
+                                    {% if row.user.is_active %}
+                                    <input type="hidden" name="action" value="suspend">
+                                    <button type="submit"
+                                            class="px-2.5 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 font-semibold transition">
+                                        Suspender
+                                    </button>
+                                    {% else %}
+                                    <input type="hidden" name="action" value="activate">
+                                    <button type="submit"
+                                            {% if seat_limit_reached %}disabled title="Limite de assentos atingido"{% endif %}
+                                            class="px-2.5 py-1.5 rounded-lg border font-semibold transition {% if seat_limit_reached %}border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed{% else %}border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700{% endif %}">
+                                        Reativar
+                                    </button>
+                                    {% endif %}
+                                </form>
+                                {% endif %}
+
+                                {% if row.user.id != request.user.id or row.has_portfolio %}
+                                <button type="button"
+                                        data-action="{% url 'agency_transfer_portfolio' user_id=row.user.id %}"
+                                        data-name="{{ row.user.get_full_name|default:row.user.username }}"
+                                        data-user-id="{{ row.user.id }}"
+                                        @click="openTransferModal($el)"
+                                        class="px-2.5 py-1.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[#01125B] font-semibold transition">
+                                    Transferir Carteira
+                                </button>
+                                {% endif %}
+                            </div>
+                        </td>
+                        {% endif %}
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    {% if can_manage_agency %}
+    <!-- Modal: Adicionar Corretor -->
+    <div x-show="addModalOpen" x-cloak role="dialog" aria-modal="true"
+         class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
+        <div @click.away="addModalOpen = false"
+             class="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-lg max-h-[92vh] overflow-y-auto p-6 space-y-4">
+            <div class="flex items-center justify-between">
+                <h4 class="text-base font-extrabold text-slate-900">Adicionar Membro na Imobiliária</h4>
+                <button type="button" @click="addModalOpen = false" class="text-slate-400 hover:text-slate-600">
+                    <i data-lucide="x" class="w-5 h-5"></i>
+                </button>
+            </div>
+            <form method="post" action="{% url 'agency_member_add' %}" class="space-y-3 text-xs">
+                {% csrf_token %}
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label for="id_add_first_name" class="block font-semibold text-slate-700 mb-1">Nome</label>
+                        <input id="id_add_first_name" name="first_name" type="text"
+                               class="w-full rounded-xl border border-slate-300 px-3 py-2 focus:border-[#01125B] focus:outline-none">
+                    </div>
+                    <div>
+                        <label for="id_add_last_name" class="block font-semibold text-slate-700 mb-1">Sobrenome</label>
+                        <input id="id_add_last_name" name="last_name" type="text"
+                               class="w-full rounded-xl border border-slate-300 px-3 py-2 focus:border-[#01125B] focus:outline-none">
+                    </div>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label for="id_add_username" class="block font-semibold text-slate-700 mb-1">Login (usuário) *</label>
+                        <input id="id_add_username" name="username" type="text" required
+                               class="w-full rounded-xl border border-slate-300 px-3 py-2 focus:border-[#01125B] focus:outline-none">
+                    </div>
+                    <div>
+                        <label for="id_add_email" class="block font-semibold text-slate-700 mb-1">E-mail</label>
+                        <input id="id_add_email" name="email" type="email"
+                               class="w-full rounded-xl border border-slate-300 px-3 py-2 focus:border-[#01125B] focus:outline-none">
+                    </div>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label for="id_add_role" class="block font-semibold text-slate-700 mb-1">Papel</label>
+                        <select id="id_add_role" name="role"
+                                class="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white focus:border-[#01125B] focus:outline-none">
+                            {% for val, label in managed_role_choices %}
+                            <option value="{{ val }}">{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label for="id_add_team" class="block font-semibold text-slate-700 mb-1">Equipe (opcional)</label>
+                        <select id="id_add_team" name="team_id"
+                                class="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white focus:border-[#01125B] focus:outline-none">
+                            <option value="">Sem equipe</option>
+                            {% for t in teams %}
+                            <option value="{{ t.id }}">{{ t.name }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label for="id_add_creci" class="block font-semibold text-slate-700 mb-1">CRECI (opcional)</label>
+                        <input id="id_add_creci" name="creci" type="text"
+                               class="w-full rounded-xl border border-slate-300 px-3 py-2 focus:border-[#01125B] focus:outline-none">
+                    </div>
+                    <div>
+                        <label for="id_add_phone" class="block font-semibold text-slate-700 mb-1">Telefone (opcional)</label>
+                        <input id="id_add_phone" name="phone" type="text"
+                               class="w-full rounded-xl border border-slate-300 px-3 py-2 focus:border-[#01125B] focus:outline-none">
+                    </div>
+                </div>
+                <div>
+                    <label for="id_add_password" class="block font-semibold text-slate-700 mb-1">
+                        Senha inicial (deixe em branco para gerar senha temporária automática)
+                    </label>
+                    <input id="id_add_password" name="password" type="password" autocomplete="new-password"
+                           class="w-full rounded-xl border border-slate-300 px-3 py-2 focus:border-[#01125B] focus:outline-none">
+                </div>
+                <label class="inline-flex items-center gap-2 text-slate-700 font-medium">
+                    <input type="checkbox" name="must_change_password" value="true" checked class="rounded border-slate-300">
+                    <span>Exigir troca obrigatória de senha no primeiro acesso</span>
+                </label>
+                <div class="pt-3 flex items-center justify-end gap-2 border-t border-slate-100">
+                    <button type="button" @click="addModalOpen = false"
+                            class="px-4 py-2 rounded-xl border border-slate-200 text-slate-600 font-semibold hover:bg-slate-50">
+                        Cancelar
+                    </button>
+                    <button type="submit"
+                            class="px-4 py-2 rounded-xl bg-[#01125B] hover:bg-[#021a80] text-white font-bold">
+                        Cadastrar Membro
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal: Editar Papel e Equipe -->
+    <div x-show="editModalOpen" x-cloak role="dialog" aria-modal="true"
+         class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
+        <div @click.away="editModalOpen = false"
+             class="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-md max-h-[92vh] overflow-y-auto p-6 space-y-4">
+            <div class="flex items-center justify-between">
+                <h4 class="text-base font-extrabold text-slate-900">Alterar Papel / Equipe</h4>
+                <button type="button" @click="editModalOpen = false" class="text-slate-400 hover:text-slate-600">
+                    <i data-lucide="x" class="w-5 h-5"></i>
+                </button>
+            </div>
+            <p class="text-xs text-slate-600">Membro: <strong x-text="editMemberName"></strong></p>
+            <form method="post" :action="editFormAction" class="space-y-3 text-xs">
+                {% csrf_token %}
+                <div>
+                    <label for="id_edit_role" class="block font-semibold text-slate-700 mb-1">Papel na Imobiliária</label>
+                    <select id="id_edit_role" name="role" x-model="editRole"
+                            class="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white focus:border-[#01125B] focus:outline-none">
+                        {% for val, label in managed_role_choices %}
+                        <option value="{{ val }}">{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label for="id_edit_team" class="block font-semibold text-slate-700 mb-1">Equipe</label>
+                    <select id="id_edit_team" name="team_id" x-model="editTeamId"
+                            class="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white focus:border-[#01125B] focus:outline-none">
+                        <option value="">Sem equipe</option>
+                        {% for t in teams %}
+                        <option value="{{ t.id }}">{{ t.name }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="pt-3 flex items-center justify-end gap-2 border-t border-slate-100">
+                    <button type="button" @click="editModalOpen = false"
+                            class="px-4 py-2 rounded-xl border border-slate-200 text-slate-600 font-semibold hover:bg-slate-50">
+                        Cancelar
+                    </button>
+                    <button type="submit"
+                            class="px-4 py-2 rounded-xl bg-[#01125B] hover:bg-[#021a80] text-white font-bold">
+                        Salvar Alterações
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal: Transferência de Carteira -->
+    <div x-show="transferModalOpen" x-cloak role="dialog" aria-modal="true"
+         class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
+        <div @click.away="transferModalOpen = false"
+             class="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-md max-h-[92vh] overflow-y-auto p-6 space-y-4">
+            <div class="flex items-center justify-between">
+                <h4 class="text-base font-extrabold text-slate-900">Transferir Carteira</h4>
+                <button type="button" @click="transferModalOpen = false" class="text-slate-400 hover:text-slate-600">
+                    <i data-lucide="x" class="w-5 h-5"></i>
+                </button>
+            </div>
+            <p class="text-xs text-slate-600">
+                Mover carteira de <strong x-text="transferMemberName"></strong> para outro membro ativo de <strong>{{ organization.name }}</strong>:
+            </p>
+            <form method="post" :action="transferFormAction" class="space-y-3 text-xs">
+                {% csrf_token %}
+                <input type="hidden" name="scopes_present" value="1">
+                <div>
+                    <label for="id_transfer_target" class="block font-semibold text-slate-700 mb-1">Novo responsável ativo *</label>
+                    <select id="id_transfer_target" name="target_user_id" required
+                            class="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white focus:border-[#01125B] focus:outline-none">
+                        <option value="">Selecione o destino...</option>
+                        {% for dest in transfer_targets %}
+                        <option value="{{ dest.id }}" :disabled="String(transferMemberId) === '{{ dest.id }}'">
+                            {{ dest.get_full_name|default:dest.username }} (@{{ dest.username }})
+                        </option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="space-y-2 pt-1">
+                    <label class="flex items-center gap-2 text-slate-700 font-medium">
+                        <input type="checkbox" name="transfer_leads" value="true" checked class="rounded border-slate-300">
+                        <span>Leads em aberto no funil</span>
+                    </label>
+                    <label class="flex items-center gap-2 text-slate-700 font-medium">
+                        <input type="checkbox" name="transfer_contacts" value="true" checked class="rounded border-slate-300">
+                        <span>Contatos / Clientes atribuídos</span>
+                    </label>
+                    <label class="flex items-center gap-2 text-slate-700 font-medium">
+                        <input type="checkbox" name="transfer_properties" value="true" checked class="rounded border-slate-300">
+                        <span>Imóveis captados</span>
+                    </label>
+                </div>
+                <div class="pt-3 flex items-center justify-end gap-2 border-t border-slate-100">
+                    <button type="button" @click="transferModalOpen = false"
+                            class="px-4 py-2 rounded-xl border border-slate-200 text-slate-600 font-semibold hover:bg-slate-50">
+                        Cancelar
+                    </button>
+                    <button type="submit"
+                            class="px-4 py-2 rounded-xl bg-[#01125B] hover:bg-[#021a80] text-white font-bold">
+                        Confirmar Transferência
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal: Criar Equipe -->
+    <div x-show="teamModalOpen" x-cloak role="dialog" aria-modal="true"
+         class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
+        <div @click.away="teamModalOpen = false"
+             class="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-md max-h-[92vh] overflow-y-auto p-6 space-y-4">
+            <div class="flex items-center justify-between">
+                <h4 class="text-base font-extrabold text-slate-900">Nova Equipe Interna</h4>
+                <button type="button" @click="teamModalOpen = false" class="text-slate-400 hover:text-slate-600">
+                    <i data-lucide="x" class="w-5 h-5"></i>
+                </button>
+            </div>
+            <form method="post" action="{% url 'agency_team_create' %}" class="space-y-3 text-xs">
+                {% csrf_token %}
+                <div>
+                    <label for="id_team_name" class="block font-semibold text-slate-700 mb-1">Nome da Equipe *</label>
+                    <input id="id_team_name" name="name" type="text" required placeholder="Ex: Equipe Lançamentos"
+                           class="w-full rounded-xl border border-slate-300 px-3 py-2 focus:border-[#01125B] focus:outline-none">
+                </div>
+                <div class="pt-3 flex items-center justify-end gap-2 border-t border-slate-100">
+                    <button type="button" @click="teamModalOpen = false"
+                            class="px-4 py-2 rounded-xl border border-slate-200 text-slate-600 font-semibold hover:bg-slate-50">
+                        Cancelar
+                    </button>
+                    <button type="submit"
+                            class="px-4 py-2 rounded-xl bg-[#01125B] hover:bg-[#021a80] text-white font-bold">
+                        Criar Equipe
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}

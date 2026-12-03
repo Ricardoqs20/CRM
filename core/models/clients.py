@@ -2,6 +2,7 @@ from django.db import models
 from django.contrib.auth.models import User
 from core.crypto import EncryptedTextField, compute_blind_index, mask_document
 from core.utils import normalize_phone
+from .users import Organization, _resolve_user_org_id, get_or_create_default_organization
 
 
 class Person(models.Model):
@@ -41,6 +42,14 @@ class Person(models.Model):
     birth_date = models.DateField(blank=True, null=True, verbose_name='Data de Nascimento')
     client_type = models.CharField(max_length=20, choices=CLIENT_TYPES, default='buyer', blank=True, verbose_name='Tipo de Contato')
 
+    organization = models.ForeignKey(
+        Organization,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='persons',
+        verbose_name='Organização',
+    )
     assigned_agent = models.ForeignKey(
         User, on_delete=models.SET_NULL, null=True, blank=True,
         related_name='assigned_clients', verbose_name='Corretor Responsável'
@@ -72,6 +81,14 @@ class Person(models.Model):
         self.document_hash = compute_blind_index(self.document)
         self.cpf_hash = compute_blind_index(self.cpf)
         update_fields = kwargs.get('update_fields')
+        if self.organization_id is None and (
+            update_fields is None or 'organization' in update_fields or 'organization_id' in update_fields
+        ):
+            org_id = _resolve_user_org_id(self.assigned_agent_id)
+            if org_id is not None:
+                self.organization_id = org_id
+            else:
+                self.organization = get_or_create_default_organization()
         if update_fields is not None:
             uf = set(update_fields)
             if 'phone' in uf:
