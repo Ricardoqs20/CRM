@@ -1,9 +1,6 @@
 from django.conf import settings
 from django.contrib import messages
-from django.contrib.auth import update_session_auth_hash
 from django.contrib.auth.decorators import login_required
-from django.contrib.auth.password_validation import validate_password
-from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import Case, Count, IntegerField, Q, Value, When
 from django.http import Http404, HttpResponseForbidden, JsonResponse
 from django.shortcuts import redirect, render
@@ -275,12 +272,7 @@ def agency_member_add_view(request):
     if denied_resp is not None:
         return denied_resp
 
-    raw_must_change = request.POST.get('must_change_password')
-    must_change_password = (
-        parse_strict_bool(raw_must_change, default=True)
-        if 'must_change_password' in request.POST
-        else True
-    )
+    must_change_password = False
     try:
         new_user, new_profile, temp_pwd = add_organization_member(
             org,
@@ -457,74 +449,3 @@ def agency_team_create_view(request):
 
     messages.success(request, f'Equipe "{team.name}" criada com sucesso!')
     return redirect('agency_team_panel')
-
-
-@login_required(login_url='crm_login')
-@rate_limit('account_change_password', 10, 60, methods=('POST',), scope='user_or_ip')
-def account_change_password_view(request):
-    """Fluxo de troca de senha pessoal (obrigatório no primeiro acesso quando must_change_password=True)."""
-    profile = UserProfile.objects.filter(user=request.user).first()
-    forced_change = bool(profile and profile.must_change_password)
-
-    if request.method == 'POST':
-        current_password = request.POST.get('current_password', '')
-        new_password = request.POST.get('new_password', '')
-        confirm_password = request.POST.get('confirm_password', '')
-
-        if not forced_change or current_password:
-            if not request.user.check_password(current_password):
-                return render(
-                    request,
-                    'auth/change_password.html',
-                    {
-                        'forced_change': forced_change,
-                        'error': 'A senha atual informada está incorreta.',
-                    },
-                    status=400,
-                )
-
-        if not new_password or new_password != confirm_password:
-            return render(
-                request,
-                'auth/change_password.html',
-                {
-                    'forced_change': forced_change,
-                    'error': 'A nova senha e a confirmação devem ser iguais e não podem ficar vazias.',
-                },
-                status=400,
-            )
-
-        try:
-            validate_password(new_password, user=request.user)
-        except DjangoValidationError as exc:
-            return render(
-                request,
-                'auth/change_password.html',
-                {
-                    'forced_change': forced_change,
-                    'error': ' '.join(exc.messages),
-                },
-                status=400,
-            )
-
-        request.user.set_password(new_password)
-        request.user.save(update_fields=['password'])
-        if profile is not None and profile.must_change_password:
-            profile.must_change_password = False
-            profile.save(update_fields=['must_change_password'])
-
-        update_session_auth_hash(request, request.user)
-        log_security_event(
-            action='permission_changed',
-            target=f'User #{request.user.id} ({request.user.username})',
-            details='Senha pessoal atualizada pelo usuário.',
-            request=request,
-        )
-        messages.success(request, 'Senha atualizada com sucesso!')
-        return redirect('kanban')
-
-    return render(
-        request,
-        'auth/change_password.html',
-        {'forced_change': forced_change, 'error': None},
-    )

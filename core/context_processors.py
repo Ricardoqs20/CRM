@@ -31,6 +31,7 @@ def user_role_context(request):
 
     org_label = f' ({org.name})' if org is not None else ''
     support_msg = f'Olá! Preciso de suporte no ImobiCRM{org_label}.'
+    forgot_password_msg = 'Olá, esqueci minha senha de acesso ao ImobiCRM e preciso redefinir.'
     enterprise_msg = f'Olá! Gostaria de conhecer o plano ImobiCRM Enterprise (31+ corretores){org_label}.'
 
     return {
@@ -39,6 +40,7 @@ def user_role_context(request):
         'user_organization': org,
         'support_whatsapp_number': get_support_whatsapp_digits(),
         'support_whatsapp_url': build_whatsapp_support_url(support_msg),
+        'forgot_password_whatsapp_url': build_whatsapp_support_url(forgot_password_msg),
         'enterprise_whatsapp_url': build_whatsapp_support_url(enterprise_msg),
         'is_agency_agent_only': is_agency_agent_only,
         'can_manage_subscription': can_manage_subscription,

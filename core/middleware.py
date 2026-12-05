@@ -323,32 +323,6 @@ class ApprovedUserMiddleware:
             response['Cache-Control'] = 'no-store'
             return response
 
-        if (
-            user is not None
-            and getattr(user, 'is_authenticated', False)
-            and not getattr(user, 'is_superuser', False)
-            and not self._is_exempt_path(path)
-            and not path.startswith('/conta/alterar-senha')
-            and UserProfile.objects.filter(user_id=user.pk, must_change_password=True).exists()
-        ):
-            headers = getattr(request, 'headers', {}) or {}
-            hx_request = headers.get('HX-Request') if hasattr(headers, 'get') else None
-            accept_header = (headers.get('Accept') or '') if hasattr(headers, 'get') else ''
-            if (
-                path.startswith('/api/')
-                or hx_request == 'true'
-                or 'application/json' in accept_header
-            ):
-                response = JsonResponse(
-                    {'detail': 'Troca de senha obrigatória no primeiro acesso antes de continuar.'},
-                    status=403,
-                )
-                response['Cache-Control'] = 'no-store'
-                return response
-            response = redirect('account_change_password')
-            response['Cache-Control'] = 'no-store'
-            return response
-
         return self.get_response(request)
 
 
@@ -387,7 +361,6 @@ class OrganizationSubscriptionMiddleware:
         '/admin/',
         '/static/',
         '/payments/',
-        '/conta/alterar-senha/',
     )
 
     def __init__(self, get_response):

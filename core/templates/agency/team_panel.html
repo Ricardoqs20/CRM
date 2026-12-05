@@ -241,9 +241,6 @@
                                 Suspenso
                             </span>
                             {% endif %}
-                            {% if row.profile.must_change_password %}
-                            <span class="block text-[10px] text-amber-700 font-semibold mt-1">Troca de senha pendente</span>
-                            {% endif %}
                         </td>
                         <td class="px-4 py-3.5 text-slate-600 tabular-nums">
                             <div>{{ row.open_leads_count }} lead(s) aberto(s)</div>
@@ -380,10 +377,6 @@
                     <input id="id_add_password" name="password" type="password" autocomplete="new-password"
                            class="w-full rounded-xl border border-slate-300 px-3 py-2 focus:border-[#01125B] focus:outline-none">
                 </div>
-                <label class="inline-flex items-center gap-2 text-slate-700 font-medium">
-                    <input type="checkbox" name="must_change_password" value="true" checked class="rounded border-slate-300">
-                    <span>Exigir troca obrigatória de senha no primeiro acesso</span>
-                </label>
                 <div class="pt-3 flex items-center justify-end gap-2 border-t border-slate-100">
                     <button type="button" @click="addModalOpen = false"
                             class="px-4 py-2 rounded-xl border border-slate-200 text-slate-600 font-semibold hover:bg-slate-50">

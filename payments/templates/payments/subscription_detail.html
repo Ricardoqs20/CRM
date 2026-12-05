@@ -4,7 +4,7 @@
 {% block header_title %}Assinatura & Renovação{% endblock %}
 
 {% block content %}
-<div class="max-w-4xl mx-auto space-y-5" x-data="{ confirmCancelModal: false }">
+<div class="max-w-4xl mx-auto space-y-5" x-data="subscriptionDetail">
     <div class="bg-white border border-slate-200 rounded-2xl shadow-xs overflow-hidden">
         <div class="bg-[#01125B] text-white px-6 py-5 flex flex-wrap items-center justify-between gap-4">
             <div>
@@ -119,11 +119,11 @@
                     <a href="{% url 'payments:checkout' %}"
                        class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#01125B] hover:bg-[#0A2580] text-white text-xs font-bold transition shadow-xs">
                         <i data-lucide="refresh-cw" class="w-4 h-4"></i>
-                        <span>{% if subscription and subscription.cancel_at_period_end %}Reativar / Assinar Novamente{% elif subscription and subscription.is_active %}Alterar Plano{% else %}Assinar Plano Recorrente{% endif %}</span>
+                        <span>{% if subscription and subscription.is_active and subscription.cancel_at_period_end %}Reativar / Assinar Novamente{% elif subscription and subscription.is_active %}Alterar Plano{% else %}Escolher plano / Assinar agora{% endif %}</span>
                     </a>
 
                     {% if subscription and subscription.is_active and subscription.auto_renew %}
-                    <button type="button" @click="confirmCancelModal = true"
+                    <button type="button" @click="openCancelModal"
                             class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold transition">
                         <i data-lucide="x-circle" class="w-4 h-4"></i>
                         <span>Cancelar renovação automática</span>
@@ -201,7 +201,7 @@
     <!-- Modal de Confirmação Explícita de Cancelamento -->
     <div x-show="confirmCancelModal" x-cloak
          class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
-        <div @click.away="confirmCancelModal = false"
+        <div @click.away="closeCancelModal"
              class="bg-white rounded-2xl border border-slate-200 shadow-xl max-w-md w-full p-6 space-y-4">
             <div class="flex items-start gap-3">
                 <div class="w-10 h-10 rounded-xl bg-red-50 text-red-600 flex items-center justify-center shrink-0">
@@ -217,7 +217,7 @@
             </div>
             <form method="post" action="{% url 'payments:cancel_subscription' %}" class="flex items-center justify-end gap-2 pt-2">
                 {% csrf_token %}
-                <button type="button" @click="confirmCancelModal = false"
+                <button type="button" @click="closeCancelModal"
                         class="px-4 py-2 rounded-xl border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-50 transition">
                     Manter Assinatura
                 </button>
@@ -230,4 +230,23 @@
     </div>
     {% endif %}
 </div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+    document.addEventListener('alpine:init', function() {
+        if (!window.Alpine || !window.Alpine.data) return;
+        window.Alpine.data('subscriptionDetail', function() {
+            return {
+                confirmCancelModal: false,
+                openCancelModal: function() {
+                    this.confirmCancelModal = true;
+                },
+                closeCancelModal: function() {
+                    this.confirmCancelModal = false;
+                }
+            };
+        });
+    });
+</script>
 {% endblock %}

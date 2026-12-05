@@ -1,51 +1,101 @@
-{% extends "base.html" %}
+{% load static %}
+<!DOCTYPE html>
+<html lang="pt-br" class="h-full bg-[#F8FAFC]">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#01125B">
+    <link rel="icon" type="image/png" sizes="32x32" href="{% static 'img/favicon-32x32.png' %}?v=2">
+    <link rel="icon" type="image/png" sizes="16x16" href="{% static 'img/favicon-16x16.png' %}?v=2">
+    <title>Assinatura Pendente - ImobiCRM</title>
+    <link rel="stylesheet" href="{% static 'css/app.css' %}?v=20261127">
+    <script defer src="{% static 'js/vendor/lucide.min.js' %}?v=20261127"></script>
+</head>
+<body class="min-h-screen flex flex-col bg-[#F8FAFC] text-slate-700 antialiased">
+    <!-- Cabeçalho dedicado (sem sidebar nem modais operacionais do CRM) -->
+    <header class="bg-[#01125B] text-white border-b border-white/10">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+            <div class="flex items-center gap-3 min-w-0">
+                <img src="{% static 'img/logo-imobicrm.png' %}" alt="ImobiCRM" class="w-9 h-9 rounded-lg object-contain bg-[#01125B] shrink-0 border border-white/15">
+                <div class="min-w-0">
+                    <span class="font-bold text-white text-base tracking-tight leading-none block">Imobi<span class="text-blue-300">CRM</span></span>
+                    <span class="text-[10px] text-white/70 tracking-wider uppercase block mt-0.5 truncate">Assinatura da Imobiliária</span>
+                </div>
+            </div>
 
-{% block title %}Assinatura Pendente - ImobiCRM{% endblock %}
-{% block header_title %}Assinatura da Imobiliária{% endblock %}
-
-{% block content %}
-<div class="max-w-xl mx-auto px-4 py-10">
-    <div class="bg-white border border-slate-200 rounded-2xl p-8 shadow-xs text-center space-y-4">
-        <div class="w-14 h-14 mx-auto rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center border border-amber-200">
-            <i data-lucide="clock" class="w-7 h-7"></i>
+            <div class="flex items-center gap-3 shrink-0">
+                {% if request.user.is_authenticated %}
+                <div class="hidden sm:block text-right">
+                    <p class="text-xs font-bold text-white leading-tight">{{ request.user.get_full_name|default:request.user.username }}</p>
+                    <p class="text-[11px] text-white/70">
+                        {% if request.user.is_superuser %}Administrador{% elif is_user_org_owner %}Dono da Imobiliária{% elif is_user_manager %}Gestor{% else %}Corretor{% endif %}
+                    </p>
+                </div>
+                {% endif %}
+                <a href="{% url 'crm_logout' %}" data-logout-link="true"
+                   class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-bold transition border border-white/15">
+                    <i data-lucide="log-out" class="w-3.5 h-3.5"></i>
+                    <span>Sair do Sistema</span>
+                </a>
+            </div>
         </div>
+    </header>
 
-        {% if is_org_active %}
-        <h2 class="text-xl font-extrabold text-slate-900">Gestão restrita ao titular da imobiliária</h2>
-        <p class="text-sm text-slate-600 leading-relaxed">
-            A assinatura da organização <strong>{{ organization.name }}</strong> é administrada exclusivamente pelo responsável da conta.
-        </p>
-        {% else %}
-        <h2 class="text-xl font-extrabold text-slate-900">Assinatura temporariamente suspensa</h2>
-        <p class="text-sm text-slate-700 leading-relaxed font-medium">
-            A assinatura da sua imobiliária está pendente. Entre em contato com o responsável pela conta.
-        </p>
-        <p class="text-xs text-slate-500">
-            Organização vinculada: <strong>{{ organization.name }}</strong>. Assim que o titular regularizar o pagamento recorrente, seu acesso será restaurado automaticamente.
-        </p>
-        {% endif %}
+    <!-- Card Central -->
+    <main class="flex-1 flex items-center justify-center p-4 sm:p-6">
+        <div class="w-full max-w-xl">
+            <div class="bg-white border border-slate-200 rounded-2xl p-7 sm:p-9 shadow-xs text-center space-y-4">
+                <div class="w-14 h-14 mx-auto rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center border border-amber-200">
+                    <i data-lucide="clock" class="w-7 h-7"></i>
+                </div>
 
-        <div class="pt-3 flex flex-wrap items-center justify-center gap-3">
-            {% if is_org_active %}
-            <a href="{% url 'dashboard' %}"
-               class="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#01125B] hover:bg-[#0A2580] text-white text-xs font-bold transition">
-                Voltar ao Painel
-            </a>
-            {% endif %}
+                {% if is_org_active %}
+                <h1 class="text-xl font-extrabold text-slate-900">Gestão restrita ao titular da imobiliária</h1>
+                <p class="text-sm text-slate-600 leading-relaxed">
+                    A assinatura da organização <strong>{{ organization.name }}</strong> é administrada exclusivamente pelo responsável da conta.
+                </p>
+                {% else %}
+                <h1 class="text-xl font-extrabold text-slate-900">Assinatura temporariamente suspensa</h1>
+                <p class="text-sm text-slate-700 leading-relaxed font-medium">
+                    A assinatura da sua imobiliária está pendente. Entre em contato com o responsável pela conta.
+                </p>
+                <p class="text-xs text-slate-500 leading-relaxed">
+                    Organização vinculada: <strong>{{ organization.name }}</strong>. Assim que o titular regularizar o pagamento recorrente, seu acesso ao CRM será restaurado automaticamente.
+                </p>
+                {% endif %}
 
-            {% if can_contact_whatsapp %}
-            <a href="{{ support_whatsapp_url }}" target="_blank" rel="noopener noreferrer"
-               class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition">
-                <i data-lucide="message-circle" class="w-4 h-4"></i>
-                <span>Suporte no WhatsApp</span>
-            </a>
-            {% endif %}
+                <div class="pt-3 flex flex-wrap items-center justify-center gap-3">
+                    {% if is_org_active %}
+                    <a href="{% url 'dashboard' %}"
+                       class="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#01125B] hover:bg-[#0A2580] text-white text-xs font-bold transition">
+                        Voltar ao Painel
+                    </a>
+                    {% endif %}
 
-            <a href="{% url 'crm_logout' %}" data-logout-link="true"
-               class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-semibold transition">
-                Sair da Conta
-            </a>
+                    {% if can_contact_whatsapp %}
+                    <a href="{{ support_whatsapp_url }}" target="_blank" rel="noopener noreferrer"
+                       class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition">
+                        <i data-lucide="message-circle" class="w-4 h-4"></i>
+                        <span>Suporte no WhatsApp</span>
+                    </a>
+                    {% endif %}
+
+                    <a href="{% url 'crm_logout' %}" data-logout-link="true"
+                       class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-semibold transition">
+                        <i data-lucide="log-out" class="w-3.5 h-3.5"></i>
+                        <span>Sair do Sistema</span>
+                    </a>
+                </div>
+            </div>
         </div>
-    </div>
-</div>
-{% endblock %}
+    </main>
+
+    <script>
+        document.addEventListener('DOMContentLoaded', function() {
+            if (window.lucide) {
+                window.lucide.createIcons();
+            }
+        });
+    </script>
+</body>
+</html>

@@ -100,7 +100,7 @@ def add_organization_member(
     team_id=None,
     creci: str = '',
     phone: str = '',
-    must_change_password: bool = True,
+    must_change_password: bool = False,
     request=None,
 ):
     """

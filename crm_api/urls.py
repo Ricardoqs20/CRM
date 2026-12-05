@@ -35,7 +35,6 @@ from core.views_reports import (
     reports_export_pdf_view,
 )
 from core.views_agency import (
-    account_change_password_view,
     agency_member_add_view,
     agency_member_toggle_status_view,
     agency_member_update_view,
@@ -144,7 +143,6 @@ urlpatterns = [
     path('imobiliaria/equipe/membros/<int:user_id>/status/', agency_member_toggle_status_view, name='agency_member_toggle_status'),
     path('imobiliaria/equipe/membros/<int:user_id>/transferir-carteira/', agency_transfer_portfolio_view, name='agency_transfer_portfolio'),
     path('imobiliaria/equipe/equipes/criar/', agency_team_create_view, name='agency_team_create'),
-    path('conta/alterar-senha/', account_change_password_view, name='account_change_password'),
 
     # Integrações Externas: Webhooks & Feed XML
     path('api/webhooks/leads/', lead_webhook_ingest_view, name='webhook_lead_ingest'),

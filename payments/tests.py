@@ -738,3 +738,170 @@ class MercadoPagoRecurringSaaSTests(TestCase):
         self.assertContains(ag_resp, '2 / 30 corretores ativos')
         expected_end_str = timezone.localtime(period_end).strftime('%d/%m/%Y')
         self.assertContains(ag_resp, f'Cancelamento agendado para {expected_end_str}')
+
+    def test_sidebar_subscription_link_and_direct_access_without_redirect_loop(self):
+        dashboard_url = reverse('dashboard')
+
+        # 1. Owner de imobiliária COM assinatura ativa: vê o botão na sidebar e acessa HTTP 200
+        agency_org = Organization.objects.create(
+            name='Imobiliária Sidebar Ativa',
+            account_type='agency',
+            max_active_users=30,
+            is_active=True,
+        )
+        active_owner = User.objects.create_user(
+            username='sidebar_active_owner',
+            email='active_owner@ag.com',
+            password='StrongPassword!2026',
+        )
+        agency_org.owner = active_owner
+        agency_org.save(update_fields=['owner'])
+        UserProfile.objects.create(
+            user=active_owner,
+            organization=agency_org,
+            role='owner',
+            is_approved=True,
+        )
+        Subscription.objects.create(
+            user=active_owner,
+            organization=agency_org,
+            status=Subscription.STATUS_ACTIVE,
+            plan_code=PLAN_AGENCY_MONTHLY,
+            billing_cycle='monthly',
+            auto_renew=True,
+            current_period_end=timezone.now() + timedelta(days=20),
+        )
+
+        self.client.force_login(active_owner)
+        dash_resp = self.client.get(dashboard_url)
+        self.assertEqual(dash_resp.status_code, 200)
+        self.assertContains(dash_resp, f'href="{self.subscription_detail_url}"')
+        self.assertContains(dash_resp, '<span>Assinatura</span>')
+
+        sub_resp = self.client.get(self.subscription_detail_url)
+        self.assertEqual(sub_resp.status_code, 200)
+        self.assertContains(sub_resp, 'Cancelar renovação automática')
+
+        # 2. Owner SEM assinatura ativa (mesmo com REQUIRE_ORGANIZATION_SUBSCRIPTION=True): HTTP 200 sem loop
+        no_sub_org = Organization.objects.create(
+            name='Imobiliária Sem Plano',
+            account_type='agency',
+            max_active_users=30,
+            is_active=True,
+        )
+        no_sub_owner = User.objects.create_user(
+            username='sidebar_nosub_owner',
+            email='nosub_owner@ag.com',
+            password='StrongPassword!2026',
+        )
+        no_sub_org.owner = no_sub_owner
+        no_sub_org.save(update_fields=['owner'])
+        UserProfile.objects.create(
+            user=no_sub_owner,
+            organization=no_sub_org,
+            role='owner',
+            is_approved=True,
+        )
+
+        self.client.force_login(no_sub_owner)
+        with override_settings(REQUIRE_ORGANIZATION_SUBSCRIPTION=True):
+            nosub_resp = self.client.get(self.subscription_detail_url)
+        self.assertEqual(nosub_resp.status_code, 200)
+        self.assertContains(nosub_resp, 'Sem assinatura ativa')
+        self.assertContains(nosub_resp, 'Escolher plano / Assinar agora')
+        self.assertContains(nosub_resp, f'href="{self.checkout_url}"')
+
+        # 3. Superuser (Administrador) sem assinatura: vê botão na sidebar e acessa HTTP 200 sem loop
+        superuser = User.objects.create_superuser(
+            username='admin_sidebar_test',
+            email='admin@imobicrm.com.br',
+            password='StrongPassword!2026',
+        )
+        self.client.force_login(superuser)
+        admin_dash_resp = self.client.get(dashboard_url)
+        self.assertEqual(admin_dash_resp.status_code, 200)
+        self.assertContains(admin_dash_resp, f'href="{self.subscription_detail_url}"')
+        self.assertContains(admin_dash_resp, '<span>Assinatura</span>')
+
+        admin_sub_resp = self.client.get(self.subscription_detail_url)
+        self.assertEqual(admin_sub_resp.status_code, 200)
+        self.assertContains(admin_sub_resp, 'Escolher plano / Assinar agora')
+        self.assertContains(admin_sub_resp, f'href="{self.checkout_url}"')
+
+        # 4. Corretor não-titular em agency não vê botão de gestão na sidebar e tem visão somente leitura
+        agent_user = User.objects.create_user(
+            username='sidebar_agent_user',
+            email='agent@ag.com',
+            password='StrongPassword!2026',
+        )
+        UserProfile.objects.create(
+            user=agent_user,
+            organization=agency_org,
+            role='agent',
+            is_approved=True,
+        )
+        self.client.force_login(agent_user)
+        agent_dash_resp = self.client.get(dashboard_url)
+        self.assertEqual(agent_dash_resp.status_code, 200)
+        self.assertNotContains(agent_dash_resp, f'href="{self.subscription_detail_url}"')
+
+        agent_sub_resp = self.client.get(self.subscription_detail_url)
+        self.assertEqual(agent_sub_resp.status_code, 200)
+        self.assertContains(agent_sub_resp, 'administrada exclusivamente pelo titular responsável da imobiliária')
+
+    def test_subscription_pending_isolated_layout_without_sidebar_or_quick_property_modal(self):
+        pending_org = Organization.objects.create(
+            name='Imobiliária Pendente Layout',
+            account_type='agency',
+            max_active_users=30,
+            is_active=True,
+        )
+        owner = User.objects.create_user(
+            username='pending_layout_owner',
+            email='pending_owner@ag.com',
+            password='StrongPassword!2026',
+        )
+        pending_org.owner = owner
+        pending_org.save(update_fields=['owner'])
+        UserProfile.objects.create(user=owner, organization=pending_org, role='owner', is_approved=True)
+        Subscription.objects.create(
+            user=owner,
+            organization=pending_org,
+            status=Subscription.STATUS_PENDING,
+            plan_code=PLAN_AGENCY_MONTHLY,
+            billing_cycle='monthly',
+            auto_renew=True,
+        )
+
+        agent = User.objects.create_user(
+            username='pending_layout_agent',
+            email='pending_agent@ag.com',
+            password='StrongPassword!2026',
+        )
+        UserProfile.objects.create(user=agent, organization=pending_org, role='agent', is_approved=True)
+
+        self.client.force_login(agent)
+        resp = self.client.get(self.subscription_pending_url)
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'A assinatura da sua imobiliária está pendente')
+        self.assertContains(resp, 'Sair do Sistema')
+        self.assertContains(resp, reverse('crm_logout'))
+
+        # Layout isolado: não renderiza sidebar operacional nem modais globais do CRM
+        self.assertNotContains(resp, 'Captação Rápida de Imóvel')
+        self.assertNotContains(resp, 'Novo Registro')
+        self.assertNotContains(resp, 'Templates WhatsApp')
+        self.assertNotContains(resp, 'Relatórios')
+        self.assertNotContains(resp, 'alpine.min.js')
+
+        # Em /payments/checkout/ e /payments/assinatura/, usa alpine-csp.min.js compatível com CSP sem unsafe-eval
+        self.client.force_login(owner)
+        checkout_resp = self.client.get(self.checkout_url)
+        self.assertEqual(checkout_resp.status_code, 200)
+        self.assertContains(checkout_resp, 'alpine-csp.min.js')
+        self.assertNotContains(checkout_resp, 'alpine.min.js')
+
+        detail_resp = self.client.get(self.subscription_detail_url)
+        self.assertEqual(detail_resp.status_code, 200)
+        self.assertContains(detail_resp, 'alpine-csp.min.js')
+        self.assertNotContains(detail_resp, 'alpine.min.js')

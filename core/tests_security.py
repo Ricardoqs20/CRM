@@ -10092,7 +10092,7 @@ class AgencyTeamPanelSecurityTests(TestCase):
         self.assertEqual(res_weak.status_code, 400)
         self.assertFalse(User.objects.filter(username='agp_new_weak').exists())
 
-        # 5. Criação válida cria corretor aprovado sem staff/superuser e com troca obrigatória no 1º acesso
+        # 5. Criação válida cria corretor aprovado sem staff/superuser e com acesso direto (sem tela self-service de senha)
         res_create = self.client.post(
             add_url,
             {
@@ -10104,7 +10104,6 @@ class AgencyTeamPanelSecurityTests(TestCase):
                 'role': 'agent',
                 'team_id': str(self.team_a.id),
                 'creci': '12345-MA',
-                'must_change_password': 'true',
             },
         )
         self.assertEqual(res_create.status_code, 302)
@@ -10116,7 +10115,7 @@ class AgencyTeamPanelSecurityTests(TestCase):
         self.assertEqual(new_user.profile.role, 'agent')
         self.assertEqual(new_user.profile.team_id, self.team_a.id)
         self.assertTrue(new_user.profile.is_approved)
-        self.assertTrue(new_user.profile.must_change_password)
+        self.assertFalse(new_user.profile.must_change_password)
 
         # Credencial temporária exibida uma única vez na sessão e não gravada em auditoria
         res_flash = self.client.get(panel_url)
@@ -10124,24 +10123,25 @@ class AgencyTeamPanelSecurityTests(TestCase):
         res_after = self.client.get(panel_url)
         self.assertNotContains(res_after, 'Credenciais temporárias geradas')
 
-        # Novo corretor precisa definir senha pessoal antes de navegar no CRM
+        # Novo corretor faz login normalmente sem cair em 404 ou loop (mesmo com flag legada must_change_password=True)
         new_client = Client()
         new_client.force_login(new_user)
-        res_redirect_pwd = new_client.get(reverse('kanban'))
-        self.assertEqual(res_redirect_pwd.status_code, 302)
-        self.assertIn(reverse('account_change_password'), res_redirect_pwd['Location'])
+        res_kanban = new_client.get(reverse('kanban'))
+        self.assertEqual(res_kanban.status_code, 200)
+        self.assertNotContains(res_kanban, 'Alterar Senha')
+        self.assertNotContains(res_kanban, '/conta/alterar-senha/')
+        self.assertContains(res_kanban, 'solicite ao gestor da imobiliária ou ao suporte no WhatsApp')
 
-        res_pwd_change = new_client.post(
-            reverse('account_change_password'),
-            {
-                'new_password': 'MinhaNovaSenhaForte!987',
-                'confirm_password': 'MinhaNovaSenhaForte!987',
-            },
-        )
-        self.assertEqual(res_pwd_change.status_code, 302)
-        new_user.profile.refresh_from_db()
-        self.assertFalse(new_user.profile.must_change_password)
+        UserProfile.objects.filter(pk=new_user.profile.pk).update(must_change_password=True)
         self.assertEqual(new_client.get(reverse('kanban')).status_code, 200)
+        self.assertEqual(new_client.get('/conta/alterar-senha/').status_code, 404)
+
+        # Tela de login exibe link "Esqueceu a senha? Fale com o suporte" para o WhatsApp oficial
+        anon_client = Client()
+        login_resp = anon_client.get(reverse('crm_login'))
+        self.assertEqual(login_resp.status_code, 200)
+        self.assertContains(login_resp, 'Esqueceu a senha? Fale com o suporte')
+        self.assertContains(login_resp, 'https://wa.me/5598992216778')
 
         # 6. Owner altera papel (agent <-> manager), suspende e reativa membro
         self.client.force_login(self.owner_a)
@@ -11780,6 +11780,58 @@ class LandingPageSeoAndSignupFlowTests(TestCase):
         res_dash = self.client.get(reverse('dashboard'))
         self.assertEqual(res_dash.status_code, 200)
         self.assertNotIn('sdk.mercadopago.com', res_dash.headers.get('Content-Security-Policy', ''))
+
+        # Rotas /payments/assinatura/ e /payments/assinatura-pendente/ também mantêm CSP válido sem unsafe-eval
+        res_sub = self.client.get(reverse('payments:subscription_detail'))
+        self.assertEqual(res_sub.status_code, 200)
+        sub_csp = res_sub.headers.get('Content-Security-Policy', '')
+        self.assertIn("object-src 'none'", sub_csp)
+        self.assertNotIn("'unsafe-eval'", sub_csp)
+
+    def test_pending_subscription_blocks_quick_property_create_post_and_sets_csp_on_pending_page(self):
+        from payments.models import Subscription
+
+        org = Organization.objects.create(
+            name='Imobiliária Bloqueio Post',
+            account_type='agency',
+            max_active_users=30,
+            is_active=True,
+        )
+        owner = User.objects.create_user(username='blk_owner', email='blk_o@ag.local', password='123')
+        org.owner = owner
+        org.save(update_fields=['owner'])
+        UserProfile.objects.create(user=owner, organization=org, role='owner', is_approved=True)
+        Subscription.objects.create(
+            user=owner,
+            organization=org,
+            status=Subscription.STATUS_PENDING,
+            plan_code='agency_monthly',
+            billing_cycle='monthly',
+        )
+        agent = User.objects.create_user(username='blk_agent', email='blk_a@ag.local', password='123')
+        UserProfile.objects.create(user=agent, organization=org, role='agent', is_approved=True)
+
+        self.client.force_login(agent)
+        initial_count = Property.objects.filter(organization=org).count()
+        post_resp = self.client.post(
+            reverse('property_quick_create'),
+            {
+                'title': 'Apartamento Indevido',
+                'transaction_type': 'sale',
+                'property_type': 'apartment',
+                'neighborhood': 'Centro',
+                'price': '500000',
+            },
+        )
+        self.assertEqual(post_resp.status_code, 302)
+        self.assertIn(reverse('payments:subscription_pending'), post_resp['Location'])
+        self.assertEqual(Property.objects.filter(organization=org).count(), initial_count)
+
+        pending_resp = self.client.get(reverse('payments:subscription_pending'))
+        self.assertEqual(pending_resp.status_code, 200)
+        pending_csp = pending_resp.headers.get('Content-Security-Policy', '')
+        self.assertIn("object-src 'none'", pending_csp)
+        self.assertNotIn("'unsafe-eval'", pending_csp)
 
 
 
